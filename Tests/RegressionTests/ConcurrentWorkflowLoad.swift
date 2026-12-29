@@ -18,7 +18,7 @@ final class ConcurrentWorkflowLoad {
     private let estimator = ProximityEstimator()
     private let devices = ["Watch","Phone"].map { PresenceTrustedDevice(name: $0, peripheralUUID: UUID().uuidString) }
     private let observations = WorkflowFixtures.observations(count: 96, now: Date(timeIntervalSince1970: 0))
-    private var gate = PresenceAutoLockGate()
+    private var gate = PresenceSessionAutoLockGate()
     private var pendingScans = 0
     private var stopped = false
     private var searchFiles: [FileItem] = []

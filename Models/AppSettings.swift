@@ -217,6 +217,8 @@ enum AppSettingsKey: String, CaseIterable {
     case developerIndexGuardCustomDirectories
     case spotlightGlobalHotKeyEnabled
     case spotlightHotKey
+    case spotlightGitHubSearchAlias
+    case spotlightGoogleSearchAlias
     case windowManagementEnabled
     case windowManagementShortcuts
     case fileShelfTTLSeconds
@@ -249,7 +251,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .fileDialogCompanionEnabled: return .fileDialog
         case .debugLoggingEnabled: return .debug
         case .developerIndexGuardEnabled, .developerIndexGuardNotificationsEnabled, .developerIndexGuardReminderHistory, .developerIndexGuardRoots, .developerIndexGuardCustomDirectories: return .indexGuard
-        case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .windowManagementEnabled, .windowManagementShortcuts: return .spotlight
+        case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .spotlightGitHubSearchAlias, .spotlightGoogleSearchAlias, .windowManagementEnabled, .windowManagementShortcuts: return .spotlight
         case .dynamicIslandHUDEnabled, .notchControlCenterHoverEnabled, .externalDisplayDeepDimmingEnabled, .systemMediaVolumeHUDEnabled: return .hud
         case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
         case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
@@ -432,6 +434,8 @@ final class AppSettings {
             Keys.developerIndexGuardNotificationsEnabled.storageKey: true,
             Keys.developerIndexGuardRoots.storageKey: [String](),
             Keys.spotlightGlobalHotKeyEnabled.storageKey: true,
+            Keys.spotlightGitHubSearchAlias.storageKey: "gh",
+            Keys.spotlightGoogleSearchAlias.storageKey: "g",
             Keys.windowManagementEnabled.storageKey: true,
             Keys.fileShelfTTLSeconds.storageKey: 300,
             Keys.fileShelfAutoCaptureScreenshots.storageKey: true,
@@ -1281,6 +1285,23 @@ final class AppSettings {
             encoder.outputFormatting = [.sortedKeys]
             if let data = try? encoder.encode(newValue) { setAndNotify(data, key: .spotlightHotKey) }
         }
+    }
+
+    var spotlightGitHubSearchAlias: String {
+        defaults.string(forKey: Keys.spotlightGitHubSearchAlias.storageKey) ?? "gh"
+    }
+    var spotlightGoogleSearchAlias: String {
+        defaults.string(forKey: Keys.spotlightGoogleSearchAlias.storageKey) ?? "g"
+    }
+    /// Update both atomically: aliases cannot collide or replace reserved
+    /// existing commands. Empty disables the corresponding provider.
+    @discardableResult
+    func setSpotlightWebSearchAliases(github: String, google: String) -> Bool {
+        guard let gh=SpotlightWebQuickSearch.normalizedAlias(github),
+              let g=SpotlightWebQuickSearch.normalizedAlias(google),
+              gh != g || gh.isEmpty else {return false}
+        updateSettings([(.spotlightGitHubSearchAlias,gh),(.spotlightGoogleSearchAlias,g)])
+        return true
     }
 
     var windowManagementEnabled: Bool {

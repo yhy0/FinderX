@@ -116,7 +116,7 @@
               }
             }
           ],
-          "gap": "现有基准为受控组件，尚未覆盖完整签名应用、实际 GPU 呈现及全部主链路。"
+          "gap": "含当前机器真实固定项、运行应用、Quartz窗口、音乐、系统资源和原生角标的整条Dock快扫/慢扫/停留重放，统计分阶段耗时及系统帧回调；签名运行版实际鼠标、GPU最终呈现和其他未激活组件仍需实机验收。"
         },
         "visual": {
           "target": "不同窗格布局、窄宽、选中与焦点",
@@ -331,13 +331,19 @@
             "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
             "layer": "N",
             "execution": "default"
+          },
+          {
+            "test": "FolderSizeCalculatorTests.testRealPaneOcclusionAndScrollStopDetachedSizeDemand",
+            "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+            "layer": "N",
+            "execution": "default"
           }
         ],
         "gap": "原生隔离窗格与实际文件事件通过；签名安装版 Tab 点击、多屏和长期使用仍待验收。"
       },
       "scenarios": {
         "normal": {
-          "target": "共享后台扫描和结果；Tab切换不重新计算；文件与深层目录自动更新",
+          "target": "共享后台扫描和结果；Tab切换不重新计算；文件与深层目录自动更新；滚动、遮挡和返回可见列表按路径调度",
           "status": "partial",
           "evidence": [
             {
@@ -356,6 +362,18 @@
               "test": "FolderSizeCalculatorTests.testAllocatedSpaceAnalysisSeedsLogicalFolderSizesWithoutRescanning",
               "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
               "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testPerPathDemandKeepsOtherPaneAndDirectConsumers",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testRealPaneOcclusionAndScrollStopDetachedSizeDemand",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "N",
               "execution": "default"
             }
           ],
@@ -387,7 +405,7 @@
           "gap": "沙盒、网络卷与权限恢复入口待验收。"
         },
         "cancel": {
-          "target": "隐藏窗格仅解除订阅；显式关闭计算取消任务且不发布陈旧结果",
+          "target": "隐藏窗格仅解除订阅；显式关闭计算取消任务且不发布陈旧结果；无人订阅的排队任务和冷却重试不再启动，其他窗格和显式调用不被取消",
           "status": "partial",
           "evidence": [
             {
@@ -398,6 +416,30 @@
             },
             {
               "test": "FolderSizeCalculatorTests.testRealPanePauseResumeSharesScanAndNativeEventUpdatesSizeCell",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testDetachedQueuedPathsDoNotDelayNewVisibleConsumer",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testPerPathDemandKeepsOtherPaneAndDirectConsumers",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testPendingInvalidationRetryStopsWhenLastSubscriberLeaves",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testRealPaneOcclusionAndScrollStopDetachedSizeDemand",
               "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
               "layer": "N",
               "execution": "default"
@@ -426,12 +468,24 @@
               "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
               "layer": "I",
               "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testPendingInvalidationRetryStopsWhenLastSubscriberLeaves",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testRealPaneOcclusionAndScrollStopDetachedSizeDemand",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "卷断开、事件丢失与监听上限压力待验收。"
         },
         "performance": {
-          "target": "10,000 文件冷扫描和热命中；快速切换避免重复扫描",
+          "target": "10,000 文件冷扫描和热命中；快速切换避免重复扫描；已脱离订阅的队列不阻塞新可见目录",
           "status": "partial",
           "evidence": [
             {
@@ -445,6 +499,18 @@
             },
             {
               "test": "FolderSizeCalculatorTests.testRealPanePauseResumeSharesScanAndNativeEventUpdatesSizeCell",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testDetachedQueuedPathsDoNotDelayNewVisibleConsumer",
+              "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "FolderSizeCalculatorTests.testRealPaneOcclusionAndScrollStopDetachedSizeDemand",
               "file": "Tests/RegressionTests/FolderSizeCalculatorTests.swift",
               "layer": "N",
               "execution": "default"
@@ -926,7 +992,7 @@
               "execution": "default"
             }
           ],
-          "gap": "现有基准为受控组件，尚未覆盖完整签名应用、实际 GPU 呈现及全部主链路。"
+          "gap": "含当前机器真实固定项、运行应用、Quartz窗口、音乐、系统资源和原生角标的整条Dock快扫/慢扫/停留重放，统计分阶段耗时及系统帧回调；签名运行版实际鼠标、GPU最终呈现和其他未激活组件仍需实机验收。"
         },
         "visual": {
           "target": "多表格排序与陈旧数据标记",
@@ -2879,6 +2945,24 @@
               "file": "Tests/RegressionTests/SpotlightSearchTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "SpotlightQuickSearchTests.testWebSearchNativePaletteOnlyOpensOnReturnAndFailureRetainsResult",
+              "file": "Tests/RegressionTests/SpotlightQuickSearchTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "DirectoryUsageStoreTests.testRankPreservesNameRelevanceAndLearnsWithinSameTier",
+              "file": "Tests/RegressionTests/DirectoryUsageStoreTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpotlightQuickSearchTests.testExactFolderArrivesLateAndAutoSelectionImprovesButManualSelectionStays",
+              "file": "Tests/RegressionTests/SpotlightQuickSearchTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
@@ -2891,6 +2975,18 @@
               "test": "AdditionalFunctionalCoverageTests.testCalculatorArithmeticAndRejectedInput",
               "file": "Tests/RegressionTests/AdditionalFunctionalCoverageTests.swift",
               "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpotlightQuickSearchTests.testKeywordAliasesEncodeExactlyAndRejectAmbiguousOrReservedInputs",
+              "file": "Tests/RegressionTests/SpotlightQuickSearchTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpotlightQuickSearchTests.testWebSearchAliasSettingsAreAtomicAndDoNotOverwriteOnInvalidInput",
+              "file": "Tests/RegressionTests/SpotlightQuickSearchTests.swift",
+              "layer": "I",
               "execution": "default"
             }
           ],
@@ -2924,6 +3020,24 @@
               "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "DirectoryUsageStoreTests.testPersistenceBoundExpiryAndPrivacyControls",
+              "file": "Tests/RegressionTests/DirectoryUsageStoreTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "DirectoryUsageStoreTests.testRealPaneSuccessfulNavigationNotRefreshRestoreOrFailure",
+              "file": "Tests/RegressionTests/DirectoryUsageStoreTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SpotlightQuickSearchTests.testLearnedFolderOutsideIndexPageAndReplacedDirectoryDoNotUseStaleHistory",
+              "file": "Tests/RegressionTests/SpotlightQuickSearchTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "隔离面板关闭/重开与查询恢复；未注册真实热键。"
@@ -2955,9 +3069,18 @@
               "file": "Tests/RegressionTests/MissingSearchClipboardAcceptanceTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "SpotlightQuickSearchTests.testRealGlobalIndexExactFolderWinsBeforeContentHits",
+              "file": "Tests/RegressionTests/SpotlightQuickSearchTests.swift",
+              "layer": "E",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPOTLIGHT_REAL_DIRECTORY": "<existing local directory>"
+              }
             }
           ],
-          "gap": "原生 1000 行结果滚动与 2400 文件递归搜索；实际全局 Spotlight 索引及输入至图像待验收。"
+          "gap": "原生 1000 行结果滚动与 2400 文件递归搜索；真实本地 Spotlight 索引已包含 opt-in 精确目录首选验证；签名运行版的热键与最终图像仍待验收。"
         },
         "visual": {
           "target": "路径、快捷键、IME、长名称和焦点",
@@ -3594,7 +3717,7 @@
           "gap": "当前系统原生窗口 SDK13 vs 27.3 A/B 及强制毛玻璃真实窗口；未在实际 macOS13–25 设备和发布签名版验收。"
         },
         "menu_bar_notch_control_center": {
-          "target": "菜单栏完整控制中心独立；实体刘海悬停复用单一 HUD 岛体，音乐/进度/会议优先；紧凑空闲状态、真实形变与切换",
+          "target": "菜单栏完整控制中心独立；实体刘海悬停复用单一 HUD 岛体，音乐/进度/会议优先；紧凑音乐肩部、暂停/空闲隐藏、Dock 去重、真实形变与切换",
           "status": "partial",
           "evidence": [
             {
@@ -3638,6 +3761,15 @@
               "file": "Tests/RegressionTests/ControlCenterTests.swift",
               "layer": "N",
               "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testNotchMusicHoverFoldRetainsActivityAndStopsHiddenMotion",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_NOTCH_QA": "1"
+              }
             }
           ],
           "gap": "真实 WindowServer 控制面板与合成数据已测；仍需签名应用的真实菜单栏/实体刘海入口与跨屏用户操作验收。"
@@ -3921,6 +4053,12 @@
               "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
               "layer": "U",
               "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testParkedNativeSingletonRequiresCompleteCurrentSpaceAndDetachedSiblings",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "U",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
@@ -3934,6 +4072,12 @@
               "file": "Tests/RegressionTests/SpatialDockScopeTests.swift",
               "layer": "U",
               "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testParkedNativeVetoesStaleIssueAndNeverReopensAfterUnconfirmedAcceptance",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "验证最新目的地接受策略；实际快速手势、hover及旧菜单取消尚需签名应用跨桌面入口验收。"
@@ -3946,6 +4090,12 @@
               "test": "SpatialDockGlobalWindowTests.testGlobalTileIsIndependentOfUniqueWindowOwnership",
               "file": "Tests/RegressionTests/SpatialDockGlobalWindowTests.swift",
               "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testParkedNativeOpensOnceThenWaitsForActualPresentation",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "I",
               "execution": "default"
             }
           ],
@@ -3963,6 +4113,27 @@
               "env": {
                 "FINDERX_EXTENDED_PERF": "1"
               }
+            },
+            {
+              "test": "SpatialDockRealDataPerformanceTests.testRealDataCombinedRailSweep",
+              "file": "Tests/RegressionTests/SpatialDockRealDataPerformanceTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_DOCK_REAL_DATA_QA": "1"
+              }
+            },
+            {
+              "test": "SharedDockHoverTests.testSpatialHoverResolvesOnlySettledCandidateAndDiscardsAbandonedSweep",
+              "file": "Tests/RegressionTests/SharedDockHoverTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testParkedNativeOpensOnceThenWaitsForActualPresentation",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "现有基准为受控组件，尚未覆盖完整签名应用、实际 GPU 呈现及全部主链路。"
@@ -4384,7 +4555,7 @@
           "gap": "真实双屏原生读取与隔离控制器列表/活动/点击路由/取消/模式恢复；仍需签名应用实机通过统一入口搬移外部临时应用及全屏边缘恢复，不以只读或注入点击冒充。 新增真实拓扑投影→全屏边缘资格判断的红绿回归，明确不提升窗口归属权限；签名运行版的真实底边悬停仍待验收。 另有两台真实普通屏幕的 WindowServer 窗口归属及重新附着验收；原生全屏切换的安装版复验待执行。"
         },
         "pinned_click_coalescence": {
-          "target": "同一应用、同一桌面、同一进程身份的连续点击合并为一次搬移和聚焦；不同应用/桌面/进程复用立即取消旧操作；AX 窗口 ID 暂时不可读时仅在全部所属窗口明确本地的证据下激活应用",
+          "target": "同一应用、同一桌面、同一进程身份的连续点击合并为一次搬移和聚焦；不同应用/桌面/进程复用立即取消旧操作；AX 窗口 ID 暂时不可读时仅在全部所属窗口明确本地的证据下激活应用；Stage Manager 当前普通桌面唯一已证实暂存窗口，普通应用点击可走一次原生打开，实际准确展开后才记录 focused；未知、远端、全屏、兄弟窗和明确窗口操作保留精确路径",
           "status": "partial",
           "evidence": [
             {
@@ -4434,9 +4605,33 @@
               "env": {
                 "FINDERX_PIN_LOCAL_READ_ONLY": "1"
               }
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testParkedNativeSingletonRequiresCompleteCurrentSpaceAndDetachedSiblings",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testParkedNativePresentationRejectsOnscreenThumbnailAndUnrelatedGeometry",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testParkedNativeOpensOnceThenWaitsForActualPresentation",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockPinnedClickTests.testParkedNativeVetoesStaleIssueAndNeverReopensAfterUnconfirmedAcceptance",
+              "file": "Tests/RegressionTests/SpatialDockPinnedClickTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
-          "gap": "已覆盖实际交互令牌合并、取消、回退、恢复及严格本地原生窗口证据；真实签名应用的连续物理点击和视觉呈现延迟须继续验证，不把只读探测视作完成聚焦。"
+          "gap": "已覆盖实际交互令牌合并、取消、回退、恢复及严格本地原生窗口证据；真实签名应用的连续物理点击和视觉呈现延迟须继续验证，不把只读探测视作完成聚焦。；新增原生快速路径与一次性确认器的隔离策略/调度回归，台前调度真实外部窗口展开时延仍须真实安装版验收。"
         },
         "fullscreen_fit_overflow": {
           "target": "普通与全屏按实际宽度优先显示全部真实应用，48–32pt自适应；极窄时边缘悬停自动横向浏览、直接点击、离开取消、恢复宽屏；无更多入口",
@@ -4968,6 +5163,21 @@
               "env": {
                 "FINDERX_EXTENDED_PERF": "1"
               }
+            },
+            {
+              "test": "SpatialDockRealDataPerformanceTests.testRealDataCombinedRailSweep",
+              "file": "Tests/RegressionTests/SpatialDockRealDataPerformanceTests.swift",
+              "layer": "P",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_DOCK_REAL_DATA_QA": "1"
+              }
+            },
+            {
+              "test": "SharedDockHoverTests.testSpatialHoverResolvesOnlySettledCandidateAndDiscardsAbandonedSweep",
+              "file": "Tests/RegressionTests/SharedDockHoverTests.swift",
+              "layer": "I",
+              "execution": "default"
             }
           ],
           "gap": "现有基准为受控组件，尚未覆盖完整签名应用、实际 GPU 呈现及全部主链路。"
@@ -5023,7 +5233,7 @@
           "gap": "实际 provider + AppKit 组件的隔离测试及离屏图像；签名应用真实暂存架与桌面Dock同步、实际背景和用户自定义强调色尚需验收。"
         },
         "qq_music_1112_metadata": {
-          "target": "QQ 11.11原生与11.12当前播放卡片的可信歌名、作者、播放状态；结构错误、混合或缺失元数据不得误报，晚到数据恢复，无权限时不激活或执行播放控制",
+          "target": "QQ 11.11原生与11.12当前播放卡片的可信歌名、作者、播放状态；缺失通知时按需求恢复并交付Dock/HUD；结构错误、混合或缺失元数据不得误报，无权限时不激活或执行播放控制",
           "status": "partial",
           "evidence": [
             {
@@ -5058,6 +5268,12 @@
               "env": {
                 "FINDERX_QQ_MUSIC_METADATA_READONLY": "1"
               }
+            },
+            {
+              "test": "MediaAndMeetingPolicyTests.testRecoveredQQGaplessSwitchUpdatesRealDockPillAndHUDEventWithoutAudioTransition",
+              "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
+              "layer": "N",
+              "execution": "default"
             }
           ],
           "gap": "解析策略与真实生产 reader 的只读实机入口；尚需最终签名应用实测播放、暂停、切歌、最小化/远端Space和权限恢复后Dock可见元数据。"
@@ -5160,11 +5376,23 @@
           "gap": "隔离真实设置通知与系统 provider、原生轻量采样回归；实际签名应用菜单固定/取消/重固定及日历权限入口尚需验收。"
         },
         "universal_media_transport": {
-          "target": "通用媒体源空闲降频、CoreAudio输出变化唤醒、显示实际播放器身份，未知目标禁止控制，当前目标切换拒绝，超时输出有界",
+          "target": "通用媒体源空闲降频、活跃遗漏通知恢复、CoreAudio输出变化唤醒、切歌后权威确认、实际播放器身份，未知/变更目标拒绝，超时输出有界",
           "status": "partial",
           "evidence": [
             {
               "test": "MediaAndMeetingPolicyTests.testMediaRemotePollingPolicyBacksOffWhenPausedOrIdle",
+              "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MediaAndMeetingPolicyTests.testMediaRecoveryClockIsFastOnlyWithActiveDemandAndKnownProvidersKeepSlowBridge",
+              "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MediaAndMeetingPolicyTests.testMediaRemoteAcceptedSkipWaitsForAuthoritativeMetadataAndStopsBoundedly",
               "file": "Tests/RegressionTests/MediaAndMeetingPolicyTests.swift",
               "layer": "I",
               "execution": "default"
@@ -5467,7 +5695,7 @@
       },
       "scenarios": {
         "normal": {
-          "target": "正常近/远及滞回",
+          "target": "正常近/远滞回、多设备会话独立布防及未携带设备不阻塞",
           "status": "partial",
           "evidence": [
             {
@@ -5485,6 +5713,18 @@
             {
               "test": "PresenceTests.testEMASmoothingAndAsymmetricDwell",
               "file": "Tests/RegressionTests/PresenceTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testForgottenDeviceDoesNotBlockEitherRuleOrShortenDepartureProtection",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testBothNewlyEnrolledPeersPreserveAcceleratedJointLossSafeguards",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
               "layer": "U",
               "execution": "default"
             }
@@ -5512,12 +5752,24 @@
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testSingleArmedPeerLossKeepsLongProtectionAndScannerOutageResets",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testScreenLockAndConfigurationChangeCanNeverEnrollStaleDevices",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
         },
         "cancel": {
-          "target": "手动解锁与冷却守卫",
+          "target": "系统解锁与输入撤销旧离开；未携带任一可信设备的授权会话不会反复落锁",
           "status": "partial",
           "evidence": [
             {
@@ -5543,12 +5795,36 @@
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testAuthorizedVisitorUnlockWithoutDevicesNeverRelocksSameDeparture",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testHIDCancellationConsumesOldWitnessAndRearmsRemainingPeer",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testUnlockCannotReuseStaleNearOrArmFromOneRepeatedPacket",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testNewlyReturnedPeerVetoesAnyModeImmediatelyBeforeEnrollment",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
         },
         "recovery": {
-          "target": "UUID轮换身份不变",
+          "target": "UUID轮换身份不变；单个设备重新靠近自动恢复会话保护",
           "status": "partial",
           "evidence": [
             {
@@ -5556,17 +5832,41 @@
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testLoggedUnlockWithOnePeerAwayRearmsFromFreshNearOnly",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testSparseWearableRearmsOnlyOnSecondFreshReceiptWithinAdaptiveCadence",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testSessionAuthorizationUsesScopedStateButWakeUsesPhysicalState",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "layer": "U",
+              "execution": "default"
             }
           ],
           "gap": "现有证据仅覆盖列出的断言，仍需通过该工作流的真实入口核实结果、异常及恢复。"
         },
         "visual": {
-          "target": "信号、离线、手动解锁与许可",
+          "target": "信号、离线、已布防设备数、剩余确认/闲置时间、手动解锁与许可",
           "status": "partial",
           "evidence": [
             {
               "test": "MissingHardwareWidgetAcceptanceTests.testPresenceNativeStatusDisambiguatesSignalLossPermissionAndManualGuard",
               "file": "Tests/RegressionTests/MissingHardwareWidgetAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "PresenceSessionLockTests.testNativePresenceStatusExplainsPausedAndPartialSessionWithoutContradiction",
+              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
               "layer": "N",
               "execution": "default"
             }

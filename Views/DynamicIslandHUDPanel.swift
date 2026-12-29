@@ -1586,6 +1586,7 @@ final class DynamicIslandHUD {
     // Two-slot priority & hover-expand state
     private var persistentProgress: PersistentProgressState?
     private var dockTransferVisible = false
+    private var dockMusicVisible = false
     private var activeProgressID: String?
     private var isProgressExpanded = false
     private var isProgressPinnedExpanded = false
@@ -1608,6 +1609,9 @@ final class DynamicIslandHUD {
     private var peekWork:DispatchWorkItem?
     private var peekOpenControls:(()->Void)?
     private var peekContent:IslandPeekContentView?
+    private var peekIsEnabled: () -> Bool = {
+        AppSettings.shared.dynamicIslandHUDEnabled && AppSettings.shared.notchControlCenterHoverEnabled
+    }
     private var currentModeKind: String = ""
 
     private struct StatusToastEntry {
@@ -1640,6 +1644,7 @@ final class DynamicIslandHUD {
         let fixture = DynamicIslandHUD()
         fixture.allowsNativeProgress = false
         fixture.allowsAttachedNotch = useAttachedNotch
+        fixture.peekIsEnabled = { true }
         return fixture
     }
     var motionFixtureAttached: Bool { activeNotch != nil }
@@ -1739,6 +1744,7 @@ final class DynamicIslandHUD {
         peekScreen=screen;peekTrack=track;peekUsage = .init(cpu:35,memory:62,gpu:19)
         peekExpanded=expanded;peekPointerInside=true;presentPeek()
     }
+    func updateNotchPeekTrackFixture(_ track: SpatialMediaTrack?) { updatePeekTrack(track) }
     var motionFixtureProgressID: String? { activeProgressID }
     private(set) var motionFixtureGeometryPasses = 0
     var motionFixtureStatusControls: (title: NSTextField, detail: NSTextField)? {
@@ -1859,9 +1865,12 @@ final class DynamicIslandHUD {
     @discardableResult
     func tryShowPassiveStatus(symbol: String, title: String, detail: String? = nil,
                               accentColor: NSColor = .controlAccentColor, duration: TimeInterval = 2.0) -> Bool {
+        // Passive music shoulders are interruptible, not a permanent lease
+        // which blocks discovery reminders for the entire duration of playback.
+        let compactMusic = currentModeKind == "peek" && peekID != nil && peekTrack != nil && !peekExpanded && !peekPointerInside
         guard Self.permitsPassivePresentation(
-            enabled: AppSettings.shared.dynamicIslandHUDEnabled, isPresenting: isVisible,
-            isPanelVisible: panel?.isVisible == true, hasProgress: !dockTransferVisible && (activeProgressID != nil || persistentProgress != nil)
+            enabled: AppSettings.shared.dynamicIslandHUDEnabled, isPresenting: isVisible && !compactMusic,
+            isPanelVisible: panel?.isVisible == true && !compactMusic, hasProgress: !dockTransferVisible && (activeProgressID != nil || persistentProgress != nil)
         ) else { return false }
         showStatus(symbol: symbol, title: title, detail: detail, accentColor: accentColor, duration: duration)
         return isVisible
@@ -1872,7 +1881,8 @@ final class DynamicIslandHUD {
     func tryShowNonInterruptingStatus(symbol: String, title: String, detail: String? = nil,
                                       accentColor: NSColor = .controlAccentColor, duration: TimeInterval = 1.8) -> Bool {
         guard AppSettings.shared.dynamicIslandHUDEnabled else { return false }
-        if isVisible && (isMediaHovered || isMeetingHovered || isProgressExpanded || isProgressPinnedExpanded) {
+        if isVisible && (isMediaHovered || isMeetingHovered || isProgressExpanded || isProgressPinnedExpanded ||
+                         (peekExpanded && peekPointerInside)) {
             return false
         }
         showStatus(symbol: symbol, title: title, detail: detail, accentColor: accentColor, duration: duration)
@@ -1907,7 +1917,9 @@ final class DynamicIslandHUD {
         guard !controlCenterPresented, AppSettings.shared.dynamicIslandHUDEnabled,
               AppSettings.shared.systemMediaVolumeHUDEnabled,
               !SpatialDockController.shared.isShowingActivity(.music) else { return }
-        if peekID != nil { peekTrack=track;presentPeek();return }
+        // The peek already subscribes to the selected current track. Do not
+        // overwrite it with per-provider events (which may describe another app).
+        if peekID != nil { return }
         hoverCollapseWorkItem?.cancel()
         hoverCollapseWorkItem = nil
         activeMediaTrack = track
@@ -1965,7 +1977,7 @@ final class DynamicIslandHUD {
     private func presentMeetingReminder(title: String, detail: String, meetingURL: URL?,
                                         duration: TimeInterval, enabled: Bool) -> Bool {
         guard !controlCenterPresented, enabled, !(isVisible && (isShowingTransient || currentModeKind == "meeting" ||
-                                      isProgressExpanded || isProgressPinnedExpanded)) else { return false }
+                                      isProgressExpanded || isProgressPinnedExpanded || (peekExpanded && peekPointerInside))) else { return false }
         hoverCollapseWorkItem?.cancel()
         hoverCollapseWorkItem = nil
         let state = MeetingBannerState(title: title, detail: detail, meetingURL: meetingURL)
@@ -2118,11 +2130,16 @@ final class DynamicIslandHUD {
         guard !controlCenterPresented,AppSettings.shared.dynamicIslandHUDEnabled,
               !IslandPresentationPolicy.supportsNativeIsland(model:IslandPresentationPolicy.hardwareModel),
               notchGeometry(for:screen) != nil else { return }
-        if isVisible {
+        if isVisible, currentModeKind != "media" {
             if activeNotch != nil { handleIslandHover(true) }
             return
         }
         guard peekID == nil else { return }
+        // A hover arriving during a transient track-change HUD joins the same
+        // window and becomes the user-owned peek, rather than starting a
+        // separate presentation or expiring under the pointer.
+        hoverCollapseWorkItem?.cancel(); hoverCollapseWorkItem=nil
+        isMediaHovered=false;isShowingTransient=false
         let id=UUID()
         peekID=id;peekScreen=screen;peekUsage=usage;peekTrack=SpatialDockMediaService.shared.currentTrack()
         peekOpenControls=openControls;peekExpanded=false;peekPointerInside=true
@@ -2133,16 +2150,47 @@ final class DynamicIslandHUD {
         }
         peekWork=work
         DispatchQueue.main.asyncAfter(deadline:.now()+0.045,execute:work)
-        // Subscribe only during the user-open peek; no extra idle sampling.
+        // Keep the shared cache subscription while the user-owned music
+        // shoulder survives. No private poll/monitor; release on expiry,
+        // preemption, disable, sleep, lock, or Dock taking ownership.
         peekMediaToken=SpatialDockMediaService.shared.subscribe { [weak self] track,_ in
-            guard let self,self.peekID==id,self.peekTrack != track else { return }
-            self.peekTrack=track
-            self.presentPeek()
+            guard let self,self.peekID==id else { return }
+            self.updatePeekTrack(track)
         }
     }
     private func presentPeek() {
         guard peekID != nil else {return}
         present(mode:.peek(track:peekTrack,usage:peekUsage,expanded:peekExpanded),duration:nil)
+    }
+
+    private var keepsCompactMusicPeek: Bool {
+        peekTrack != nil && !dockMusicVisible
+    }
+
+    private func updatePeekTrack(_ track: SpatialMediaTrack?) {
+        guard peekID != nil, peekTrack != track else { return }
+        peekTrack = track
+        if currentModeKind != "peek" {
+            // A higher-priority HUD temporarily owns the same panel. Cache
+            // only the selected track; never replace the active notice.
+            if track == nil { releasePeek() }
+            return
+        }
+        if !peekExpanded, !peekPointerInside, track == nil {
+            cancelNotchPeek()
+        } else {
+            presentPeek()
+        }
+    }
+
+    /// The Dock and island share one passive music activity, not two permanent
+    /// animated surfaces. An explicit hover still works when the Dock owns it.
+    func setDockMusicVisible(_ visible: Bool) {
+        guard dockMusicVisible != visible else { return }
+        dockMusicVisible = visible
+        if visible, peekID != nil, !peekExpanded, !peekPointerInside, peekTrack != nil {
+            cancelNotchPeek()
+        }
     }
     private func setPeekExpanded(_ expanded:Bool) {
         guard peekID != nil else { return }
@@ -2151,10 +2199,17 @@ final class DynamicIslandHUD {
         peekExpanded=expanded;presentPeek()
     }
     func updateNotchPeekPointer(_ point:CGPoint,clicked:Bool=false) {
-        guard peekID != nil,let panel,let screen=peekScreen,let geometry=activeNotch else{return}
+        guard peekID != nil,currentModeKind == "peek",let panel,let screen=peekScreen,let geometry=activeNotch else{return}
         let camera=ControlCenterPlacement.notchRect(screen:screen.frame,notch:geometry)
         let inside=ControlCenterHoverPolicy.keepsOpen(pinned:false,card:panel.frame,notch:camera,point:point)
-        if clicked && !inside { cancelNotchPeek();return }
+        if clicked && !inside {
+            if keepsCompactMusicPeek {
+                handlePeekHover(false)
+            } else {
+                cancelNotchPeek()
+            }
+            return
+        }
         handlePeekHover(inside)
     }
     private func handlePeekHover(_ hovered:Bool) {
@@ -2165,12 +2220,16 @@ final class DynamicIslandHUD {
         let fold=DispatchWorkItem{ [weak self] in
             guard let self,self.peekID==id else{return}
             self.setPeekExpanded(false)
+            guard !self.keepsCompactMusicPeek else { return }
             let close=DispatchWorkItem { [weak self] in
-                guard let self,self.peekID==id,!self.peekExpanded else{return}
+                guard let self,self.peekID==id,!self.peekExpanded,!self.peekPointerInside,
+                      !self.keepsCompactMusicPeek else{return}
                 self.cancelNotchPeek()
             }
             self.peekWork=close
-            DispatchQueue.main.asyncAfter(deadline:.now()+0.20,execute:close)
+            // Give a music shoulder time to communicate the fold even when
+            // the Dock owns music. An idle controls peek still closes quickly.
+            DispatchQueue.main.asyncAfter(deadline:.now()+(self.peekTrack == nil ? 0.20:1.0),execute:close)
         }
         peekWork=fold
         DispatchQueue.main.asyncAfter(deadline:.now()+0.24,execute:fold)
@@ -2190,8 +2249,9 @@ final class DynamicIslandHUD {
     }
     func cancelNotchPeek() {
         guard peekID != nil else{return}
+        let wasPresenting = currentModeKind == "peek"
         releasePeek()
-        dismissAnimated()
+        if wasPresenting { dismissAnimated() }
     }
 
     /// The expanded control center owns the AppKit top surface. Keep the
@@ -2212,6 +2272,7 @@ final class DynamicIslandHUD {
             isShowingTransient = false; isVisible = false
             stopEqualizerAnimation(); mediaView?.stopEqualizer(); mediaView?.stopTimelineTimer()
             currentMode = nil; currentModeKind = ""
+            islandHeader?.stopMediaMotion()
             panel?.ignoresMouseEvents = true; panel?.orderOut(nil)
         } else {
             isShowingTransient = false
@@ -2252,6 +2313,7 @@ final class DynamicIslandHUD {
             layer.transform = CATransform3DIdentity
             CATransaction.commit()
         }
+        islandHeader?.stopMediaMotion()
         panel?.ignoresMouseEvents = true
         panel?.orderOut(nil)
         // Explicit dismissal is not an idle invitation to present another HUD.
@@ -2330,8 +2392,15 @@ final class DynamicIslandHUD {
         guard currentModeKind == "media", isVisible, let current = activeMediaTrack,
               current.matchesTransportTrack(track) else { return }
         activeMediaTrack = track
-        if activeNotch != nil,isMediaHovered { attachedMediaContent?.update(track:track,usage:.init()) }
-        else { mediaView?.update(track: track, expanded: isMediaHovered, animated: false) }
+        if activeNotch != nil {
+            if isMediaHovered { attachedMediaContent?.update(track:track,usage:.init()) }
+            else {
+                islandHeader?.update(symbol:"record.circle",value:"",
+                    title:[track.title,track.artist].filter{ !$0.isEmpty }.joined(separator:" · "),
+                    artworkData:track.artwork,interactive:true,
+                    trailingSymbol:track.playing ? "waveform":"pause.fill",mediaPlaying:track.playing,mediaSource:track.source)
+            }
+        } else { mediaView?.update(track: track, expanded: isMediaHovered, animated: false) }
     }
 
     private func performMediaCommand(_ command: SpatialMediaCommand) {
@@ -2450,7 +2519,16 @@ final class DynamicIslandHUD {
     // MARK: - Core Presentation & Continuous Spring Morph
 
     private func present(mode: Mode, duration: TimeInterval?) {
-        if !mode.isPeek { releasePeek() }
+        if !mode.isPeek {
+            if peekID != nil, keepsCompactMusicPeek {
+                // Suspend just the presentation for volume, transfer, or a
+                // meeting. Keep the one cache subscription while the other
+                // activity owns the window, so restoration uses the live song.
+                peekWork?.cancel(); peekWork=nil
+                peekExpanded=false; peekPointerInside=false
+                peekContent?.releaseMedia(); peekContent?.isHidden=true
+            } else { releasePeek() }
+        }
         if case .media = mode {} else { attachedMediaContent?.releaseMedia();attachedMediaContent?.isHidden=true }
         guard !controlCenterPresented else { isShowingTransient = false; return }
         // A non-meeting transient (e.g. volume) may still preempt a reminder.
@@ -2486,6 +2564,7 @@ final class DynamicIslandHUD {
             isVisible = false
             currentModeKind = "nativeProgress"
             currentMode = mode
+            islandHeader?.stopMediaMotion()
             panel?.orderOut(nil)
             return
         }
@@ -2613,6 +2692,7 @@ final class DynamicIslandHUD {
             }
         }
 
+        islandHeader?.refreshMediaMotion()
         if let duration {
             let generation = presentationGeneration
             let wasTransient = mode.isTransient
@@ -2783,7 +2863,7 @@ final class DynamicIslandHUD {
                 header.update(symbol: "record.circle",
                               value: "", title: [track.title, track.artist].filter { !$0.isEmpty }.joined(separator: " · "),
                               artworkData: track.artwork, interactive: true,
-                              trailingSymbol: track.playing ? "waveform" : "pause.fill")
+                              trailingSymbol: track.playing ? "waveform" : "pause.fill", mediaPlaying: track.playing, mediaSource: track.source)
                 if !showBody { mediaView?.stopEqualizer(); mediaView?.stopTimelineTimer() }
             case .meeting(let meeting, _):
                 header.update(symbol: "calendar", value: "", title: meeting.title + " · " + meeting.detail, interactive: true, trailingSymbol: "clock")
@@ -2791,7 +2871,7 @@ final class DynamicIslandHUD {
                 header.update(symbol: symbol, value: muted ? "0%" : "\(Int((min(1,max(0,value))*100).rounded()))%", title: label)
             case .peek(let track,_,_):
                 if let track {
-                    header.update(symbol:"record.circle",value:"",title:track.title,artworkData:track.artwork,interactive:true,trailingSymbol:track.playing ? "waveform" : "pause.fill")
+                    header.update(symbol:"record.circle",value:"",title:[track.title,track.artist].filter{ !$0.isEmpty }.joined(separator:" · "),artworkData:track.artwork,interactive:true,trailingSymbol:track.playing ? "waveform" : "pause.fill",mediaPlaying:track.playing,mediaSource:track.source)
                 } else {
                     header.update(symbol:"waveform.path.ecg",value:"",title:L("控制中心","Control Center"),interactive:true,trailingSymbol:"slider.horizontal.3")
                 }
@@ -2834,7 +2914,7 @@ final class DynamicIslandHUD {
 
     private func repositionVisibleIsland(mode: Mode) {
         guard let panel, let host = contentHost else { return }
-        let screen = targetScreen()
+        let screen = mode.isPeek ? peekScreen : targetScreen()
         presentationScreen = screen
         activeNotch = !allowsAttachedNotch || IslandPresentationPolicy.supportsNativeIsland(model: IslandPresentationPolicy.hardwareModel)
             ? nil : screen.flatMap { notchGeometry(for: $0) }
@@ -2851,6 +2931,7 @@ final class DynamicIslandHUD {
         configureIsland(mode: mode, showBody: showBody, targetFrame: frame, preferredBodySize: size)
         panel.setFrame(frame, display: true)
         panel.contentView?.layoutSubtreeIfNeeded()
+        islandHeader?.refreshMediaMotion()
     }
 
     private func handleIslandHover(_ hovered: Bool) {
@@ -3416,6 +3497,16 @@ final class DynamicIslandHUD {
     }
 
     private func dismissAnimated() {
+        if currentModeKind != "peek", peekID != nil, keepsCompactMusicPeek,
+           !controlCenterPresented, peekIsEnabled() {
+            // Restore the compact music activity after a temporary HUD.
+            // The current playback may have changed while it was suspended.
+            attachedMediaContent?.releaseMedia();attachedMediaContent?.isHidden=true
+            isShowingTransient=false; isProgressExpanded=false; isProgressPinnedExpanded=false
+            isMediaHovered=false; isMeetingHovered=false
+            presentPeek()
+            return
+        }
         releasePeek()
         attachedMediaContent?.releaseMedia();attachedMediaContent?.isHidden=true
         guard isVisible, let panel, let glassView else { return }
@@ -3434,6 +3525,7 @@ final class DynamicIslandHUD {
             currentMode = nil
         }
         panel.ignoresMouseEvents = true
+        islandHeader?.stopMediaMotion()
         stopEqualizerAnimation()
         mediaView?.stopEqualizer()
         mediaView?.stopTimelineTimer()

@@ -42,6 +42,7 @@ final class FolderSizeCalculator {
         var needsRescan = false
         var attempts = 0
         var started = false
+        var hasDemand: Bool { !subscribers.isEmpty || !callbacks.isEmpty }
     }
 
     private let workQueue: OperationQueue
@@ -318,12 +319,16 @@ final class FolderSizeCalculator {
         for root in Array(watches.keys) { removeWatch(root) }
     }
 
-    func unsubscribe(_ subscriber: UUID) {
+    /// A pane owns demand for its visible paths, not the completed cache or
+    /// other panes' requests. Finish at most the walk already on a worker;
+    /// never start a detached queued walk (including a delayed retry).
+    func unsubscribe(_ subscriber: UUID, keepingPaths: Set<String> = []) {
         let cancelled: [FileOperationCancellation] = lock.withLock {
-            for path in Array(inFlight.keys) { inFlight[path]?.subscribers.removeValue(forKey: subscriber) }
-            let detached = inFlight.filter { !$0.value.started && $0.value.subscribers.isEmpty && $0.value.callbacks.isEmpty }
-            guard detached.count > 64 else { return [] }
-            return detached.prefix(detached.count - 64).compactMap { inFlight.removeValue(forKey: $0.key)?.control }
+            for path in Array(inFlight.keys) where !keepingPaths.contains(path) {
+                inFlight[path]?.subscribers.removeValue(forKey: subscriber)
+            }
+            let detached = inFlight.filter { !$0.value.started && !$0.value.hasDemand }
+            return detached.keys.compactMap { inFlight.removeValue(forKey: $0)?.control }
         }
         cancelled.forEach { $0.cancel() }
     }
@@ -377,10 +382,11 @@ final class FolderSizeCalculator {
     }
 
     private func measureSize(at path: String, scanID: UUID, control: FileOperationCancellation) {
+        guard !control.isCancelled else { return }
         workQueue.addOperation { [weak self] in
             guard let self = self, !control.isCancelled else { return }
             self.lock.lock()
-            guard self.inFlight[path]?.id == scanID else {
+            guard self.inFlight[path]?.id == scanID, self.inFlight[path]?.hasDemand == true else {
                 self.lock.unlock()
                 return
             }
@@ -426,7 +432,14 @@ final class FolderSizeCalculator {
             // Cheap scans refresh quickly; expensive ones back off while showing
             // the last measurement as an estimate.
             let cooldown = watched ? max(1.25, min(30, (self.uptime() - scanStart) * 4)) : 0
-            if scan.needsRescan, scan.attempts < 2, !scan.callbacks.isEmpty || !scan.subscribers.isEmpty {
+            let lifetime = size.state == .complete ? (watched ? max(self.cacheLifetime, 1800) : self.cacheLifetime) : min(self.cacheLifetime, 60)
+            // Keep the completed walk as an estimate while another pass is
+            // pending. If the last visible consumer leaves during cooldown,
+            // the pending pass can be cancelled without throwing away work.
+            self.cache[path] = CachedSize(measurement: size, modificationDate: date, expiresAt: self.uptime() + lifetime, refreshAfter: self.uptime() + cooldown, dirty: scan.needsRescan)
+            if self.cache.count > Self.maxCacheEntries { self.trimCacheLocked() }
+            if scan.needsRescan, scan.attempts < 2, scan.hasDemand {
+                self.inFlight[path]?.started = false
                 self.lock.unlock()
                 // Coalesce continuous writes instead of spinning the utility queue.
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.75, cooldown)) { [weak self] in
@@ -434,9 +447,6 @@ final class FolderSizeCalculator {
                 }
                 return
             }
-            let lifetime = size.state == .complete ? (watched ? max(self.cacheLifetime, 1800) : self.cacheLifetime) : min(self.cacheLifetime, 60)
-            self.cache[path] = CachedSize(measurement: size, modificationDate: date, expiresAt: self.uptime() + lifetime, refreshAfter: self.uptime() + cooldown, dirty: scan.needsRescan)
-            if self.cache.count > Self.maxCacheEntries { self.trimCacheLocked() }
             let epoch = self.cancellationEpoch
             self.inFlight.removeValue(forKey: path)
             self.lock.unlock()

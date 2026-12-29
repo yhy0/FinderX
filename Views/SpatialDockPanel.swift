@@ -145,7 +145,7 @@ private final class SpatialDockTile: NSButton {
     var nativeBadgeIsArtworkChildForTesting: Bool { nativeBadgeLayer.superlayer === picture }
     #endif
     var hitFrame:CGRect {
-        hitFrame(artworkTranslationY: picture.presentation()?.transform.m42 ?? 0)
+        hitFrame(artworkTranslationY: attentionRequested ? (picture.presentation()?.transform.m42 ?? 0) : 0)
     }
 
     private func hitFrame(artworkTranslationY: CGFloat) -> CGRect {
@@ -492,9 +492,43 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private var insertionBefore: SpatialDockRailID?
     private(set) var magnifying = false
     private var expandedForRetreat = false
+    // Keep the already expanded transparent canvas through a continuous
+    // hover session. Moving into an activity does not require shrinking
+    // and re-growing its native WindowServer backing store.
+    private var keepsMagnifiedCanvas = false
+    var hoverDisplayID: CGDirectDisplayID?
     private var retreatWork: DispatchWorkItem?
     private var collapseWork: DispatchWorkItem?
     private var nextPointerMove: (() -> Void)?
+    #if DEBUG
+    private var qaHoverService: DockHoverWindowListService?
+    var qaMotionRecorder: ((String, Double) -> Void)?
+    func useRealDataHoverServiceForTesting(_ service: DockHoverWindowListService) { qaHoverService=service }
+    func finishRealDataHoverForTesting() {retract(immediate:true)}
+    #endif
+    fileprivate func motionTraceStart() -> Double? {
+        #if DEBUG
+        if qaMotionRecorder != nil { return CACurrentMediaTime() }
+        #endif
+        return nil
+    }
+    fileprivate func motionTraceEnd(_ name: String, _ started: Double?) {
+        #if DEBUG
+        if let started { qaMotionRecorder?(name,(CACurrentMediaTime()-started)*1000) }
+        #endif
+    }
+    private var hoverService: DockHoverWindowListService {
+        #if DEBUG
+        if let qaHoverService { return qaHoverService }
+        #endif
+        return DockHoverWindowListService.shared
+    }
+    private func acceptsHover(in window: NSWindow) -> Bool {
+        #if DEBUG
+        if qaHoverService != nil { return window.isVisible }
+        #endif
+        return window.isVisible && !window.ignoresMouseEvents
+    }
     private var hoverName:SpatialDockHoverName?
     private var hoverNameWork:DispatchWorkItem?
     private var hoveredNameID:SpatialDockRailID?
@@ -637,7 +671,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         mediaPill.apply(track, expanded: expandedActivity == .music, pinned: showsPinnedTrack)
     }
     var desiredHeight: CGFloat {
-        let expanded=magnifying || expandedForRetreat
+        let expanded=magnifying || expandedForRetreat || keepsMagnifiedCanvas
         let base=expanded ? SpatialDockMagnification.expandedHeight : SpatialDockMagnification.baseHeight
         let bouncing=shown.contains(where:{$0.requestsAttention}) && !FinderMotion.shouldReduceMotion
         // Preserve the ordinary glass and its reserved work area; only grow
@@ -651,7 +685,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             let extra = activityWidth(kind, expanded: true) - activityWidth(kind, expanded: false)
             return min(availableWidth, SpatialDockRailLayout.width(slots, expanded: true) - extra)
         }
-        return min(availableWidth, SpatialDockRailLayout.width(slots,expanded:magnifying || expandedForRetreat))
+        return min(availableWidth, SpatialDockRailLayout.width(slots,expanded:magnifying || expandedForRetreat || keepsMagnifiedCanvas))
     }
 
     /// Existing isolated icon fixture entry point intentionally retains its
@@ -878,12 +912,19 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
 
     private func move(to screenPoint: NSPoint) {
         guard let window else { return }
+        let trace=motionTraceStart()
+        defer {motionTraceEnd("move.total",trace)}
         var point = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
         // Hit-test while the original presentation is still on screen. Widening
         // the panel for magnification changes its local coordinate origin.
-        if updateEdgeHover(at: point) { return }
+        let edgeStart=motionTraceStart()
+        let edgeHandled=updateEdgeHover(at: point)
+        motionTraceEnd("move.edge",edgeStart)
+        if edgeHandled { return }
+        let hitStart=motionTraceStart()
         let hoveredBeforeLayout=item(at:point)
-        defer { updateHoverName(for: hoveredBeforeLayout) }
+        motionTraceEnd("move.hit",hitStart)
+        defer { let hoverStart=motionTraceStart();updateHoverName(for: hoveredBeforeLayout);motionTraceEnd("move.hover",hoverStart) }
         let candidate=activities.first{state in frame(for:state.kind)?.insetBy(dx:-5,dy:-5).contains(point)==true}?.kind
         mediaPill?.hover(at: candidate == .music ? presentedHostPoint(point) : nil)
         if let candidate {
@@ -938,6 +979,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
                 retreatWork = nil
                 expandedForRetreat = false
                 magnifying = true
+                keepsMagnifiedCanvas=true
                 pointerX = point.x
             }
             setExpandedActivity(nil)
@@ -957,8 +999,8 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         if !magnifying && bounds.contains(point) && point.y<=SpatialDockMagnification.baseHeight {
             guard visibleGlassFrame.insetBy(dx:-3,dy:-2).contains(point) || hoveredBeforeLayout != nil else { return }
             retreatWork?.cancel(); retreatWork=nil
-            let alreadyExpanded=expandedForRetreat
-            expandedForRetreat=false; magnifying=true; pointerX=nil
+            let alreadyExpanded=expandedForRetreat || keepsMagnifiedCanvas
+            expandedForRetreat=false; magnifying=true; keepsMagnifiedCanvas=true; pointerX=nil
             if !alreadyExpanded { magnificationChanged?() }
             point=convert(window.convertPoint(fromScreen:screenPoint),from:nil)
         }
@@ -1054,7 +1096,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         edgeScrollPoint=point
         guard !edgeScrollInFlight else { return true }
         hideHoverName()
-        DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
+        hoverService.endSpatialHover(owner:self,immediately:true)
         activityHoverWork?.cancel(); activityHoverWork=nil; activityHoverKind=nil
         mediaPill?.hover(at:nil)
         edgeScrollWindow=window
@@ -1161,7 +1203,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         let delta=abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) ? event.scrollingDeltaX : event.scrollingDeltaY
         guard delta != 0 else { return }
         stopEdgeScroll(); hideHoverName()
-        DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
+        hoverService.endSpatialHover(owner:self,immediately:true)
         activityHoverWork?.cancel(); activityHoverWork=nil; activityHoverKind=nil
         railScrollOffset=min(scrollLimit,max(0,railScrollOffset-delta*(event.hasPreciseScrollingDeltas ? 1 : 12)))
         settle(immediate:true)
@@ -1190,17 +1232,17 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private func updateHoverName(for hovered:SpatialDockRailID?) {
         guard !edgeScrollInFlight,down==nil,let id=hovered,id.activityKind == nil,
               tiles[id] != nil,let entry=shown.first(where:{$0.id==id}),
-              let window,window.isVisible,!window.ignoresMouseEvents else {
-            DockHoverWindowListService.shared.endSpatialHover(owner:self)
+              let window,acceptsHover(in:window) else {
+            hoverService.endSpatialHover(owner:self)
             hideHoverName();return
         }
         // The hover chooser is app-wide. A click chooses the exact window;
         // dragging remains limited to a positively scoped local window.
-        if let screen=window.screen,let displayID=SpatialDockController.displayID(screen),
-           DockHoverWindowListService.shared.offerSpatialHover(owner:self,entry:entry,displayID:displayID,
+        if let displayID=hoverDisplayID ?? window.screen.flatMap(SpatialDockController.displayID),
+           hoverService.offerSpatialHover(owner:self,entry:entry,displayID:displayID,
                runningPID:{[weak self] in entry.runningElsewhere ? self?.hoverPIDResolver?(entry) : nil},
                fullscreenReveal:fullscreenLayout,anchor:{[weak self] in
-               guard let self,let tile=self.tiles[id],let window=self.window,window.isVisible,!window.ignoresMouseEvents else{return nil}
+               guard let self,let tile=self.tiles[id],let window=self.window,self.acceptsHover(in:window) else{return nil}
                return window.convertToScreen(self.convert(self.viewportRect(tile.visibleFrame),to:nil))
            },fallbackName:{[weak self] in self?.updateHoverName(for:id)}) {
             hideHoverName();return
@@ -1259,7 +1301,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private func retract(immediate:Bool=false) {
         stopEdgeScroll()
         cancelCollapse()
-        DockHoverWindowListService.shared.endSpatialHover(owner:self)
+        hoverService.endSpatialHover(owner:self)
         mediaPill?.cancelInteraction()
         hideHoverName()
         activityHoverWork?.cancel();activityHoverWork=nil;activityHoverKind=nil
@@ -1269,16 +1311,16 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     private func retractIcons(immediate:Bool=false) {
         compactPlayerOffset = nil
         pointerX=nil; down=nil
-        guard magnifying || expandedForRetreat else { settle(immediate:false); return }
+        guard magnifying || expandedForRetreat || keepsMagnifiedCanvas else { settle(immediate:false); return }
         magnifying=false; retreatWork?.cancel()
         if immediate || FinderMotion.shouldReduceMotion {
-            expandedForRetreat=false; retreatWork=nil
+            expandedForRetreat=false; keepsMagnifiedCanvas=false; retreatWork=nil
             magnificationChanged?(); settle(immediate:true); return
         }
         expandedForRetreat=true; settle(immediate:false)
         let work=DispatchWorkItem { [weak self] in
             guard let self,!self.magnifying else { return }
-            self.expandedForRetreat=false; self.retreatWork=nil
+            self.expandedForRetreat=false; self.keepsMagnifiedCanvas=false; self.retreatWork=nil
             self.magnificationChanged?(); self.settle(immediate:true)
         }
         retreatWork=work
@@ -1286,6 +1328,9 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     }
 
     func settle(immediate:Bool) {
+        let trace=motionTraceStart()
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        defer {CATransaction.commit();motionTraceEnd("settle.total",trace)}
         let reduced = FinderMotion.shouldReduceMotion
         let immediate = immediate || reduced
         let limit = scrollLimit
@@ -1300,10 +1345,15 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         // Only a genuinely scrollable rail clips horizontally. Normal icons
         // retain their existing free upward magnification outside the glass.
         updateScrollEdges(limit:limit)
+        let placementsStart=motionTraceStart()
         let placements = SpatialDockRailLayout.viewportPlacements(slots, width: bounds.width,
             offset: railScrollOffset, pointer: magnifying ? pointerX : nil, reduced: reduced,
             playerAnchor: compactPlayerOffset.map { bounds.midX + $0 }, preserveEdgePadding: fullscreenLayout)
+        motionTraceEnd("settle.placements",placementsStart)
+        let glassStart=motionTraceStart()
         updateGlass(SpatialDockRailLayout.glassFrame(placements,width:bounds.width),immediate:immediate)
+        motionTraceEnd("settle.glass",glassStart)
+        let tileStart=motionTraceStart()
         for p in placements {
             if let kind=p.id.activityKind {
                 if kind == .music,let mediaPill {mediaPill.place(baseCenter:p.baseCenter,center:p.center,width:p.width,immediate:immediate)}
@@ -1317,6 +1367,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
                                   baseSide:size,scale:scale,immediate:immediate)
             }
         }
+        motionTraceEnd("settle.tiles",tileStart)
         while separators.count>separatorIndices.count { separators.removeLast().removeFromSuperlayer() }
         while separators.count<separatorIndices.count {
             let line=CALayer(); line.backgroundColor=NSColor.labelColor.withAlphaComponent(0.22).cgColor
@@ -1445,7 +1496,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         }
         down=nil
         stopEdgeScroll()
-        DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
+        hoverService.endSpatialHover(owner:self,immediately:true)
         if event.modifierFlags.contains(.control) {rightMouseDown(with:event);return}
         hideHoverName()
         let point=convert(event.locationInWindow,from:nil)
@@ -1509,7 +1560,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     override func rightMouseDown(with event:NSEvent) {
         guard acceptPointerEvent() else { return }
         stopEdgeScroll()
-        DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
+        hoverService.endSpatialHover(owner:self,immediately:true)
         hideHoverName()
         let point=convert(event.locationInWindow,from:nil)
         // A right-click in visible space between icons belongs to the Dock,
@@ -1685,7 +1736,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         }
     }
     func prepareForScopeChange(animated: Bool = false,preserveViewport:Bool=false) {
-        DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
+        hoverService.endSpatialHover(owner:self,immediately:true)
         down=nil; retreatWork?.cancel(); retreatWork=nil
         stopEdgeScroll()
         if !preserveViewport {railScrollOffset=0}
@@ -1700,12 +1751,12 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     func releaseResources() {
         NSWorkspace.shared.notificationCenter.removeObserver(self,
             name:NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,object:nil)
-        DockHoverWindowListService.shared.endSpatialHover(owner:self,immediately:true)
+        hoverService.endSpatialHover(owner:self,immediately:true)
         cancelCollapse()
         hideHoverName();hoverName?.close();hoverName=nil
         retreatWork?.cancel(); retreatWork=nil
         activityHoverWork?.cancel();activityHoverWork=nil;activityHoverKind=nil
-        pointerX=nil; compactPlayerOffset=nil; down=nil; magnifying=false; expandedForRetreat=false
+        pointerX=nil; compactPlayerOffset=nil; down=nil; magnifying=false; expandedForRetreat=false; keepsMagnifiedCanvas=false
         stopEdgeScroll(); railScrollOffset=0
         magnificationChanged=nil; selectItem=nil; pinDrop=nil; mediaCommand=nil;activityOpen=nil;activityMenu=nil;activityMove=nil;shelfDrop=nil
         if let tracking { removeTrackingArea(tracking); self.tracking=nil }
@@ -1821,6 +1872,7 @@ final class SpatialDockPanel {
         bar = SpatialDockBarView(frame: panel.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 180, height: SpatialDockMagnification.baseHeight))
         panel.contentView = SpatialDockPanelHost(bar:bar,padding:Self.shadowPadding)
         bar.setFullscreenLayout(fullscreen)
+        bar.hoverDisplayID=displayID
         bar.magnificationChanged = { [weak self] in self?.updateFrame() }
     }
 
@@ -1852,6 +1904,8 @@ final class SpatialDockPanel {
                              availableFrame: CGRect? = nil, trace: SpatialDockMainTrace? = nil) {
         trace?.advance("frameGeometry")
         guard let screen else { return }
+        let motionStart=bar.motionTraceStart()
+        defer {bar.motionTraceEnd("panel.updateFrame",motionStart)}
         let visible = availableFrame ?? ((nativeDockSuppressed || isFullscreenReveal) ? screen.frame : screen.visibleFrame)
         let pad=Self.shadowPadding
         let mediaChanged = lastActivityWidth != bar.activityDesiredWidth ||
@@ -1897,6 +1951,8 @@ final class SpatialDockPanel {
         lastActivityOrder=bar.visibleActivityOrder
         lastExpandedActivity = bar.expandedActivityKind
         if lastFrame != frame {
+            let setFrameStart=bar.motionTraceStart()
+            defer{bar.motionTraceEnd("panel.frameSetAndLayout",setFrameStart)}
             lastFrame = frame
             trace?.advance("frameSet")
             if animateNativeShift, panel.isVisible, !FinderMotion.shouldReduceMotion {

@@ -26,6 +26,40 @@ final class SharedDockHoverTests: XCTestCase {
     }
 
     @MainActor
+    func testSpatialHoverResolvesOnlySettledCandidateAndDiscardsAbandonedSweep() {
+        _=NSApplication.shared
+        let defaults=UserDefaults.standard,domain=UserDefaults.argumentDomain
+        let original=defaults.volatileDomain(forName:domain)
+        var overrides=original;overrides[AppSettingsKey.dockHoverWindowListEnabled.storageKey]=true
+        defaults.removeVolatileDomain(forName:domain);defaults.setVolatileDomain(overrides,forName:domain)
+        defer{defaults.removeVolatileDomain(forName:domain);defaults.setVolatileDomain(original,forName:domain)}
+        let point=CGPoint(x:100,y:100),anchor=CGRect(x:80,y:80,width:40,height:40)
+        let service=DockHoverWindowListService(pointerLocation:{point},installEventMonitors:false)
+        defer{service.stop()}
+        service.configure(enabled:true,excluded:[])
+        let owner=NSObject()
+        var resolutions=0,firstFallback=0,secondFallback=0
+        let a=SpatialDockRailItem(id:.pin("qa-a"),section:.pinnedApps,title:"A",runningElsewhere:true)
+        let b=SpatialDockRailItem(id:.pin("qa-b"),section:.pinnedApps,title:"B",runningElsewhere:true)
+        // No process identity or AX lookup is performed when merely passing over A.
+        XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:a,displayID:1,runningPID:{resolutions+=1;return nil},anchor:{anchor},fallbackName:{firstFallback+=1}))
+        XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:b,displayID:1,runningPID:{resolutions+=1;return nil},anchor:{anchor},fallbackName:{secondFallback+=1}))
+        XCTAssertEqual(resolutions,0)
+        let deadline=Date().addingTimeInterval(0.65)
+        while secondFallback==0,Date()<deadline {RunLoop.main.run(until:Date().addingTimeInterval(0.025))}
+        XCTAssertEqual(resolutions,1)
+        XCTAssertEqual(firstFallback,0)
+        XCTAssertEqual(secondFallback,1)
+        XCTAssertFalse(service.offerSpatialHover(owner:owner,entry:b,displayID:1,runningPID:{resolutions+=1;return nil},anchor:{anchor},fallbackName:{secondFallback+=1}))
+        service.endSpatialHover(owner:owner,immediately:true)
+        XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:a,displayID:1,runningPID:{resolutions+=1;return nil},anchor:{anchor},fallbackName:{firstFallback+=1}))
+        service.endSpatialHover(owner:owner,immediately:true)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+        XCTAssertEqual(resolutions,1)
+        XCTAssertEqual(firstFallback,0)
+    }
+
+    @MainActor
     func testLiveOwnedUnifiedHoverExpandsAllWindowCards() throws {
         guard ProcessInfo.processInfo.environment["FINDERX_SHARED_HOVER_LIVE"] == "1" else {
             throw XCTSkip("Opt-in native owned unified-window hover fixture")
@@ -82,6 +116,16 @@ final class SharedDockHoverTests: XCTestCase {
         XCTAssertTrue(Set(buttons.map(\.title)).isSuperset(of: windows.map(\.title)))
         service.endSpatialHover(owner: owner, immediately: true)
         XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:entry,displayID:displayID,fullscreenReveal:false,anchor:{anchor},fallbackName:{fallback=true}))
+        let next=Date().addingTimeInterval(1.6)
+        while service.spatialHoverPanelForTesting==nil && !fallback && Date()<next {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.025))
+        }
+        let reused=try XCTUnwrap(service.spatialHoverPanelForTesting)
+        XCTAssertTrue(reused === panel)
+        XCTAssertEqual(reused.level,.floating)
+        XCTAssertFalse(reused.collectionBehavior.contains(.fullScreenAuxiliary))
+        service.endSpatialHover(owner:owner,immediately:true)
         print("UNIFIED_HOVER_OWNED_CARDS count=\(buttons.count) dismissed=true")
     }
 
@@ -136,8 +180,18 @@ final class SharedDockHoverTests: XCTestCase {
         XCTAssertFalse(fellBack)
         let frame = try XCTUnwrap(service.spatialHoverPanelFrame)
         XCTAssertGreaterThanOrEqual(frame.minY, anchor.maxY + 8)
+        let firstPanel=try XCTUnwrap(service.spatialHoverPanelForTesting)
         service.endSpatialHover(owner: owner, immediately: true)
         XCTAssertNil(service.spatialHoverPanelFrame)
-        print("SHARED_DOCK_HOVER_LIVE presented=true dismissed=true")
+        XCTAssertFalse(firstPanel.isVisible)
+        XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:entry,displayID:displayID,anchor:{anchor},fallbackName:{fellBack=true}))
+        let again=Date().addingTimeInterval(1.5)
+        while service.spatialHoverPanelFrame==nil && !fellBack && Date()<again {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.03))
+        }
+        XCTAssertTrue(service.spatialHoverPanelForTesting === firstPanel,"Adjacent hover reuses the cleared native surface")
+        service.endSpatialHover(owner:owner,immediately:true)
+        XCTAssertFalse(firstPanel.isVisible)
+        print("SHARED_DOCK_HOVER_LIVE presented=true dismissed=true reused=true")
     }
 }

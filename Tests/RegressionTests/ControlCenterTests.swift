@@ -376,4 +376,100 @@ final class ControlCenterTests: XCTestCase {
         hud.updateNotchPeekPointer(outside);wait(0.70)
         XCTAssertFalse(panel.isVisible)
     }
+    @MainActor
+    func testNotchMusicHoverFoldRetainsActivityAndStopsHiddenMotion() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_NOTCH_QA"] == "1" else {
+            throw XCTSkip("Opt-in nonactivating physical notch fixture")
+        }
+        _ = NSApplication.shared
+        guard !IslandPresentationPolicy.supportsNativeIsland(model:IslandPresentationPolicy.hardwareModel),
+              let screen=NSScreen.screens.first(where:{
+                IslandNotchGeometry(frame:$0.frame,safeTop:$0.safeAreaInsets.top,left:$0.auxiliaryTopLeftArea,right:$0.auxiliaryTopRightArea) != nil
+              }) else { throw XCTSkip("Requires physical compatibility notch") }
+        let geometry=try XCTUnwrap(IslandNotchGeometry(frame:screen.frame,safeTop:screen.safeAreaInsets.top,
+            left:screen.auxiliaryTopLeftArea,right:screen.auxiliaryTopRightArea))
+        let hud=DynamicIslandHUD.motionFixture()
+        defer { hud.dismissMotionFixture() }
+        func track(_ title:String,playing:Bool=true)->SpatialMediaTrack {
+            SpatialMediaTrack(source:.qqMusic,title:title,artist:"Synthetic artist",playing:playing,
+                              duration:180,position:12,updatedAt:ProcessInfo.processInfo.systemUptime)
+        }
+        func wait(_ sec:Double){RunLoop.main.run(until:Date().addingTimeInterval(sec))}
+        // Coverage of actual animation completion, not a tight timer
+        // expectation on the user's busy WindowServer.
+        func settle(_ condition: @autoclosure () -> Bool) {
+            let deadline=Date().addingTimeInterval(3)
+            while !condition(),Date()<deadline {wait(0.04)}
+        }
+        let inside=CGPoint(x:geometry.center,y:screen.frame.maxY-geometry.height/2)
+        let outside=CGPoint(x:screen.frame.minX+10,y:screen.frame.midY)
+        hud.presentNotchPeekFixture(screen:screen,track:track("Track A"),expanded:true)
+        let panel=try XCTUnwrap(hud.motionFixturePanel)
+        let header=try XCTUnwrap(hud.motionFixtureHeader as? IslandNotchHeaderView)
+        let windowID=panel.windowNumber
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,0)
+        hud.updateNotchPeekPointer(outside);wait(1.55)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.windowNumber,windowID)
+        XCTAssertEqual(panel.frame.height,geometry.height,accuracy:1)
+        XCTAssertEqual(panel.frame.maxY,screen.frame.maxY,accuracy:1)
+        XCTAssertTrue(header.fixtureVinylVisible)
+        let regions=geometry.shoulders(in:header.bounds.width)
+        XCTAssertTrue(regions.left.contains(header.fixtureVinylFrame))
+        XCTAssertTrue(header.fixtureWaveFrames.allSatisfy{regions.right.contains($0)})
+        XCTAssertEqual(header.fixtureMediaInk?.usingColorSpace(.sRGB),SpatialDockMediaPill.playbackAccent(for:.qqMusic).usingColorSpace(.sRGB))
+        XCTAssertEqual(header.fixtureVisibleMediaBars,5)
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,FinderMotion.shouldReduceMotion ? 0:5)
+        hud.updateNotchPeekTrackFixture(track("Track B"))
+        XCTAssertTrue(header.toolTip?.contains("Track B") == true)
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,FinderMotion.shouldReduceMotion ? 0:5)
+        hud.updateNotchPeekTrackFixture(track("Track B",playing:false))
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,0)
+        XCTAssertEqual(header.fixtureVisibleMediaBars,0)
+        hud.updateNotchPeekPointer(inside)
+        settle(abs(panel.frame.height-(geometry.height+58))<1)
+        XCTAssertEqual(panel.windowNumber,windowID)
+        XCTAssertEqual(panel.frame.height,geometry.height+58,accuracy:1)
+        hud.updateNotchPeekTrackFixture(track("Track C"));wait(0.05)
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,0)
+        hud.updateNotchPeekPointer(outside)
+        settle(abs(panel.frame.height-geometry.height)<1)
+        XCTAssertEqual(panel.frame.height,geometry.height,accuracy:1)
+        // A transient system HUD owns the same window and disables the
+        // waveform. Track changes during it stay in cache, not on top.
+        hud.presentMeterMotionFixture(level:0.42,duration:0.35)
+        XCTAssertEqual(hud.motionFixtureMode,"meter")
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,0)
+        hud.updateNotchPeekTrackFixture(track("New during volume"))
+        XCTAssertEqual(hud.motionFixtureMode,"meter")
+        settle(hud.motionFixtureMode=="peek")
+        XCTAssertEqual(hud.motionFixtureMode,"peek")
+        XCTAssertTrue(header.toolTip?.contains("New during volume") == true)
+        XCTAssertEqual(panel.windowNumber,windowID)
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,FinderMotion.shouldReduceMotion ? 0:5)
+        hud.updateNotchPeekTrackFixture(nil);wait(0.05)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,0)
+
+        // A real playing track can show briefly after fold even if the Dock
+        // already owns music; it must not remain as a second idle component.
+        hud.setDockMusicVisible(true)
+        hud.presentNotchPeekFixture(screen:screen,track:track("Track D"),expanded:true)
+        hud.updateNotchPeekPointer(outside);wait(0.55)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,FinderMotion.shouldReduceMotion ? 0:5)
+        wait(0.9)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,0)
+        hud.setDockMusicVisible(false)
+        hud.presentNotchPeekFixture(screen:screen,track:track("Track E"),expanded:true)
+        hud.updateNotchPeekPointer(outside);wait(0.65)
+        XCTAssertTrue(panel.isVisible)
+        hud.setDockMusicVisible(true)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(header.fixtureAnimatingMediaBars,0)
+        XCTAssertFalse(panel.isKeyWindow)
+    }
+
 }

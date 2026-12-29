@@ -72,6 +72,9 @@ struct SpatialDockPinnedInteractionKey: Equatable, Sendable {
 
 enum SpatialDockPinnedHereResult: Sendable, Equatable {
     case focused, movedHere, createdHere, fullscreenOnly, moveUnavailable, unavailable, contextChanged, notCreatedHere
+    // A native app-open was already submitted. Even if LaunchServices or
+    // presentation cannot be confirmed, never open a second time for this click.
+    case nativeOpenUnconfirmed
 }
 
 /// Fast initial probes are scoped to an explicit move; back off after the
@@ -116,6 +119,128 @@ enum SpatialDockPinnedMotionPolicy {
               let target = inventory.target(id:id,pid:pid,bounds:nil,reverseSpaces:reverseSpaces),
               target.scopeSpaceID == space, target.scopeDisplay == display else { return nil }
         return target
+    }
+}
+
+/// Only generic app-tile clicks may open a proven parked singleton through
+/// LaunchServices. A small real window is not a Stage Manager thumbnail.
+enum SpatialDockParkedNativeFocusPolicy {
+    static func isThumbnail(native: CGRect, ax: CGRect) -> Bool {
+        let values = [native.width, native.height, ax.width, ax.height]
+        return values.allSatisfy { $0.isFinite && $0 > 0 } &&
+            ax.width >= 320 && ax.height >= 240 &&
+            native.width >= 64 && native.height >= 48 &&
+            native.width <= min(320, ax.width * 0.45) &&
+            native.height <= min(320, ax.height * 0.45)
+    }
+
+    static func singleton(inventory: SpatialDockOrdinaryInventory, pid: pid_t, id: CGWindowID,
+                          display: CGDirectDisplayID, space: UInt64, axIDs: [CGWindowID],
+                          standard: Bool, minimized: Bool?, fullscreen: Bool?, axBounds: CGRect,
+                          reverseSpaces: (CGWindowID) -> Set<UInt64>?) -> Bool {
+        guard inventory.stageManagerEnabled, standard, minimized == false, fullscreen == false,
+              axIDs == [id], let owned = inventory.ownedLayerZeroIDs, owned.contains(id),
+              owned.count < 64, let record = inventory.records[id], record.pid == pid,
+              isThumbnail(native: record.bounds, ax: axBounds),
+              // The complete native inventory (not just visible documents)
+              // must contain no contradictory, remote or unknown siblings.
+              Set(inventory.records.keys).isSubset(of: owned),
+              inventory.desktops.filter({ $0.ordinaryIDs.contains(space) }).count == 1,
+              inventory.desktops.contains(where: { $0.display == display && $0.currentID == space && $0.isOrdinary }),
+              let target = inventory.target(id:id,pid:pid,bounds:nil,reverseSpaces:Set([space])),
+              target.scopeDisplay == display, target.scopeSpaceID == space else { return false }
+        for candidate in owned {
+            guard candidate != 0, let reverse = reverseSpaces(candidate),
+                  inventory.records[candidate].map({ $0.pid == pid && $0.id == candidate }) != false else { return false }
+            let forward = Set(inventory.orders.compactMap { $0.value.contains(candidate) ? $0.key : nil })
+            if candidate == id {
+                guard reverse == Set([space]), forward == reverse else { return false }
+            } else {
+                guard reverse.isEmpty, forward.isEmpty else { return false }
+            }
+        }
+        return true
+    }
+
+    static func isPresented(native: CGRect, ax: CGRect, previouslyParked: CGRect) -> Bool {
+        let values = [native.width, native.height, ax.width, ax.height, previouslyParked.width, previouslyParked.height]
+        guard values.allSatisfy({ $0.isFinite && $0 > 0 }), !isThumbnail(native:native,ax:ax) else { return false }
+        guard native.width >= previouslyParked.width * 1.5,
+              native.height >= previouslyParked.height * 1.5 else { return false }
+        return abs(native.width - ax.width) <= max(12, ax.width * 0.08) &&
+            abs(native.height - ax.height) <= max(12, ax.height * 0.08)
+    }
+}
+
+/// LaunchServices acceptance is not presentation. The one-shot state
+/// machine is driven on the AX worker, with injectable scheduling and
+/// observation for deterministic cancellation and timeout tests. It never
+/// monopolizes the worker while waiting for an asynchronous system reply.
+final class SpatialDockParkedNativeFocusAttempt: @unchecked Sendable {
+    enum Observation { case pending, presented, contextChanged }
+    private enum State { case idle, awaitingReply, verifying, finished }
+    private var state = State.idle
+    private var verifyDeadline: TimeInterval = 0
+    private let now: () -> TimeInterval
+    private let current: () -> Bool
+    private let canIssue: () -> Bool
+    private let schedule: (TimeInterval, @escaping @Sendable () -> Void) -> Void
+    private let issue: (@escaping @Sendable (Bool) -> Void) -> Void
+    private let observe: () -> Observation
+    private let complete: (SpatialDockPinnedHereResult) -> Void
+
+    init(now: @escaping () -> TimeInterval,
+         current: @escaping () -> Bool,
+         canIssue: @escaping () -> Bool,
+         schedule: @escaping (TimeInterval, @escaping @Sendable () -> Void) -> Void,
+         issue: @escaping (@escaping @Sendable (Bool) -> Void) -> Void,
+         observe: @escaping () -> Observation,
+         complete: @escaping (SpatialDockPinnedHereResult) -> Void) {
+        self.now=now; self.current=current; self.canIssue=canIssue; self.schedule=schedule; self.issue=issue
+        self.observe=observe; self.complete=complete
+    }
+
+    func start() {
+        guard state == .idle else { return }
+        guard current() else { finish(.contextChanged); return }
+        state = .awaitingReply
+        schedule(0.8) {
+            guard self.state == .awaitingReply else { return }
+            self.finish(self.current() ? .nativeOpenUnconfirmed : .contextChanged)
+        }
+        guard current(), canIssue(), current() else { finish(.contextChanged); return }
+        issue { accepted in
+            self.schedule(0) { self.reply(accepted) }
+        }
+    }
+
+    private func reply(_ accepted: Bool) {
+        guard state == .awaitingReply else { return }
+        guard current() else { finish(.contextChanged); return }
+        guard accepted else { finish(.nativeOpenUnconfirmed); return }
+        state = .verifying
+        verifyDeadline = now() + 0.6
+        poll()
+    }
+
+    private func poll() {
+        guard state == .verifying else { return }
+        guard current() else { finish(.contextChanged); return }
+        let observation = observe()
+        guard current() else { finish(.contextChanged); return }
+        switch observation {
+        case .presented: finish(.focused)
+        case .contextChanged: finish(.contextChanged)
+        case .pending:
+            if now() >= verifyDeadline { finish(.nativeOpenUnconfirmed) }
+            else { schedule(0.05) { self.poll() } }
+        }
+    }
+
+    private func finish(_ result: SpatialDockPinnedHereResult) {
+        guard state != .finished else { return }
+        state = .finished
+        complete(result)
     }
 }
 
@@ -1703,6 +1828,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     func openRunningPinnedAppHere(pid: pid_t, display: CGDirectDisplayID, displays: [SpatialDockDisplay],
                                   expectedIdentity: SpatialDockProcessIdentity, token: UInt64, expectedSpace: UInt64?,
                                   moveMode: SpatialDockAppMoveMode? = .singleWindow,
+                                  allowParkedNativeFocus: Bool = false,
                                   openOwnWindow: @escaping @MainActor @Sendable () -> Bool,
                                   completion: @escaping @MainActor @Sendable (SpatialDockPinnedHereResult) -> Void) {
         let submitted = ProcessInfo.processInfo.systemUptime
@@ -1830,6 +1956,18 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                                 display:display,space:space,reverseSpaces:SpatialDockSpaceScope.spaces(for:[wid])),
                                isInteractionCurrent(token) {
                                 DebugLog.info("SpatialDock", "pinnedHerePreferredLocal pid=\(pid) ms=\(Int((ProcessInfo.processInfo.systemUptime-axStarted)*1000))")
+                                // A generic tile does not select an explicit
+                                // sibling. A positively parked, attached
+                                // singleton can use native app-open once,
+                                // avoiding AXFrontmost/raise/activate retries.
+                                // No remote move or window chooser enters this
+                                // path; any missing evidence retains exact AX.
+                                if allowParkedNativeFocus, moveMode != nil, app.activationPolicy == .regular,
+                                   self.tryParkedNativeFocus(target, handle: handle, initial: inventory,
+                                            app: app, display: display, displays: displays, space: space,
+                                            expected: expectedIdentity, token: token, completion: completion) {
+                                    return
+                                }
                                 finishPinnedExisting(target,handle:handle,app:app,display:display,displays:displays,
                                                      space:space,expected:expectedIdentity,token:token,moved:false,completion:completion)
                                 return
@@ -2114,6 +2252,184 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             return reject("destinationChanged")
         }
         return isInteractionCurrent(token) || reject("supersededDuringTopology")
+    }
+
+    private static func stageManagerEnabled() -> Bool {
+        (CFPreferencesCopyAppValue("GloballyEnabled" as CFString,
+                                  "com.apple.WindowManager" as CFString) as? NSNumber)?.boolValue == true
+    }
+
+    private static func strictPinnedBool(_ name: String, element: AXUIElement, deadline: TimeInterval) -> Bool? {
+        guard preparePinnedAX(element,deadline:deadline) else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element,name as CFString,&value) == .success else { return nil }
+        return (value as? NSNumber)?.boolValue
+    }
+
+    private static func strictPinnedFrame(_ element: AXUIElement, deadline: TimeInterval) -> CGRect? {
+        guard preparePinnedAX(element,deadline:deadline) else { return nil }
+        var pos: CFTypeRef?, size: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element,kAXPositionAttribute as CFString,&pos) == .success,
+              preparePinnedAX(element,deadline:deadline),
+              AXUIElementCopyAttributeValue(element,kAXSizeAttribute as CFString,&size) == .success,
+              let pos, let size, CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero, dimensions = CGSize.zero
+        guard AXValueGetValue(pos as! AXValue,.cgPoint,&origin), AXValueGetValue(size as! AXValue,.cgSize,&dimensions),
+              origin.x.isFinite, origin.y.isFinite, dimensions.width.isFinite, dimensions.height.isFinite else { return nil }
+        return CGRect(origin:origin,size:dimensions)
+    }
+
+    /// This is an optimization of a verified generic app tile, not a
+    /// compatibility fallback. Fail closed to exact AX before issuing any
+    /// command. A native request already issued is terminal for that click.
+    private func tryParkedNativeFocus(_ target: SpatialDockWindow, handle: AXUIElement,
+                                      initial: SpatialDockOrdinaryInventory, app: NSRunningApplication,
+                                      display: CGDirectDisplayID, displays: [SpatialDockDisplay], space: UInt64,
+                                      expected: SpatialDockProcessIdentity, token: UInt64,
+                                      completion: @escaping @MainActor @Sendable (SpatialDockPinnedHereResult) -> Void) -> Bool {
+        let pid = target.pid, wid = target.id
+        guard initial.stageManagerEnabled, pid != getpid(), !app.isActive, !app.isHidden,
+              let owned = initial.ownedLayerZeroIDs, owned.contains(wid), owned.count < 64,
+              Set(initial.orders.values.flatMap { $0 }).intersection(owned) == Set([wid]),
+              let initialRecord = initial.records[wid], initialRecord.bounds.width <= 320, initialRecord.bounds.height <= 320,
+              let url = app.bundleURL?.standardizedFileURL, url.isFileURL, url.pathExtension.lowercased() == "app",
+              FileManager.default.fileExists(atPath:url.path) else { return false }
+        // The first inventory may be stale after AX discovery. Re-read a
+        // complete singleton AX list, then obtain fresh native forward,
+        // reverse and ownership proof on the same worker issuing the open.
+        let started = ProcessInfo.processInfo.systemUptime
+        let deadline = started + 0.26
+        guard let axFrame = Self.strictPinnedFrame(handle,deadline:deadline),
+              SpatialDockParkedNativeFocusPolicy.isThumbnail(native:initialRecord.bounds,ax:axFrame) else { return false }
+        var proofStage = "axSingleton", proofAccepted = false
+        defer {
+            if !proofAccepted {
+                DebugLog.info("SpatialDock","pinnedParkedNativeProofRejected pid=\(pid) stage=\(proofStage) elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime-started)*1000))")
+            }
+        }
+        let axApp = DockWindowActionExecutor.makeAXApp(pid)
+        var count: CFIndex = 0
+        guard Self.preparePinnedAX(axApp,deadline:deadline),
+              AXUIElementGetAttributeValueCount(axApp,kAXWindowsAttribute as CFString,&count) == .success,count == 1,
+              Self.preparePinnedAX(axApp,deadline:deadline) else { return false }
+        var windowsValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp,kAXWindowsAttribute as CFString,&windowsValue) == .success,
+              let windows = windowsValue as? [AXUIElement],windows.count == 1,
+              let only = windows.first,Self.preparePinnedAX(only,deadline:deadline) else { return false }
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(only,&owner) == .success, owner == pid,
+              SpatialDockAXWindowID.read(only) == wid, Self.preparePinnedAX(only,deadline:deadline),
+              DockWindowActionExecutor.copyString(kAXSubroleAttribute,from:only) == kAXStandardWindowSubrole,
+              Self.strictPinnedBool(kAXMinimizedAttribute,element:only,deadline:deadline) == false,
+              Self.strictPinnedBool("AXFullScreen",element:only,deadline:deadline) == false,
+              Self.preparePinnedAX(axApp,deadline:deadline) else { return false }
+        var focusedValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp,kAXFocusedWindowAttribute as CFString,&focusedValue) == .success,
+              let focusedValue,CFGetTypeID(focusedValue) == AXUIElementGetTypeID() else { return false }
+        let focused = focusedValue as! AXUIElement
+        var focusedOwner: pid_t = 0
+        guard Self.preparePinnedAX(focused,deadline:deadline),
+              AXUIElementGetPid(focused,&focusedOwner) == .success,focusedOwner == pid,
+              SpatialDockAXWindowID.read(focused) == wid else { return false }
+        proofStage = "nativeInventory"
+        guard ProcessInfo.processInfo.systemUptime < deadline, isInteractionCurrent(token),
+              let fresh = SpatialDockSpaceScope.ordinaryInventory(displays:displays,pid:pid) else { return false }
+        proofStage = "singletonMembership"
+        guard
+              SpatialDockParkedNativeFocusPolicy.singleton(inventory:fresh,pid:pid,id:wid,display:display,space:space,
+                  axIDs:[wid],standard:true,minimized:false,fullscreen:false,axBounds:axFrame,
+                  reverseSpaces:{
+                    guard ProcessInfo.processInfo.systemUptime < deadline,self.isInteractionCurrent(token) else { return nil }
+                    return SpatialDockSpaceScope.spaces(for:[$0])
+                  }) else { return false }
+        proofStage = "issueContext"
+        guard let parkedBounds = fresh.records[wid]?.bounds, ProcessInfo.processInfo.systemUptime < deadline,
+              NSWorkspace.shared.runningApplications.filter({ !$0.isTerminated && $0.bundleURL?.standardizedFileURL == url }).map(\.processIdentifier) == [pid],
+              pinnedContextCurrent(pid:pid,expected:expected,token:token,display:display,displays:displays,space:space),
+              Self.stageManagerEnabled(), !app.isActive, !app.isHidden,
+              ProcessInfo.processInfo.systemUptime < deadline else { return false }
+        proofAccepted = true
+        let proofMs = Int((ProcessInfo.processInfo.systemUptime-started)*1000)
+        DebugLog.info("SpatialDock","pinnedParkedNativeProof pid=\(pid) proofMs=\(proofMs) owned=\(fresh.ownedLayerZeroIDs?.count ?? 0)")
+        // NSWorkspace's asynchronous open invokes its callback on a
+        // concurrent queue; all the verification/state transitions return
+        // to this worker. No AppKit view or UI state is touched here.
+        let requestStarted = ProcessInfo.processInfo.systemUptime
+        let attempt = SpatialDockParkedNativeFocusAttempt(
+            now: { ProcessInfo.processInfo.systemUptime },
+            current: {
+                self.isInteractionCurrent(token) &&
+                    NSRunningApplication(processIdentifier:pid).flatMap(SpatialDockProcessIdentity.read) == expected &&
+                    Self.stageManagerEnabled()
+            },
+            canIssue: {
+                self.pinnedContextCurrent(pid:pid,expected:expected,token:token,display:display,displays:displays,space:space) &&
+                    SpatialDockSpaceScope.spaces(for:[wid]) == Set([space]) && self.isInteractionCurrent(token)
+            },
+            schedule: { delay, work in self.queue.asyncAfter(deadline:.now()+delay,execute:work) },
+            issue: { reply in
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                configuration.createsNewApplicationInstance = false
+                configuration.allowsRunningApplicationSubstitution = false
+                configuration.promptsUserIfNeeded = false
+                NSWorkspace.shared.openApplication(at:url,configuration:configuration) { running,error in
+                    let accepted = error == nil && running?.processIdentifier == pid &&
+                        running.flatMap(SpatialDockProcessIdentity.read) == expected
+                    DebugLog.info("SpatialDock","pinnedParkedNativeAccepted pid=\(pid) accepted=\(accepted) elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime-requestStarted)*1000))")
+                    reply(accepted)
+                }
+            },
+            observe: {
+                self.parkedNativePresentation(id:wid,pid:pid,display:display,displays:displays,space:space,
+                                              previouslyParked:parkedBounds)
+            },
+            complete: { result in
+                DebugLog.info("SpatialDock","pinnedParkedNativeFinished pid=\(pid) result=\(result) elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime-requestStarted)*1000))")
+                DispatchQueue.main.async { completion(result) }
+            })
+        attempt.start()
+        return true
+    }
+
+    private func parkedNativePresentation(id: CGWindowID, pid: pid_t, display: CGDirectDisplayID,
+                                          displays: [SpatialDockDisplay], space: UInt64,
+                                          previouslyParked: CGRect) -> SpatialDockParkedNativeFocusAttempt.Observation {
+        guard let topology = SpatialDockSpaceScope.topology(displays:displays) else { return .pending }
+        guard topology.contains(where:{ $0.display == display && $0.currentID == space && $0.isOrdinary }) else { return .contextChanged }
+        guard let reverse = SpatialDockSpaceScope.spaces(for:[id]) else { return .pending }
+        guard reverse == Set([space]) else { return .contextChanged }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return .pending }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.12
+        let axApp = DockWindowActionExecutor.makeAXApp(pid)
+        var value: CFTypeRef?
+        guard Self.preparePinnedAX(axApp,deadline:deadline),
+              AXUIElementCopyAttributeValue(axApp,kAXFocusedWindowAttribute as CFString,&value) == .success,
+              let value,CFGetTypeID(value) == AXUIElementGetTypeID() else { return .pending }
+        let focused = value as! AXUIElement
+        var owner: pid_t = 0
+        guard Self.preparePinnedAX(focused,deadline:deadline), AXUIElementGetPid(focused,&owner) == .success,
+              owner == pid,SpatialDockAXWindowID.read(focused) == id,
+              Self.strictPinnedBool(kAXMinimizedAttribute,element:focused,deadline:deadline) == false,
+              Self.strictPinnedBool("AXFullScreen",element:focused,deadline:deadline) == false,
+              let axFrame = Self.strictPinnedFrame(focused,deadline:deadline),
+              let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow],id) as? [[String:Any]],
+              let row = rows.first(where:{ ($0[kCGWindowNumber as String] as? CGWindowID) == id &&
+                                           ($0[kCGWindowOwnerPID as String] as? pid_t) == pid }),
+              row[kCGWindowLayer as String] as? Int == 0,
+              row[kCGWindowIsOnscreen as String] as? Bool == true,
+              (row[kCGWindowAlpha as String] as? Double ?? 0) > 0.01,
+              let bounds = row[kCGWindowBounds as String] as? [String:Any],
+              let cgFrame = CGRect(dictionaryRepresentation:bounds as CFDictionary),
+              SpatialDockParkedNativeFocusPolicy.isPresented(native:cgFrame,ax:axFrame,previouslyParked:previouslyParked) else { return .pending }
+        // A thumbnail may have reported isOnscreen throughout; the
+        // selected ID, actual expanded geometry and accepted Space all
+        // have to agree. Re-read after the foreign AX/CG messages.
+        guard let finalTopology = SpatialDockSpaceScope.topology(displays:displays),
+              finalTopology.contains(where:{ $0.display == display && $0.currentID == space && $0.isOrdinary }),
+              SpatialDockSpaceScope.spaces(for:[id]) == Set([space]),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return .contextChanged }
+        return .presented
     }
 
     private func pollPinnedProcessMove(_ ids: Set<CGWindowID>, app: NSRunningApplication,
@@ -2522,6 +2838,19 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         let deadline = started + SpatialDockPinnedMotionPolicy.exactFocusBudget
         guard isInteractionCurrent(token), shouldProceed() else { return false }
         let axApp = DockWindowActionExecutor.makeAXApp(app.processIdentifier)
+        var selectedCode: Int32?, frontmostCode: Int32?, raiseCode: Int32?
+        var selectMs = 0, frontmostMs = 0, raiseMs = 0, nativeMs = 0, polls = 0
+        var nativeAccepted: Bool?
+        func timedAX(_ body: () -> AXError) -> (Int32, Int) {
+            let began = ProcessInfo.processInfo.systemUptime
+            let status = body()
+            return (status.rawValue, Int((ProcessInfo.processInfo.systemUptime-began)*1000))
+        }
+        func requestNativeActivation() {
+            let began = ProcessInfo.processInfo.systemUptime
+            nativeAccepted = app.activate(options:[])
+            nativeMs += Int((ProcessInfo.processInfo.systemUptime-began)*1000)
+        }
         func prepare(_ element: AXUIElement) -> Bool {
             guard isInteractionCurrent(token),
                   let timeout = SpatialDockPinnedMotionPolicy.axTimeout(remaining:deadline-ProcessInfo.processInfo.systemUptime) else { return false }
@@ -2531,13 +2860,14 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
         }
         func exactFocused() -> Bool {
+            polls += 1
             guard active(),prepare(axApp) else { return false }
             var current: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp,kAXFocusedWindowAttribute as CFString,&current) == .success,
                   let current,CFGetTypeID(current)==AXUIElementGetTypeID() else { return false }
             let reference = current as! AXUIElement
             var owner: pid_t = 0
-            guard AXUIElementGetPid(reference,&owner) == .success,owner == app.processIdentifier else { return false }
+            guard prepare(reference), AXUIElementGetPid(reference,&owner) == .success,owner == app.processIdentifier else { return false }
             // Some Electron providers vend a fresh reference to the same
             // window. The exact stable ID/owner, not only CFEqual, confirms it.
             let id = SpatialDockAXWindowID.read(reference)
@@ -2551,7 +2881,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         let plan = SpatialDockPinnedMotionPolicy.exactFocusPlan(active:active(),focused:exactFocused())
         var stage = "initial"
         func report(_ confirmed: Bool) -> Bool {
-            DebugLog.info("SpatialDock", "pinnedHereExactFocus pid=\(app.processIdentifier) plan=\(plan) confirmed=\(confirmed) stage=\(stage) elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime-started)*1000))")
+            DebugLog.info("SpatialDock", "pinnedHereExactFocus pid=\(app.processIdentifier) plan=\(plan) confirmed=\(confirmed) stage=\(stage) elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime-started)*1000)) selectCode=\(selectedCode.map(String.init) ?? "-") selectMs=\(selectMs) frontmostCode=\(frontmostCode.map(String.init) ?? "-") frontmostMs=\(frontmostMs) raiseCode=\(raiseCode.map(String.init) ?? "-") raiseMs=\(raiseMs) nativeAccepted=\(nativeAccepted.map(String.init) ?? "-") nativeMs=\(nativeMs) polls=\(polls)")
             return confirmed
         }
         var raised = false
@@ -2562,12 +2892,12 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         case .raiseOnly:
             stage = "raise"
             guard mutationAllowed(),prepare(handle) else { return report(false) }
-            _ = AXUIElementPerformAction(handle,kAXRaiseAction as CFString)
+            (raiseCode,raiseMs) = timedAX { AXUIElementPerformAction(handle,kAXRaiseAction as CFString) }
             raised = true
         case .selectThenActivate:
             stage = "selectMain"
             guard mutationAllowed(),prepare(handle) else { return report(false) }
-            _ = AXUIElementSetAttributeValue(handle,kAXMainAttribute as CFString,kCFBooleanTrue)
+            (selectedCode,selectMs) = timedAX { AXUIElementSetAttributeValue(handle,kAXMainAttribute as CFString,kCFBooleanTrue) }
             if exactFocused() { return report(shouldProceed()) }
             if app.isHidden {
                 stage = "unhide"
@@ -2578,11 +2908,11 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             if !active() {
                 stage = "frontmost"
                 guard mutationAllowed(),prepare(axApp) else { return report(false) }
-                let frontmost = AXUIElementSetAttributeValue(axApp,kAXFrontmostAttribute as CFString,kCFBooleanTrue)
-                if frontmost != .success,!active(),allowNativeRecovery,mutationAllowed() {
+                (frontmostCode,frontmostMs) = timedAX { AXUIElementSetAttributeValue(axApp,kAXFrontmostAttribute as CFString,kCFBooleanTrue) }
+                if frontmostCode != AXError.success.rawValue,!active(),allowNativeRecovery,mutationAllowed() {
                     stage = "nativeRecovery"
                     nativeRecoveryIssued = true
-                    _ = app.activate(options:[])
+                    requestNativeActivation()
                     DebugLog.info("SpatialDock","pinnedHereExactNativeRecovery pid=\(app.processIdentifier) reason=axFrontmostRejected")
                 }
             }
@@ -2596,13 +2926,13 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 stage = "raiseRecovery"
                 guard mutationAllowed(),prepare(handle) else { return report(false) }
                 raised = true
-                _ = AXUIElementPerformAction(handle,kAXRaiseAction as CFString)
+                (raiseCode,raiseMs) = timedAX { AXUIElementPerformAction(handle,kAXRaiseAction as CFString) }
                 DebugLog.info("SpatialDock","pinnedHereExactRaiseRecovery pid=\(app.processIdentifier)")
             } else if plan == .selectThenActivate,!active(),allowNativeRecovery,!nativeRecoveryIssued,elapsed >= 0.18 {
                 stage = "nativeRecovery"
                 guard mutationAllowed() else { return report(false) }
                 nativeRecoveryIssued = true
-                _ = app.activate(options:[])
+                requestNativeActivation()
                 DebugLog.info("SpatialDock","pinnedHereExactNativeRecovery pid=\(app.processIdentifier) reason=axActivationUnconfirmed")
             }
             let remaining = deadline-ProcessInfo.processInfo.systemUptime

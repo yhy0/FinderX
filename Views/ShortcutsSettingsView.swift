@@ -14,6 +14,10 @@ final class ShortcutsSettingsView: NSObject {
     // MARK: - 1. 聚焦搜索与命令面板
     private let spotlightHotKeySwitch = NSSwitch()
     private let spotlightShortcutRecorder = ClipboardShortcutRecorderButton()
+    private let directoryUsageSwitch=NSSwitch()
+    private let githubAliasField=NSTextField(string:"gh")
+    private let googleAliasField=NSTextField(string:"g")
+    private let aliasFeedback=NSTextField(labelWithString:"")
 
     // MARK: - 2. 剪贴板历史
     private let clipboardShortcutRecorder = ClipboardShortcutRecorderButton()
@@ -96,6 +100,38 @@ final class ShortcutsSettingsView: NSObject {
         ])
         stack.addArrangedSubview(card)
         card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        directoryUsageSwitch.target=self
+        directoryUsageSwitch.action=#selector(directoryUsageChanged)
+        let clearHistory=NSButton(title:L("清空记录","Clear History"),target:self,action:#selector(clearDirectoryUsage))
+        clearHistory.bezelStyle = .rounded
+        let historyControls=NSStackView(views:[clearHistory,directoryUsageSwitch])
+        historyControls.orientation = .horizontal;historyControls.alignment = .centerY;historyControls.spacing=8
+        for (field,label) in [(githubAliasField,"GitHub"),(googleAliasField,"Google")] {
+            field.placeholderString=L("停用","Off")
+            field.setAccessibilityLabel(label+L(" 搜索别名"," Search Alias"))
+            field.font = .monospacedSystemFont(ofSize:13,weight:.regular)
+            field.widthAnchor.constraint(equalToConstant:92).isActive=true
+            field.target=self;field.action=#selector(saveWebSearchAliases)
+        }
+        let save=NSButton(title:L("保存","Save"),target:self,action:#selector(saveWebSearchAliases))
+        save.bezelStyle = .rounded
+        aliasFeedback.font = .systemFont(ofSize:11)
+        aliasFeedback.textColor = .secondaryLabelColor
+        let aliasControls=NSStackView(views:[save,aliasFeedback])
+        aliasControls.orientation = .horizontal;aliasControls.alignment = .centerY;aliasControls.spacing=8
+        let suggestions=SettingsUI.makeCard(rows:[
+            SettingsUI.makeRow(title:L("常用目录优先","Prioritize Frequently Opened Folders"),
+                subtitle:L("仅在本机记录明确打开的目录，关闭会清空记录；名称相关性始终优先","Learn explicit folder visits locally; disabling clears history. Filename relevance stays first."),control:historyControls),
+            SettingsUI.makeRow(title:L("GitHub 搜索别名","GitHub Search Alias"),
+                subtitle:L("例如 gh FinderX，回车用默认浏览器搜索仓库","For example gh FinderX, then Return to search repositories"),control:githubAliasField),
+            SettingsUI.makeRow(title:L("Google 搜索别名","Google Search Alias"),
+                subtitle:L("例如 g SwiftUI，回车用默认浏览器搜索","For example g SwiftUI, then Return to search"),control:googleAliasField),
+            SettingsUI.makeRow(title:L("网页搜索快捷词","Web Search Keywords"),
+                subtitle:L("别名可自定义，清空即停用；输入时不联网","Customize aliases or leave empty to disable; typing never sends a network request."),control:aliasControls)
+        ])
+        stack.addArrangedSubview(suggestions)
+        suggestions.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
     }
 
     // MARK: - Category 2: 剪贴板历史
@@ -250,6 +286,9 @@ final class ShortcutsSettingsView: NSObject {
         spotlightHotKeySwitch.state = s.spotlightGlobalHotKeyEnabled ? .on : .off
         spotlightShortcutRecorder.shortcut = s.spotlightHotKey
         spotlightShortcutRecorder.isEnabled = s.spotlightGlobalHotKeyEnabled
+        directoryUsageSwitch.state=DirectoryUsageStore.shared.isEnabled ? .on:.off
+        githubAliasField.stringValue=s.spotlightGitHubSearchAlias
+        googleAliasField.stringValue=s.spotlightGoogleSearchAlias
 
         clipboardShortcutRecorder.shortcut = s.clipboardHotKey
         if let idx = ClipboardQuickPasteModifier.allCases.firstIndex(of: s.clipboardQuickPasteModifier) {
@@ -288,6 +327,33 @@ final class ShortcutsSettingsView: NSObject {
         let on = (spotlightHotKeySwitch.state == .on)
         AppSettings.shared.spotlightGlobalHotKeyEnabled = on
         spotlightShortcutRecorder.isEnabled = on
+    }
+
+    @objc private func directoryUsageChanged() {
+        DirectoryUsageStore.shared.setEnabled(directoryUsageSwitch.state == .on)
+    }
+    @objc private func clearDirectoryUsage() {
+        let alert=NSAlert()
+        alert.messageText=L("清空常用目录记录？","Clear frequently opened folders?")
+        alert.informativeText=L("仅清空排序使用记录，不会删除任何文件或目录。","Only local ranking history is removed. No files or folders are deleted.")
+        alert.addButton(withTitle:L("清空记录","Clear History"))
+        alert.addButton(withTitle:L("取消","Cancel"))
+        if let window=search.window {
+            alert.beginSheetModal(for:window){response in
+                if response == .alertFirstButtonReturn {MainActor.assumeIsolated{DirectoryUsageStore.shared.clear()}}
+            }
+        }
+    }
+    @objc private func saveWebSearchAliases() {
+        if AppSettings.shared.setSpotlightWebSearchAliases(github:githubAliasField.stringValue,google:googleAliasField.stringValue) {
+            aliasFeedback.stringValue=L("已保存","Saved")
+            aliasFeedback.textColor = .secondaryLabelColor
+            githubAliasField.stringValue=AppSettings.shared.spotlightGitHubSearchAlias
+            googleAliasField.stringValue=AppSettings.shared.spotlightGoogleSearchAlias
+        } else {
+            aliasFeedback.stringValue=L("别名无效或重复","Invalid or duplicate alias")
+            aliasFeedback.textColor = .systemRed
+        }
     }
 
     @objc private func resetSpotlightShortcutClicked() {

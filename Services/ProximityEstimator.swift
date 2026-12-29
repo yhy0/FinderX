@@ -653,6 +653,154 @@ struct PresenceAutoLockGate {
     }
 }
 
+/// Which registered devices have actually been confirmed near during this
+/// unlocked session. Physical proximity (all registered devices) remains
+/// independent of the action gate (only devices in the session's baseline).
+struct PresenceLockSession: Equatable {
+    struct Progress: Equatable {
+        let confirmationRemaining: Int
+        let idleRemaining: Int?
+    }
+    var monitoredDeviceIDs: Set<UUID> = []
+    var state: PresenceState = .unknown
+    var progress: Progress? = nil
+}
+
+/// Session-level arming, above the existing measured/loss protection rules.
+/// An absent registered device is never itself a new departure. It joins
+/// automatically after independent fresh near receipts. A successful OS
+/// unlock or HID cancellation consumes the old departure and starts a new
+/// baseline, even when neither device has returned (e.g. delegated access).
+struct PresenceSessionAutoLockGate {
+    private var gate = PresenceAutoLockGate()
+    private var epoch: TimeInterval?
+    private var registeredIDs: Set<UUID>?
+    private var previousMode: PresenceDeviceMatchMode?
+    private var candidateReceipts: [UUID: TimeInterval] = [:]
+    private var cancelledByActivity = false
+    private(set) var session = PresenceLockSession()
+    var timing: PresenceAutoLockGate.Timing? { gate.timing }
+
+    mutating func reset(at now: TimeInterval) {
+        self = Self()
+        if now.isFinite { epoch = now }
+    }
+
+    mutating func markAttempted() { gate.markAttempted() }
+
+    mutating func evaluate(state: PresenceState, telemetry: [PresenceTrustedDeviceTelemetry],
+                           now: TimeInterval, hidIdle: TimeInterval?, scanHealthy: Bool,
+                           screenLocked: Bool, enabled: Bool,
+                           protectionSeconds: TimeInterval = TimeInterval(PresenceDepartureProtection.recommendedSeconds),
+                           matchMode: PresenceDeviceMatchMode = .anyTrustedNear,
+                           otherAdvertisementTime: TimeInterval? = nil) -> PresenceLockStatus {
+        guard enabled else { reset(at: now); return .disabled }
+        guard now.isFinite, scanHealthy else { reset(at: now); return .unavailable }
+        // Never enroll a device while the screen is locked. A later OS
+        // unlock starts a fresh epoch; old packets cannot be reused.
+        guard !screenLocked else { reset(at: now); return .screenLocked }
+
+        session.progress = nil
+        let ids = Set(telemetry.map { $0.device.id })
+        guard !ids.isEmpty, ids.count == telemetry.count else {
+            reset(at: now); return .notArmed
+        }
+        if (registeredIDs != nil && registeredIDs != ids) ||
+            (previousMode != nil && previousMode != matchMode) ||
+            (epoch.map { now < $0 } == true) {
+            reset(at: now)
+        }
+        registeredIDs = ids
+        previousMode = matchMode
+        if epoch == nil { epoch = now }
+        guard let epoch else { return .notArmed }
+
+        // The estimator's aggregate is an independent input invariant. Never
+        // use a contradictory snapshot to make a session departure eligible.
+        guard state == matchMode.aggregate(telemetry) else {
+            reset(at: now); return .uncertain
+        }
+
+        for item in telemetry where !session.monitoredDeviceIDs.contains(item.device.id) {
+            let id = item.device.id
+            let freshness = max(2.5, min(8.0, (item.intervalP90 ?? 0) * 2.5))
+            let continuity = max(freshness, min(60, item.softLossSeconds))
+            guard item.state == .near, item.evidence == .near,
+                  let age = item.ageSeconds, age.isFinite, age >= 0, age < continuity else {
+                candidateReceipts.removeValue(forKey: id); continue
+            }
+            let receipt = now - age
+            guard receipt > epoch else { candidateReceipts.removeValue(forKey: id); continue }
+            if let candidate = candidateReceipts[id], now - candidate > continuity {
+                candidateReceipts.removeValue(forKey: id)
+            }
+            // A wearable may advertise only every tens of seconds. Keep the
+            // first receipt across its learned normal cadence, but never
+            // count a stale snapshot or a contradictory new packet as near.
+            guard age <= freshness else { continue }
+            guard item.strongNearPacket else {
+                if let candidate = candidateReceipts[id], receipt - candidate >= 0.40 - 0.001 {
+                    candidateReceipts.removeValue(forKey: id)
+                }
+                continue
+            }
+            if let candidate = candidateReceipts[id] {
+                let delta = receipt - candidate
+                if delta < -0.01 || delta > continuity {
+                    candidateReceipts[id] = receipt
+                } else if delta >= 0.40 - 0.001 {
+                    session.monitoredDeviceIDs.insert(id)
+                    candidateReceipts.removeValue(forKey: id)
+                }
+            } else {
+                candidateReceipts[id] = receipt
+            }
+        }
+
+        let monitored = telemetry.filter { session.monitoredDeviceIDs.contains($0.device.id) }
+        session.state = matchMode.aggregate(monitored)
+        guard !monitored.isEmpty else {
+            return cancelledByActivity ? .activityVeto : .notArmed
+        }
+        cancelledByActivity = false
+
+        // Any-device mode retains its hard veto for a nearby registered peer,
+        // even during the two-receipt enrollment window. Never lock merely
+        // because the returning peer hasn't been added to the session yet.
+        if matchMode == .anyTrustedNear, state == .near, session.state != .near {
+            // Consume the old departure instead of letting one transient
+            // returning receipt restart a lock against the already-absent
+            // monitored peer. The returning peer must establish a new baseline.
+            reset(at: now)
+            session.state = .near
+            return .deviceConflict
+        }
+
+        // Unlock/reset is affirmative permission to use the Mac. Do not
+        // borrow idle seconds from the previous locked session.
+        let sessionIdle = hidIdle.map { $0.isFinite && $0 >= 0 ? min($0, max(0, now - epoch)) : $0 }
+        let status = gate.evaluate(state: session.state, telemetry: monitored, now: now,
+                                   hidIdle: sessionIdle, scanHealthy: true, screenLocked: false,
+                                   enabled: true, protectionSeconds: protectionSeconds,
+                                   matchMode: matchMode, otherAdvertisementTime: otherAdvertisementTime)
+        if let timing = gate.timing {
+            let confirmation = Int(ceil(max(0, timing.requiredDelay - timing.confirmedAge)))
+            let idleRemaining = sessionIdle.flatMap { idle in
+                idle.isFinite && idle >= 0 ? Int(ceil(max(0, timing.requiredIdle - idle))) : nil
+            }
+            session.progress = .init(confirmationRemaining: confirmation, idleRemaining: idleRemaining)
+        }
+        if status == .activityVeto {
+            // Input after departure consumes that episode. Rebuild using
+            // new independent nearby receipts, not the distant device's
+            // continued weak signal. Other present peers can rejoin promptly.
+            reset(at: now)
+            cancelledByActivity = true
+        }
+        return status
+    }
+}
+
 /// Pure policy engine deciding whether a presence transition should lock the screen,
 /// wake the display, or pause media — enforcing manual-lock guard, sleep safety, and wake cooldown.
 enum PresencePolicyAction: Equatable {
@@ -673,6 +821,7 @@ struct PresencePolicyInput: Equatable {
     var autoLockAuthorized = false
     var autoLockEvidence: PresenceAutoLockGate.EvidenceKind? = nil
     var confirmedDepartureForWakeGuard = false
+    var autoLockState: PresenceState? = nil
 }
 
 struct PresencePolicyDecision: Equatable {
@@ -709,9 +858,10 @@ enum PresencePolicyEngine {
         // An explicit independent accelerated gate may authorize while BLE state
         // remains unknown. The wake/manual-guard transition above remains
         // unchanged and an unknown state alone can never authorize a lock.
-        let corroboratedAuthorization = input.currentState == .unknown &&
+        let lockState = input.autoLockState ?? input.currentState
+        let corroboratedAuthorization = lockState == .unknown &&
             input.config.matchMode == .allTrustedNear && input.autoLockEvidence?.isAcceleratedRadioEvidence == true
-        if (input.currentState == .away || corroboratedAuthorization) && input.autoLockAuthorized &&
+        if (lockState == .away || corroboratedAuthorization) && input.autoLockAuthorized &&
             input.config.lockOnAwayEnabled && !input.isScreenLocked {
             actions.append(.lockScreen(pauseMedia: input.config.pauseMediaOnAway))
         }

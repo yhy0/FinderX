@@ -783,10 +783,12 @@ private final class DockHoverPanel: NSPanel {
     func render(_ result: DockHoverResult, anchor: CGRect, screen: NSScreen, spatial: Bool = false,
                 fullscreenReveal: Bool = false) -> Bool {
         clearRows()
-        if fullscreenReveal {
-            level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-            collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        }
+        let targetLevel:NSWindow.Level=fullscreenReveal ? .init(rawValue:NSWindow.Level.statusBar.rawValue+1):.floating
+        let targetBehavior:NSWindow.CollectionBehavior=fullscreenReveal
+            ? [.canJoinAllSpaces,.fullScreenAuxiliary,.stationary,.ignoresCycle]
+            : [.canJoinAllSpaces,.transient,.ignoresCycle]
+        if level != targetLevel {level=targetLevel}
+        if collectionBehavior != targetBehavior {collectionBehavior=targetBehavior}
         let gap: CGFloat = spatial ? 8 : 30
         let available = DockHoverLayout.availablePanelFrame(anchor: anchor, screenFrame: screen.frame, visible: screen.visibleFrame, forceBottom: spatial, gap: gap)
         if spatial {
@@ -968,6 +970,21 @@ private final class DockHoverPanel: NSPanel {
 final class DockHoverWindowListService {
     static let shared = DockHoverWindowListService()
     private let probe: DockHoverWindowProbe
+    private let noninteractivePreviewForTesting: Bool
+    #if DEBUG
+    var qaMotionRecorder: ((String,Double)->Void)?
+    #endif
+    private func motionTraceStart()->Double? {
+        #if DEBUG
+        if qaMotionRecorder != nil {return CACurrentMediaTime()}
+        #endif
+        return nil
+    }
+    private func motionTraceEnd(_ stage:String,_ start:Double?) {
+        #if DEBUG
+        if let start {qaMotionRecorder?(stage,(CACurrentMediaTime()-start)*1000)}
+        #endif
+    }
     private let pointerLocation: () -> CGPoint
     private let installEventMonitors: Bool
     private var globalMonitor: Any?
@@ -980,6 +997,8 @@ final class DockHoverWindowListService {
     private var paused = false
     private var systemAsleep = false, displayAsleep = false, sessionInactive = false
     private var panel: DockHoverPanel?
+    private var parkedPreviewPanel: DockHoverPanel?
+    private var parkedPreviewRelease: DispatchWorkItem?
     private var dropPreview: DockWindowDropPreviewPanel?
     private var currentAppIcon: NSImage?
     private var anchor: CGRect?
@@ -1007,6 +1026,20 @@ final class DockHoverWindowListService {
         let anchor: () -> CGRect?
         let fallbackName: () -> Void
     }
+    /// Pointer sweeps offer a lightweight candidate. Process identity,
+    /// accessibility permission and display geometry are verified only
+    /// after the existing hover dwell, never on every icon we pass over.
+    private struct SpatialCandidate {
+        weak var owner: AnyObject?
+        let entry: SpatialDockRailItem
+        let displayID: CGDirectDisplayID
+        let runningPID: (() -> pid_t?)?
+        let fullscreenReveal: Bool
+        let allowsScopedDrag: Bool
+        let anchor: () -> CGRect?
+        let fallbackName: () -> Void
+    }
+    private var spatialCandidate: SpatialCandidate?
     private var spatial: SpatialIntent?
     private var spatialFallback = false
     private var spatialRetried = false
@@ -1019,7 +1052,8 @@ final class DockHoverWindowListService {
     // Opt-in fixtures can redact CGWindowName to exercise the permission-free
     // flow through the actual hover panel, not just the inventory helper.
     init(pointerLocation: @escaping () -> CGPoint = { NSEvent.mouseLocation }, installEventMonitors: Bool = true,
-         redactWindowTitlesForTesting: Bool = false) {
+         redactWindowTitlesForTesting: Bool = false, noninteractivePreviewForTesting: Bool = false) {
+        self.noninteractivePreviewForTesting = noninteractivePreviewForTesting
         self.probe = DockHoverWindowProbe(redactTitles: redactWindowTitlesForTesting)
         self.pointerLocation = pointerLocation
         self.installEventMonitors = installEventMonitors
@@ -1038,7 +1072,7 @@ final class DockHoverWindowListService {
     }
     func stop() {
         enabled = false
-        removeMonitors(); dismiss(); probe.clearProfileMemory()
+        removeMonitors(); dismiss(); releaseParkedPreview(); probe.clearProfileMemory()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         workspaceObservers.removeAll()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver); self.screenObserver = nil }
@@ -1092,37 +1126,64 @@ final class DockHoverWindowListService {
             if spatialFallback { return false }
             cancelLeave(); return true
         }
-        guard let pid = entry.appPID ?? runningPID?() else {
-            endSpatialHover(owner: owner, immediately: true); return false
+        if let candidate=spatialCandidate,candidate.owner === owner,candidate.entry.id==entry.id,
+           candidate.entry.appPID==entry.appPID,candidate.entry.unifiedIdentity==entry.unifiedIdentity,
+           candidate.entry.group?.scopeSpaceID==entry.group?.scopeSpaceID,
+           candidate.entry.runningElsewhere==entry.runningElsewhere,
+           candidate.allowsScopedDrag==allowsScopedDrag,candidate.displayID==displayID,
+           candidate.fullscreenReveal==fullscreenReveal {
+            if spatialFallback {return false}
+            cancelLeave();return true
         }
-        let group = entry.group ?? SpatialDockAppGroup(pid: pid, windows: [])
-        // Our own list uses NSApp.windows on the main thread. Only another
-        // process needs the Accessibility window probe.
-        guard let running = NSRunningApplication(processIdentifier: group.pid),
-              !excluded.contains(running.bundleIdentifier?.lowercased() ?? ""),
-              let identity = SpatialDockProcessIdentity.read(running),
-              !entry.isUnifiedApplication || entry.permitsUnifiedPID(pid, identity: identity),
-              group.pid == getpid() || PermissionManager.isGranted(.accessibility) else {
-            endSpatialHover(owner: owner, immediately: true)
-            return false
+        guard entry.appPID != nil || (entry.runningElsewhere && runningPID != nil) else {
+            endSpatialHover(owner:owner,immediately:true);return false
         }
-        let displays = NSScreen.screens.compactMap { screen -> SpatialDockDisplay? in
-            guard let id = SpatialDockController.displayID(screen) else { return nil }
-            return SpatialDockDisplay(id: id, bounds: CGDisplayBounds(id))
-        }
-        guard let display = displays.first(where: { $0.id == displayID }) else { return false }
         dismiss()
-        spatial = SpatialIntent(owner: owner, id: entry.id, group: group, display: display, displays: displays,
-                                identity: identity, allowsScopedDrag: allowsScopedDrag, fullscreenReveal: fullscreenReveal, anchor: anchor, fallbackName: fallbackName)
-        targetPID = group.pid
-        let requested = token
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.token == requested else { return }
-            self.pending = nil; self.beginSpatialProbe(token: requested)
+        spatialCandidate=SpatialCandidate(owner:owner,entry:entry,displayID:displayID,
+            runningPID:runningPID,fullscreenReveal:fullscreenReveal,allowsScopedDrag:allowsScopedDrag,
+            anchor:anchor,fallbackName:fallbackName)
+        targetPID=entry.appPID
+        let requested=token
+        let work=DispatchWorkItem{[weak self] in
+            guard let self,self.token==requested else{return}
+            self.pending=nil;self.resolveSpatialCandidate(token:requested)
         }
-        pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + DockHoverLayout.dwellSeconds, execute: work)
+        pending=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+DockHoverLayout.dwellSeconds,execute:work)
         return true
+    }
+
+    private func resolveSpatialCandidate(token requested:UInt64) {
+        let trace=motionTraceStart();defer{motionTraceEnd("preview.resolve",trace)}
+        guard token==requested,let candidate=spatialCandidate,let owner=candidate.owner,
+              enabled,!paused,!choosing,
+              let rect=candidate.anchor(),rect.insetBy(dx:-7,dy:-7).contains(pointerLocation()) else {
+            if token==requested {dismiss()};return
+        }
+        guard !inFlight else{return} // one live AX probe; completion rearms current intent
+        func fallback() {
+            spatialFallback=true
+            candidate.fallbackName()
+        }
+        let entry=candidate.entry
+        guard let pid=entry.appPID ?? candidate.runningPID?() else {fallback();return}
+        let group=entry.group ?? SpatialDockAppGroup(pid:pid,windows:[])
+        guard let running=NSRunningApplication(processIdentifier:group.pid),
+              !excluded.contains(running.bundleIdentifier?.lowercased() ?? ""),
+              let identity=SpatialDockProcessIdentity.read(running),
+              !entry.isUnifiedApplication || entry.permitsUnifiedPID(pid,identity:identity),
+              group.pid==getpid() || PermissionManager.isGranted(.accessibility) else {fallback();return}
+        let displays=NSScreen.screens.compactMap{screen -> SpatialDockDisplay? in
+            guard let id=SpatialDockController.displayID(screen) else{return nil}
+            return SpatialDockDisplay(id:id,bounds:CGDisplayBounds(id))
+        }
+        guard let display=displays.first(where:{$0.id==candidate.displayID}) else {fallback();return}
+        spatialCandidate=nil
+        spatial=SpatialIntent(owner:owner,id:entry.id,group:group,display:display,displays:displays,
+            identity:identity,allowsScopedDrag:candidate.allowsScopedDrag,fullscreenReveal:candidate.fullscreenReveal,
+            anchor:candidate.anchor,fallbackName:candidate.fallbackName)
+        targetPID=group.pid
+        beginSpatialProbe(token:requested)
     }
 
     /// The fullscreen/edge reveal must remain present while a user crosses
@@ -1133,7 +1194,7 @@ final class DockHoverWindowListService {
     }
 
     func endSpatialHover(owner: AnyObject, immediately: Bool = false) {
-        guard spatial?.owner === owner else { return }
+        guard spatial?.owner === owner || spatialCandidate?.owner === owner else { return }
         if immediately || panel == nil { dismiss() }
         else { handle(type: .mouseMoved, point: pointerLocation()) }
     }
@@ -1177,7 +1238,8 @@ final class DockHoverWindowListService {
 
     private func resumeLatestIntent() {
         guard pending == nil else { return }
-        if spatial != nil, !spatialFallback { beginSpatialProbe(token: token) }
+        if spatialCandidate != nil, !spatialFallback {resolveSpatialCandidate(token:token)}
+        else if spatial != nil, !spatialFallback { beginSpatialProbe(token: token) }
         else if let intended = dwellPoint { beginProbe(token: token, point: intended) }
     }
 
@@ -1208,13 +1270,23 @@ final class DockHoverWindowListService {
         guard let result = localResult(unresolved), !result.rows.isEmpty else { return false }
         // A single resolved window is not a windowless running app. Present
         // the same compact card, with exact selection/drag capabilities.
-        let panel = DockHoverPanel(); panel.onChoose = { [weak self] id in self?.choose(id) }
+        let trace=motionTraceStart()
+        defer{motionTraceEnd("preview.present",trace)}
+        let initTrace=motionTraceStart()
+        let reused = parkedPreviewPanel != nil
+        let panel = takeParkedPreview() ?? DockHoverPanel()
+        motionTraceEnd(reused ? "preview.reuse":"preview.init",initTrace)
+        if noninteractivePreviewForTesting { panel.ignoresMouseEvents=true }
+        panel.onChoose = { [weak self] id in self?.choose(id) }
         panel.onRowTracking = { [weak self] active in self?.setRowTracking(active) }
         panel.onDragBegan = { [weak self] id, title, size, pt in self?.beginWindowDrag(id: id, title: title, size: size, at: pt) }
         panel.onDragMoved = { [weak self] pt in self?.updateWindowDrag(at: pt) }
         panel.onDragEnded = { [weak self] id, pt, cancelled in self?.endWindowDrag(id: id, at: pt, cancelled: cancelled) }
-        guard panel.render(result, anchor: anchor, screen: screen, spatial: spatial,
-                           fullscreenReveal: spatial && self.spatial?.fullscreenReveal == true) else { localRows.removeAll(); return false }
+        let renderTrace=motionTraceStart()
+        let rendered=panel.render(result, anchor: anchor, screen: screen, spatial: spatial,
+                                  fullscreenReveal: spatial && self.spatial?.fullscreenReveal == true)
+        motionTraceEnd("preview.render",renderTrace)
+        guard rendered else { panel.close(); localRows.removeAll(); return false }
         currentAppIcon = NSRunningApplication(processIdentifier: result.app.processIdentifier)?.icon
         self.panel = panel; self.anchor = anchor; targetPID = result.app.processIdentifier
         return true
@@ -1237,6 +1309,10 @@ final class DockHoverWindowListService {
         if choosing || rowTracking { return }
         // The owned rail reports hover intent after local event monitors.
         // While awaiting its probe, bypass the native Dock hit test.
+        if let candidate=spatialCandidate,panel==nil {
+            if candidate.anchor()?.insetBy(dx:-7,dy:-7).contains(point)==true{return}
+            dismiss()
+        }
         if let spatial, panel == nil {
             if spatial.anchor()?.insetBy(dx: -7, dy: -7).contains(point) == true { return }
             dismiss()
@@ -1410,7 +1486,7 @@ final class DockHoverWindowListService {
 
         guard !choosing else { return }; choosing = true
         rowTracking = false; cancelLeave()
-        panel?.orderOut(nil); panel?.clearRows(); panel = nil; anchor = nil; targetPID = nil; currentAppIcon = nil
+        hidePreview(reusable:false); anchor = nil; targetPID = nil; currentAppIcon = nil
         let selectionToken = token
         if let nativeID=localRows[id] {
             performLocalRow(nativeID,selectionToken:selectionToken,moveTo:targetCocoaRect.origin);return
@@ -1430,7 +1506,7 @@ final class DockHoverWindowListService {
         guard !choosing else { return }; choosing = true
         rowTracking = false; cancelLeave()
         // Hide immediately without clearing the probe's current exact handle until the action completes.
-        panel?.orderOut(nil); panel?.clearRows(); panel = nil; anchor = nil; targetPID = nil; currentAppIcon = nil
+        hidePreview(reusable:false); anchor = nil; targetPID = nil; currentAppIcon = nil
         let selectionToken = token
         if let nativeID=localRows[id] {
             performLocalRow(nativeID,selectionToken:selectionToken);return
@@ -1441,12 +1517,45 @@ final class DockHoverWindowListService {
             if !success, self.enabled, !self.paused { NSSound.beep() }
         }
     }
+    /// Retain one empty native surface for the next adjacent hover. Window
+    /// titles, AX selection mappings and actions are removed immediately;
+    /// a bounded one-shot retirement means no permanently resident preview.
+    private func takeParkedPreview()->DockHoverPanel? {
+        parkedPreviewRelease?.cancel();parkedPreviewRelease=nil
+        let value=parkedPreviewPanel;parkedPreviewPanel=nil
+        return value
+    }
+    private func releaseParkedPreview() {
+        takeParkedPreview()?.close()
+    }
+    private func hidePreview(reusable:Bool) {
+        guard let current=panel else{return}
+        current.orderOut(nil);current.clearRows()
+        current.onChoose=nil;current.onRowTracking=nil
+        current.onDragBegan=nil;current.onDragMoved=nil;current.onDragEnded=nil
+        panel=nil
+        guard reusable,!choosing,enabled,!paused else{current.close();return}
+        releaseParkedPreview()
+        parkedPreviewPanel=current
+        let work=DispatchWorkItem{[weak self,weak current] in
+            guard let self,let current,self.parkedPreviewPanel === current else{return}
+            self.releaseParkedPreview()
+        }
+        parkedPreviewRelease=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.8,execute:work)
+    }
+
     private func dismiss() {
-        spatial = nil; spatialFallback = false; spatialRetried = false; localRows.removeAll()
+        // A row still inside AppKit's tracking loop must never be rebound to
+        // a different app's callbacks. Only an idle preview may be parked.
+        let canParkPreview = !rowTracking && !choosing && dropPreview == nil
+        let onlyUnresolvedCandidate=spatialCandidate != nil && spatial==nil && panel==nil && !inFlight && lastProbedPoint==nil
+        spatialCandidate=nil;spatial = nil; spatialFallback = false; spatialRetried = false; localRows.removeAll()
         cancelDwell(); cancelLeave(); rowTracking = false
         dropPreview?.dismiss(); dropPreview = nil; currentAppIcon = nil
-        panel?.orderOut(nil); panel?.clearRows(); panel = nil; anchor = nil; targetPID = nil
-        invalidateProbe(); choosing = false
+        hidePreview(reusable:canParkPreview); anchor = nil; targetPID = nil
+        if !onlyUnresolvedCandidate {invalidateProbe()}
+        choosing = false
     }
     #if DEBUG
     /// Isolated real preview, no AX lookup or workspace notification posted.
@@ -1490,7 +1599,7 @@ final class DockHoverWindowListService {
         if screenObserver == nil {
             screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                                      object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.dismiss() }
+                MainActor.assumeIsolated { self?.dismiss();self?.releaseParkedPreview() }
             }
         }
         let nc = NSWorkspace.shared.notificationCenter
@@ -1513,7 +1622,7 @@ final class DockHoverWindowListService {
         case NSWorkspace.sessionDidResignActiveNotification: sessionInactive = true
         case NSWorkspace.sessionDidBecomeActiveNotification: sessionInactive = false; systemAsleep = false; displayAsleep = false
         case NSWorkspace.activeSpaceDidChangeNotification:
-            dismiss()
+            dismiss();releaseParkedPreview()
             return
         case NSWorkspace.didTerminateApplicationNotification:
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
@@ -1524,7 +1633,7 @@ final class DockHoverWindowListService {
         default: return
         }
         paused = systemAsleep || displayAsleep || sessionInactive
-        if paused { removeMonitors(); dismiss(); probe.clearProfileMemory() }
+        if paused { removeMonitors(); dismiss(); releaseParkedPreview(); probe.clearProfileMemory() }
         else { startMonitorsIfNeeded() }
     }
 }

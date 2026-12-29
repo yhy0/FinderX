@@ -344,7 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             guard let self else { return }
             let dir = isDir ? url : url.deletingLastPathComponent()
             let sel = isDir ? [] : [url]
-            _ = self.openInMainWorkspace(directory: dir, selecting: sel)
+            _ = self.openInMainWorkspace(directory:dir,selecting:sel,countExplicitDirectoryOpen:isDir)
         }
         WindowManagementService.shared.onBringFinderXWindow = { [weak self] in
             guard let self else { return nil }
@@ -472,6 +472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationWillTerminate(_ notification: Notification) {
         DebugLog.info("Lifecycle", "Finder X terminating")
+        DirectoryUsageStore.shared.flush()
         DebugLog.stopRuntimeMonitoring()
         controlCenter.stop()
         mainWindowController?.tabHostVC.persistSession()
@@ -915,13 +916,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @discardableResult
-    private func openInMainWorkspace(directory: URL, selecting selection: [URL]) -> FilePaneViewController {
-        let controller = mainWorkspace()
+    private func openInMainWorkspace(directory:URL,selecting selection:[URL],
+                                     countExplicitDirectoryOpen:Bool=false)->FilePaneViewController {
+        let controller=mainWorkspace()
         controller.tabHostVC.switchToWorkspace()
-        let pane = controller.quadGridVC.activePane
-        pane.navigate(to: directory, selecting: selection)
+        let pane=controller.quadGridVC.activePane
+        let sameDirectory=pane.currentDirectory.standardizedFileURL==directory.standardizedFileURL
+        pane.navigate(to:directory,selecting:selection)
         showMainWorkspace()
         pane.focusTable()
+        if countExplicitDirectoryOpen && sameDirectory {pane.noteExplicitDirectoryOpen()}
         return pane
     }
 
@@ -932,6 +936,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if newDockWindowScreen == nil,
            let existing = singlePaneWindows.first(where: { $0.pane.currentDirectory.standardizedFileURL == stdDir }) {
             existing.reveal(directory: stdDir, selecting: selection)
+            existing.pane.noteExplicitDirectoryOpen()
             return existing.pane
         }
 
@@ -975,6 +980,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             controller.window?.makeKeyAndOrderFront(nil)
         }
         controller.pane.focusTable()
+        controller.pane.noteExplicitDirectoryOpen()
         return controller.pane
     }
 

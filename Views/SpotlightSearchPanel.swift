@@ -53,7 +53,7 @@ private enum CommandPaletteMode: Int, CaseIterable {
     var placeholder: String {
         switch self {
         case .all:
-            return L("聚焦搜索 · 文件、应用、算式、port 8080、kill、窗口…", "Spotlight Search · files, apps, math, port 8080, kill…")
+            return L("聚焦搜索 · 文件、应用、算式、快捷网页搜索…", "Spotlight Search · files, apps, math, web search…")
         case .apps:
             return L("搜索应用程序…", "Search applications…")
         case .files:
@@ -72,6 +72,7 @@ private enum CommandResultItem: Equatable {
     case port(ListeningPortEntry)
     case process(QuickProcessEntry)
     case windowAction(WindowSnapAction)
+    case webSearch(SpotlightWebQuickSearch)
     case file(FileItem)
 
     var stableID: String {
@@ -85,6 +86,7 @@ private enum CommandResultItem: Equatable {
             let identity = proc.startIdentity.map { "\($0.seconds):\($0.microseconds):\($0.uid)" } ?? "unknown"
             return "process:\(proc.pid):\(identity)"
         case .windowAction(let action): return "window:\(action.rawValue)"
+        case .webSearch(let target): return "web:\(target.url.absoluteString)"
         case .file(let item): return "file:\(item.url.standardizedFileURL.path)"
         }
     }
@@ -105,6 +107,7 @@ private enum CommandResultItem: Equatable {
         case .port, .process: return L("进程与监听端口", "Processes & Listening Ports")
         case .windowAction: return L("窗口管理", "Window Management")
         case .app: return L("应用程序", "Applications")
+        case .webSearch: return L("快捷网页搜索", "Web Search")
         case .file: return L("文件", "Files")
         }
     }
@@ -534,6 +537,18 @@ private final class SpotlightResultRowView: NSView {
             subtitleLabel.stringValue = action.subtitle
             badgeLabel.stringValue = AppSettings.shared.windowManagementShortcut(for: action).displayString
             trailingLabel.stringValue = L("↩ 执行", "↩ Snap")
+
+        case .webSearch(let target):
+            let cfg=NSImage.SymbolConfiguration(pointSize:18,weight:.medium)
+            iconView.image=NSImage(systemSymbolName:target.provider.symbol,accessibilityDescription:nil)?.withSymbolConfiguration(cfg)
+            iconView.contentTintColor = .controlAccentColor
+            iconContainer.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.13).cgColor
+            titleLabel.font = .systemFont(ofSize:13.5,weight:.medium)
+            titleLabel.stringValue = L("在 \(target.provider.name) 中搜索", "Search \(target.provider.name)")
+            subtitleLabel.stringValue=target.query
+            subtitleLabel.toolTip=target.query
+            badgeLabel.stringValue=target.provider.name
+            trailingLabel.stringValue=L("↩ 打开","↩ Open")
 
         case .file(let file):
             accentTint = FinderTagStore.primaryColor(for: file.tagNames)
@@ -1092,6 +1107,19 @@ private final class SpotlightPreviewPaneView: NSView {
                 thumbImageView.contentTintColor = .systemOrange
             }
 
+        case .webSearch(let target):
+            currentPathToken=nil
+            titleLabel.stringValue=target.query
+            kindBadge.stringValue=" \(target.provider.name) "
+            metaLabel.stringValue=L("使用默认浏览器搜索","Search using the default browser")
+            pathLabel.stringValue=target.provider.host
+            openBtn.title=L("搜索","Search")
+            revealBtn.isHidden=true
+            copyBtn.isHidden=true
+            let cfg=NSImage.SymbolConfiguration(pointSize:44,weight:.medium)
+            thumbImageView.image=NSImage(systemSymbolName:target.provider.symbol,accessibilityDescription:nil)?.withSymbolConfiguration(cfg)
+            thumbImageView.contentTintColor = .controlAccentColor
+
         case .windowAction(let action):
             currentPathToken = nil
             titleLabel.stringValue = action.title
@@ -1154,6 +1182,14 @@ final class SpotlightSearchPanel: NSPanel,
     static let shared = SpotlightSearchPanel()
 
     var onNavigateToURL: ((URL, Bool) -> Void)? // (url, isDirectory)
+    private var webSearchOpener: (URL)->Bool = {NSWorkspace.shared.open($0)}
+
+    private func webSearch(for keyword:String)->SpotlightWebQuickSearch? {
+        guard currentMode == .all else{return nil}
+        return SpotlightWebQuickSearch.parse(keyword,
+            githubAlias:AppSettings.shared.spotlightGitHubSearchAlias,
+            googleAlias:AppSettings.shared.spotlightGoogleSearchAlias)
+    }
 
     // Layout geometry constants
     private static let collapsedCapsuleWidth: CGFloat = 468
@@ -1193,9 +1229,17 @@ final class SpotlightSearchPanel: NSPanel,
     private var queryGeneration = 0
 
     private var metadataQuery: NSMetadataQuery?
+    // A bounded exact-name lane prevents content hits/date order from
+    // hiding an exact folder before the normal 200-result page is copied.
+    private var exactNameQuery: NSMetadataQuery?
+    private var latestMetadataCandidates:[FileCandidate]=[]
+    private var exactNameCandidates:[FileCandidate]=[]
+    private var learnedFolderCandidates:[FileCandidate]=[]
+    private var searchUsageSnapshot:DirectoryUsageSnapshot?
     private struct FileCandidate: Sendable {
         let url: URL
         let date: Date?
+        var requiresLocalFolder:Bool=false
     }
     private struct CachedFileCandidate: Sendable {
         let date: Date?
@@ -1214,6 +1258,8 @@ final class SpotlightSearchPanel: NSPanel,
     private var isConfirmingTermination = false
     private var isFetchingSystem = false
     private var isGatheringResults = false
+    private var isGatheringExactNames=false
+    private var isGatheringFileResults:Bool {isGatheringResults || isGatheringExactNames}
     private var debounceTimer: Timer?
     private var outsideClickMonitor: Any?
     private var globalOutsideClickMonitor: Any?
@@ -1421,8 +1467,52 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     func selectSyntheticResultForBenchmark(at index: Int) {
+        isNavigatingResults=true
         selectItem(at: index, scrollIntoView: true)
     }
+
+    func installWebSearchFixtureForTesting(_ query:String, opener:@escaping(URL)->Bool) {
+        stopQuery()
+        currentMode = .all
+        displayItems=[];fileResults=[];selectedIndex = -1
+        selectionLost=false;isNavigatingResults=false
+        searchInput.stringValue=query
+        webSearchOpener=opener
+        setExpanded(true,animated:false)
+        rebuildDisplayItems()
+    }
+    func activateSelectedWebSearchForTesting() {activateItem(at:selectedIndex)}
+
+    // Feed the same result materializer that consumes index updates, without
+    // requiring CI to index a temporary tree (real index is a separate opt-in).
+    func startRankedCandidatesFixtureForTesting(keyword:String,usage:DirectoryUsageSnapshot) {
+        stopQuery()
+        currentMode = .files
+        fileResults=[];displayItems=[];cachedFileCandidates=[:];selectedIndex = -1
+        selectionLost=false;isNavigatingResults=false
+        searchInput.stringValue=keyword
+        searchUsageSnapshot=usage
+        learnedFolderCandidates=usage.candidateURLs(matching:keyword,scope:nil).map{
+            FileCandidate(url:$0,date:nil,requiresLocalFolder:true)
+        }
+        setExpanded(true,animated:false)
+    }
+    func deliverRankedCandidatesFixtureForTesting(_ urls:[URL]) {
+        materializeFileResults(urls.map{FileCandidate(url:$0,date:nil)},emptyMessage:"Fixture")
+    }
+    func startRealGlobalMetadataSearchForTesting(keyword:String) {
+        stopQuery()
+        currentMode = .all
+        selectedKind = .all
+        scopes=[SearchScopeOption(title:"Global",subtitle:"Spotlight Index",scopeURL:nil)]
+        selectedScopeIndex=0
+        setDiskMode(false);searchNameEnabled=true;searchContentsEnabled=true
+        searchInput.stringValue=keyword
+        selectionLost=false;isNavigatingResults=false
+        setExpanded(true,animated:false)
+        runSearch()
+    }
+
 
     // The acceptance seam enters only a disposable fixture scope. It runs
     // the same recursive search, debounce, cancellation and materialization
@@ -1483,7 +1573,7 @@ final class SpotlightSearchPanel: NSPanel,
     var acceptanceSearchGeneration: Int { queryGeneration }
     var acceptanceSearchURLs: [URL] { displayItems.compactMap { $0.fileItem?.url } }
     var acceptanceResultIDs: [String] { displayItems.map(\.stableID) }
-    var acceptanceSearchBusy: Bool { isGatheringResults || isMaterializingResults || debounceTimer?.isValid == true }
+    var acceptanceSearchBusy: Bool { isGatheringFileResults || isMaterializingResults || debounceTimer?.isValid == true }
     var acceptanceStatusLabel: NSTextField { statusLabel }
     var acceptanceHintLabel: NSTextField { hintLabel }
 
@@ -2506,7 +2596,7 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     @objc private func loadMoreResults() {
-        guard !isMaterializingResults, !isGatheringResults, !isAutoLoadingMore else { return }
+        guard !isMaterializingResults, !isGatheringFileResults, !isAutoLoadingMore else { return }
         isAutoLoadingMore = true
         visibleLimit += pageSize
         if diskMode {
@@ -2522,7 +2612,7 @@ final class SpotlightSearchPanel: NSPanel,
         guard isExpanded, !renderingResults else { return }
         renderVisibleResults()
         guard currentMode == .files || currentMode == .all else { return }
-        guard hasMoreResults, !isGatheringResults, !isMaterializingResults, !isAutoLoadingMore else { return }
+        guard hasMoreResults, !isGatheringFileResults, !isMaterializingResults, !isAutoLoadingMore else { return }
         let visibleRect = scrollView.contentView.bounds
         let docHeight = resultsDocumentView.bounds.height
         guard docHeight > visibleRect.height + 40 else { return }
@@ -2794,16 +2884,17 @@ final class SpotlightSearchPanel: NSPanel,
         isFetchingSystem = false
         debounceTimer?.invalidate()
         debounceTimer = nil
-        isGatheringResults = false
+        isGatheringResults = false;isGatheringExactNames=false
         diskSearch?.cancel()
         diskSearch = nil
-        if let q = metadataQuery {
+        for q in [metadataQuery,exactNameQuery].compactMap({$0}) {
             NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryGatheringProgress, object: q)
             NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryDidFinishGathering, object: q)
             NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryDidUpdate, object: q)
             q.stop()
-            metadataQuery = nil
         }
+        metadataQuery=nil;exactNameQuery=nil
+        latestMetadataCandidates=[];exactNameCandidates=[];learnedFolderCandidates=[];searchUsageSnapshot=nil
     }
 
     private func runSearch(resetLimit: Bool = true) {
@@ -2851,6 +2942,11 @@ final class SpotlightSearchPanel: NSPanel,
             refreshSystemDataIfNeeded(force: cachedPorts.isEmpty && cachedProcesses.isEmpty)
             return
         case .all:
+            if webSearch(for:keyword) != nil {
+                fileResults=[]
+                rebuildDisplayItems()
+                return
+            }
             if isPortQuery(lower) || isKillQuery(lower) {
                 fileResults = []
                 refreshSystemDataIfNeeded(force: cachedPorts.isEmpty && cachedProcesses.isEmpty)
@@ -2866,6 +2962,15 @@ final class SpotlightSearchPanel: NSPanel,
             return
         }
 
+        let scope=scopes.indices.contains(selectedScopeIndex) ? scopes[selectedScopeIndex].scopeURL:nil
+        if searchNameEnabled || diskMode {
+            let usage=DirectoryUsageStore.shared.snapshot()
+            searchUsageSnapshot=usage
+            if selectedKind == .all || selectedKind == .folder {
+                learnedFolderCandidates=usage.candidateURLs(matching:keyword,scope:scope,limit:32)
+                    .map{FileCandidate(url:$0,date:nil,requiresLocalFolder:true)}
+            }
+        }
         if diskMode, scopes.indices.contains(selectedScopeIndex), let folder = scopes[selectedScopeIndex].scopeURL {
             runDiskSearch(in: folder, keyword: keyword, types: selectedKind.contentTypes, keepingResults: !resetLimit)
             return
@@ -2905,9 +3010,35 @@ final class SpotlightSearchPanel: NSPanel,
         self.isGatheringResults = true
         fileResults = []
         rebuildDisplayItems(emptyMessage: L("正在搜索…", "Searching…"))
+        if !learnedFolderCandidates.isEmpty {
+            materializeFileResults([],emptyMessage:L("正在搜索…","Searching…"))
+        }
+        if searchNameEnabled, keyword.count>=2 {
+            let priority=NSMetadataQuery()
+            let exact=Self.exactNamePredicate(keyword:keyword)
+            if let kind=selectedKind.predicate {
+                priority.predicate=NSCompoundPredicate(andPredicateWithSubpredicates:[exact,kind])
+            } else {priority.predicate=exact}
+            priority.searchScopes=query.searchScopes
+            priority.sortDescriptors=query.sortDescriptors
+            for name in [Notification.Name.NSMetadataQueryGatheringProgress,.NSMetadataQueryDidFinishGathering,.NSMetadataQueryDidUpdate] {
+                let selector=name == .NSMetadataQueryGatheringProgress ? #selector(queryDidGatherProgress(_:)):#selector(queryDidFinish(_:))
+                NotificationCenter.default.addObserver(self,selector:selector,name:name,object:priority)
+            }
+            exactNameQuery=priority;isGatheringExactNames=true
+            if !priority.start() {
+                NotificationCenter.default.removeObserver(self,name:nil,object:priority)
+                exactNameQuery=nil;isGatheringExactNames=false
+            }
+        }
         if !query.start() {
-            stopQuery()
-            rebuildDisplayItems(emptyMessage: L("无法启动聚焦搜索", "Couldn’t start Spotlight Search"))
+            // A failed full index does not invalidate the independently
+            // verified exact-name lane or locally learned folder candidates.
+            NotificationCenter.default.removeObserver(self,name:nil,object:query)
+            metadataQuery=nil;isGatheringResults=false
+            if exactNameQuery==nil && learnedFolderCandidates.isEmpty {
+                rebuildDisplayItems(emptyMessage:L("无法启动聚焦搜索","Couldn’t start Spotlight Search"))
+            } else {updateStatusText()}
         }
     }
 
@@ -2920,6 +3051,9 @@ final class SpotlightSearchPanel: NSPanel,
         } else {
             fileResults = []
             rebuildDisplayItems(emptyMessage: L("正在扫描文件名…", "Scanning filenames…"))
+        }
+        if !learnedFolderCandidates.isEmpty {
+            materializeFileResults([],emptyMessage:L("正在扫描文件名…","Scanning filenames…"))
         }
         DirectoryNameSearch.start(
             in: folder,
@@ -2946,25 +3080,37 @@ final class SpotlightSearchPanel: NSPanel,
         )
     }
 
+    static func exactNamePredicate(keyword:String)->NSPredicate {
+        NSPredicate(format:"%K ==[cd] %@",NSMetadataItemFSNameKey,keyword)
+    }
+
     @objc private func queryDidGatherProgress(_ note: Notification) {
-        guard let query = note.object as? NSMetadataQuery, query === metadataQuery else { return }
-        collectResults(from: query, emptyMessage: L("正在搜索…", "Searching…"))
+        guard let query=note.object as? NSMetadataQuery,
+              query===metadataQuery || query===exactNameQuery else{return}
+        collectResults(from:query,emptyMessage:L("正在搜索…","Searching…"))
     }
 
     @objc private func queryDidFinish(_ note: Notification) {
-        guard let query = note.object as? NSMetadataQuery, query === metadataQuery else { return }
-        isGatheringResults = false
-        collectResults(from: query, emptyMessage: L("Spotlight 未找到匹配项，可点击左下角「递归扫描文件名」", "No Spotlight matches — try Scan Filenames below"))
+        guard let query=note.object as? NSMetadataQuery,
+              query===metadataQuery || query===exactNameQuery else{return}
+        if query===metadataQuery {isGatheringResults=false}
+        else if note.name == .NSMetadataQueryDidFinishGathering {isGatheringExactNames=false}
+        collectResults(from:query,emptyMessage:isGatheringFileResults
+            ? L("正在搜索…","Searching…")
+            : L("Spotlight 未找到匹配项，可点击左下角「递归扫描文件名」","No Spotlight matches — try Scan Filenames below"))
     }
 
     private func collectResults(from query: NSMetadataQuery, emptyMessage: String) {
         query.disableUpdates()
         defer { query.enableUpdates() }
 
+        let priority=query===exactNameQuery
         var candidates: [FileCandidate] = []
-        totalMatches = query.resultCount
-        hasMoreResults = query.resultCount > visibleLimit
-        let limit = min(query.resultCount, visibleLimit)
+        if !priority {
+            totalMatches = query.resultCount
+            hasMoreResults = query.resultCount > visibleLimit
+        }
+        let limit=min(query.resultCount,priority ? 48:visibleLimit)
         candidates.reserveCapacity(limit)
         // NSMetadataQuery data is copied while updates are disabled; resourceValues
         // and xattr access by FileItem are performed off-main and reused by path/date.
@@ -2974,7 +3120,9 @@ final class SpotlightSearchPanel: NSPanel,
             let date = mdItem.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date
             candidates.append(FileCandidate(url: URL(fileURLWithPath: path), date: date))
         }
-        materializeFileResults(candidates, emptyMessage: emptyMessage)
+        if priority {exactNameCandidates=candidates}
+        else {latestMetadataCandidates=candidates}
+        materializeFileResults(latestMetadataCandidates,emptyMessage:emptyMessage)
     }
 
     private func materializeFileResults(_ candidates: [FileCandidate], emptyMessage: String) {
@@ -2984,24 +3132,34 @@ final class SpotlightSearchPanel: NSPanel,
         materializationTask?.cancel()
         isMaterializingResults = true
         let previous = cachedFileCandidates
+        let allCandidates=exactNameCandidates+candidates+learnedFolderCandidates
+        let usage=searchUsageSnapshot
+        let keyword=searchInput.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
         let worker = Task.detached(priority: .userInitiated) {
             var cache: [URL: CachedFileCandidate] = [:]
             var items: [FileItem] = []
-            items.reserveCapacity(candidates.count)
-            for candidate in candidates {
+            items.reserveCapacity(allCandidates.count)
+            for candidate in allCandidates {
                 if Task.isCancelled { break }
                 let url = candidate.url.standardizedFileURL
                 if cache[url] != nil { continue }
                 let cached: CachedFileCandidate
-                if let hit = previous[url], hit.date == candidate.date {
+                if !candidate.requiresLocalFolder,let hit=previous[url],hit.date==candidate.date {
                     cached = hit
                 } else if let loaded = FileItem(url: url) {
                     cached = CachedFileCandidate(date: candidate.date, item: loaded)
                 } else { continue }
+                if candidate.requiresLocalFolder {
+                    // Learned history is only an advisory candidate. Never
+                    // revive a missing folder, a replacement file/package,
+                    // or a currently mounted network directory.
+                    guard cached.item.isNavigableFolder,
+                          (try? url.resourceValues(forKeys:[.volumeIsLocalKey]).volumeIsLocal) == true else {continue}
+                }
                 cache[url] = cached
                 items.append(cached.item)
             }
-            return (items, cache)
+            return (usage?.rank(items,keyword:keyword) ?? items, cache)
         }
         materializationTask = Task { [weak self] in
             let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
@@ -3009,7 +3167,8 @@ final class SpotlightSearchPanel: NSPanel,
                   self.materializationGeneration == generation, self.isVisible, self.isExpanded else { return }
             self.isMaterializingResults = false
             self.materializationTask = nil
-            self.fileResults = result.0
+            if result.0.count>self.visibleLimit {self.hasMoreResults=true}
+            self.fileResults = Array(result.0.prefix(self.visibleLimit))
             self.cachedFileCandidates = result.1
             self.rebuildDisplayItems(emptyMessage: emptyMessage)
         }
@@ -3045,7 +3204,9 @@ final class SpotlightSearchPanel: NSPanel,
             items = fileResults.map { .file($0) }
 
         case .all:
-            if !keyword.isEmpty {
+            if let target=webSearch(for:keyword) {
+                items=[.webSearch(target)]
+            } else if !keyword.isEmpty {
                 if let calc = InlineCalculator.evaluate(keyword) {
                     items.append(.calculator(calc))
                 }
@@ -3057,13 +3218,23 @@ final class SpotlightSearchPanel: NSPanel,
                     items.append(contentsOf: buildSystemItems(query: sub, includePorts: false, includeProcesses: true))
                 } else {
                     let winMatches = matchingWindowActions(for: lower)
-                    if !winMatches.isEmpty {
-                        items.append(contentsOf: winMatches.prefix(4).map { .windowAction($0) })
-                    }
                     let appMatches = InstalledAppsIndex.shared.search(keyword, limit: 6)
-                    items.append(contentsOf: appMatches.map { .app($0) })
+                    // A literal folder name can precede fuzzy actions/apps.
+                    // Exact app launches, calculator and command syntax keep
+                    // their established priority.
+                    let exactFolder=fileResults.first.map{
+                        $0.isNavigableFolder && DirectoryUsageSnapshot.nameTier($0.name,keyword:keyword,isFolder:true)==4
+                    } == true && (searchNameEnabled || diskMode)
+                    let exactApp=appMatches.contains{
+                        DirectoryUsageSnapshot.nameTier($0.displayName,keyword:keyword,isFolder:true)==4 ||
+                        DirectoryUsageSnapshot.nameTier($0.rawName,keyword:keyword,isFolder:true)==4
+                    }
+                    let filesFirst=items.isEmpty && exactFolder && !exactApp
+                    if filesFirst {items.append(contentsOf:fileResults.map{.file($0)})}
+                    items.append(contentsOf:winMatches.prefix(4).map{.windowAction($0)})
+                    items.append(contentsOf:appMatches.map{.app($0)})
+                    if !filesFirst {items.append(contentsOf:fileResults.map{.file($0)})}
                 }
-                items.append(contentsOf: fileResults.map { .file($0) })
             }
         }
 
@@ -3074,7 +3245,7 @@ final class SpotlightSearchPanel: NSPanel,
         displayItems = items.filter { seen.insert($0.stableID).inserted }
         if displayItems.isEmpty {
             selectedIndex = -1
-        } else if let previousID {
+        } else if let previousID, currentMode == .apps || isNavigatingResults || selectionLost {
             selectedIndex = displayItems.firstIndex(where: { $0.stableID == previousID }) ?? -1
             if selectedIndex < 0 { selectionLost = true }
         } else {
@@ -3338,7 +3509,7 @@ final class SpotlightSearchPanel: NSPanel,
             parts.append(L("正在获取端口与进程…", "Fetching ports & processes…"))
         } else if !displayItems.isEmpty {
             let count = displayItems.count
-            if isGatheringResults {
+            if isGatheringFileResults {
                 parts.append(L("正在搜索…（已找到 \(count) 项）", "Searching… (\(count) found)"))
             } else if (currentMode == .files || currentMode == .all), hasMoreResults, let totalMatches {
                 parts.append(L("显示 \(count) / \(totalMatches) 项", "Showing \(count) of \(totalMatches)"))
@@ -3353,7 +3524,7 @@ final class SpotlightSearchPanel: NSPanel,
         }
         statusLabel.stringValue = parts.joined(separator: " · ")
         statusLabel.toolTip = statusLabel.stringValue
-        moreButton.isHidden = !((currentMode == .files || currentMode == .all) && hasMoreResults && !isGatheringResults && !isMaterializingResults)
+        moreButton.isHidden = !((currentMode == .files || currentMode == .all) && hasMoreResults && !isGatheringFileResults && !isMaterializingResults)
     }
 
     private func isPortQuery(_ lower: String) -> Bool {
@@ -3480,6 +3651,12 @@ final class SpotlightSearchPanel: NSPanel,
 
         case .windowAction(let action):
             submitWindowCommand(action)
+
+        case .webSearch(let target):
+            // The selected row is an explicit request. Typing and previewing
+            // never touch the network or another application's state.
+            if webSearchOpener(target.url) { orderOut(nil) }
+            else { flashStatus(L("无法打开默认浏览器","Could not open the default browser")) }
 
         case .file(let item):
             orderOut(nil)
@@ -3624,6 +3801,12 @@ final class SpotlightSearchPanel: NSPanel,
             let forceKill = NSMenuItem(title: L("强制终止 (SIGKILL)", "Force Kill (SIGKILL)"), action: #selector(ctxForceKillSelected), keyEquivalent: "")
             forceKill.target = self
             menu.addItem(forceKill)
+
+        case .webSearch(let target):
+            let open=NSMenuItem(title:L("在 \(target.provider.name) 中搜索","Search \(target.provider.name)"),
+                action:#selector(ctxActivateSelected),keyEquivalent:"")
+            open.target=self
+            menu.addItem(open)
 
         case .windowAction(let action):
             let run = NSMenuItem(title: L("执行：\(action.title)", "Run: \(action.title)"), action: #selector(ctxActivateSelected), keyEquivalent: "")

@@ -210,7 +210,7 @@ enum PresenceLockStatus: String, Equatable {
         switch self {
         case .disabled: return L("自动锁屏已关闭", "Auto-lock off")
         case .unavailable: return L("扫描不可用，暂停自动锁屏", "Scan unavailable · auto-lock paused")
-        case .notArmed: return L("等待重新确认在场", "Waiting for confirmed presence")
+        case .notArmed: return L("尚无本次会话确认在场设备，自动锁屏暂停", "No confirmed nearby device this session · auto-lock paused")
         case .present: return L("在场保护中", "Presence confirmed")
         case .deviceConflict: return L("仍有可信设备在场，暂不锁屏", "A trusted device is still nearby · not locking")
         case .uncertain: return L("信号不确定，暂不锁屏", "Uncertain signal · not locking")
@@ -329,4 +329,5 @@ struct PresenceRuntimeSnapshot: Equatable {
     var systemPairedDevices: [PresenceSystemBluetoothDevice] = []
     let lastEventSummary: String?
     var lockStatus: PresenceLockStatus = .disabled
+    var lockSession: PresenceLockSession? = nil
 }

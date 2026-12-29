@@ -9,7 +9,7 @@ final class SpatialDockRailTests: XCTestCase {
             XCTAssertTrue(SpatialDockNativeFallbackPolicy.shouldOpen(for:result,current:true))
             XCTAssertFalse(SpatialDockNativeFallbackPolicy.shouldOpen(for:result,current:false), "Never switch for a superseded interaction")
         }
-        for result: SpatialDockPinnedHereResult in [.focused,.movedHere,.createdHere,.contextChanged] {
+        for result: SpatialDockPinnedHereResult in [.focused,.movedHere,.createdHere,.contextChanged,.nativeOpenUnconfirmed] {
             XCTAssertFalse(SpatialDockNativeFallbackPolicy.shouldOpen(for:result,current:true), "No duplicate reopen after progress or cancellation")
         }
         let index = SpatialDockWindowIndex()

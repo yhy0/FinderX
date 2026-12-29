@@ -130,16 +130,55 @@ struct MediaRemoteSnapshot: Equatable, Sendable {
 }
 
 enum MediaRemotePollingPolicy {
-    static let activeInterval: TimeInterval = 4.0
+    static let activeInterval: TimeInterval = 1.5
+    static let nativeProviderInterval: TimeInterval = 4.0
     static let pausedInterval: TimeInterval = 12.0
     static let idleBackoffSchedule: [TimeInterval] = [4.0, 10.0, 20.0, 30.0]
 
     static func interval(for snapshot: MediaRemoteSnapshot?, consecutiveEmptyProbes: Int, hasAudioWake: Bool = true) -> TimeInterval {
         let adaptive: TimeInterval
-        if let snapshot { adaptive = snapshot.playing ? activeInterval : pausedInterval }
+        if let snapshot {
+            let native = snapshot.bundleIdentifier.map { id in
+                SpatialMediaSource.knownApps.contains { $0.bundleID.caseInsensitiveCompare(id) == .orderedSame }
+            } ?? false
+            // A native provider already has notifications or a cheap AX
+            // read. Do not spin up a duplicate osascript at the faster rate.
+            adaptive = snapshot.playing ? (native ? nativeProviderInterval : activeInterval) : pausedInterval
+        }
         else { adaptive = idleBackoffSchedule[max(0, min(consecutiveEmptyProbes, idleBackoffSchedule.count - 1))] }
         // Without a working event source, keep compatibility polling responsive.
         return hasAudioWake ? adaptive : min(adaptive, 10)
+    }
+}
+
+/// Accepted skip is not proof of a song change. Keep a bounded follow-up
+/// window when a fallback process samples before the player publishes.
+struct MediaRemoteSkipConfirmation {
+    private var previous: MediaRemoteSnapshot?
+    private var deadline: TimeInterval?
+    private var retries = 0
+
+    mutating func accepted(previous: MediaRemoteSnapshot?, at now: TimeInterval) {
+        self.previous = previous
+        deadline = now + 1.0
+        retries = 3
+    }
+    mutating func shouldRetry(snapshot: MediaRemoteSnapshot?, at now: TimeInterval) -> Bool {
+        guard let deadline, now < deadline, retries > 0 else {
+            self = .init(); return false
+        }
+        if let snapshot, let previous {
+            // A different live player is not a confirmation of the original
+            // command. Let it publish normally and stop this confirmation.
+            if snapshot.bundleIdentifier?.lowercased() != previous.bundleIdentifier?.lowercased() ||
+                snapshot.title != previous.title || snapshot.artist != previous.artist {
+                self = .init(); return false
+            }
+        } else if snapshot != nil {
+            self = .init(); return false
+        }
+        retries -= 1
+        return true
     }
 }
 
@@ -200,6 +239,9 @@ final class MediaRemoteAdapterService {
     private var wakeWork: DispatchWorkItem?
     private var probeAgain = false
     private var forceNextPublication = false
+    private var skipConfirmation = MediaRemoteSkipConfirmation()
+    private var confirmationWork: DispatchWorkItem?
+    private var lastChangeDiagnosticAt: TimeInterval = -.infinity
     private let commandGate = MediaRemoteCommandGate()
 
     private struct BundledAdapter {
@@ -284,6 +326,9 @@ final class MediaRemoteAdapterService {
         commandGate.invalidate()
         audioWake.stop(); audioWakeStarted = false; audioWakeAvailable = false
         wakeWork?.cancel(); wakeWork = nil
+        confirmationWork?.cancel(); confirmationWork = nil
+        skipConfirmation = .init()
+        lastChangeDiagnosticAt = -.infinity
         probeAgain = false
         forceNextPublication = false
         terminateStreamProcess()
@@ -320,7 +365,9 @@ final class MediaRemoteAdapterService {
         lastProbeAt = now
         let currentGen = generation
         workerQueue.async { [weak self] in
+            let queryStarted = ProcessInfo.processInfo.systemUptime
             let snapshot = Self.queryViaOSAScript()
+            let queryFinished = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isRunning, self.generation == currentGen else { return }
                 self.probeInFlight = false
@@ -329,13 +376,44 @@ final class MediaRemoteAdapterService {
                 } else {
                     self.consecutiveEmptyProbes = 0
                 }
-                self.publishIfChanged(snapshot)
-                if self.probeAgain {
+                // Prior to a new verified track, the old snapshot is still
+                // valid. A transient nil during skip must not flash an empty
+                // widget or reset its currently displayed metadata.
+                let retry = self.skipConfirmation.shouldRetry(snapshot: snapshot, at: ProcessInfo.processInfo.systemUptime)
+                if snapshot != nil || !retry {
+                    let last = self.lastPublished
+                    let changed = last?.title != snapshot?.title || last?.artist != snapshot?.artist ||
+                        last?.bundleIdentifier != snapshot?.bundleIdentifier || last?.playing != snapshot?.playing
+                    self.publishIfChanged(snapshot)
+                    let delivered = ProcessInfo.processInfo.systemUptime
+                    if changed, DebugLog.isEnabled, delivered - self.lastChangeDiagnosticAt >= 0.5 {
+                        self.lastChangeDiagnosticAt = delivered
+                        // Metadata comparison stays in memory; never log its content.
+                        DebugLog.info("Media", "playbackChange source=remote trigger=fallback queueMs=\(Int(max(0,queryStarted-now)*1000)) readMs=\(Int(max(0,queryFinished-queryStarted)*1000)) deliverMs=\(Int(max(0,delivered-queryFinished)*1000)) totalMs=\(Int(max(0,delivered-now)*1000))")
+                    }
+                }
+                if retry {
+                    self.probeAgain = false
+                    self.scheduleSkipConfirmationProbe()
+                } else if self.probeAgain {
                     self.probeAgain = false
                     self.requestAudioWake()
                 }
             }
         }
+    }
+
+    private func scheduleSkipConfirmationProbe() {
+        guard isRunning, streamProcess == nil else { return }
+        confirmationWork?.cancel()
+        let epoch = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning, self.generation == epoch else { return }
+            self.confirmationWork = nil
+            self.probeNow(force: true)
+        }
+        confirmationWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
     }
 
     func sendCommand(_ command: SpatialMediaCommand, expectedBundleID: String?, completion: @escaping @MainActor (Bool) -> Void) {
@@ -356,9 +434,16 @@ final class MediaRemoteAdapterService {
                 guard let self, self.isRunning, self.generation == epoch else { completion(false); return }
                 self.forceNextPublication = true
                 completion(result == .ok)
-                // Confirm transport state promptly; a failed/mismatched command
-                // must not keep presenting an optimistic state.
-                self.requestAudioWake()
+                guard self.isRunning, self.generation == epoch else { return }
+                // Do not wait on the 1.2s audio-wake throttle after explicit
+                // transport. Verify once immediately, then retry boundedly
+                // if a successful skip has not appeared in the metadata.
+                if result == .ok, command == .next || command == .previous {
+                    self.skipConfirmation.accepted(previous: self.lastPublished, at: ProcessInfo.processInfo.systemUptime)
+                }
+                self.wakeWork?.cancel(); self.wakeWork = nil
+                self.confirmationWork?.cancel(); self.confirmationWork = nil
+                self.probeNow(force: true)
             }
         }
     }

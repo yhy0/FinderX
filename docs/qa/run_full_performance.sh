@@ -2,6 +2,7 @@
 # All registered feature-boundary performance groups. Uses isolated temporary
 # data, nonactivating AppKit fixtures and no actual user file/window mutation.
 # Optional read-only system integration: FINDERX_QA_READONLY=1.
+# Existing-machine aggregate Dock replay: FINDERX_DOCK_REAL_DATA_QA=1.
 # Usage: bash docs/qa/run_full_performance.sh /tmp/finderx-qa-<date>
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
@@ -31,6 +32,9 @@ if ! grep -q "Build complete!" "$out/default.log"; then
 fi
 run files env FINDERX_CORE_BENCHMARK=1 FINDERX_FOLDER_SIZE_BENCHMARK=1 FINDERX_PRODUCT_BENCHMARK=1 FINDERX_MOTION_BENCHMARK=1 FINDERX_EXTENDED_PERF=1 swift test --skip-build --filter 'CorePerformanceBenchmarkTests|FolderSizeCalculatorTests/testFolderSizeCachePerformance|WorkspaceInteractionBenchmarkTests|MotionWorkspaceBenchmarkTests|DiffSearchMotionBenchmarkTests|CleanupMotionBenchmarkTests'
 run dock env FINDERX_EXTENDED_PERF=1 FINDERX_SPATIAL_DOCK_RAIL_LIVE=1 FINDERX_DOCK_ACTIVITY_PERF=1 FINDERX_SPATIAL_DOCK_PERF=1 FINDERX_SPATIAL_DOCK_MEMORY=1 swift test --skip-build --filter 'SpatialDockExpandedPerformanceTests|SpatialDockDesktopMotionTests|SpatialDockFullscreenFitTests/testDenseEdgeDisplayLinkLifecycleAndReverse|SpatialDockFullscreenFitTests/testNativeDenseEdgeHoverCadence|SpatialDockActivityTests/testLiveDualActivityPerformance|SpatialDockMediaPillTests/testPlaybackUpdatesAndViewRelease|SpatialDockMotionBenchmarkTests'
+if [ "${FINDERX_DOCK_REAL_DATA_QA:-0}" = 1 ] || [ "${FINDERX_QA_READONLY:-0}" = 1 ]; then
+    run dock_real_data env FINDERX_DOCK_REAL_DATA_QA=1 swift test --skip-build --filter SpatialDockRealDataPerformanceTests/testRealDataCombinedRailSweep
+fi
 run widget_and_tools env FINDERX_EXTENDED_PERF=1 FINDERX_MOTION_BENCHMARK=1 FINDERX_PET_RASTER_BENCHMARK=1 swift test --skip-build --filter 'AgentHubExpandedPerformanceTests|ClipboardExpandedPerformanceTests|ClipboardMotionBenchmarkTests|ShelfExpandedPerformanceTests|StatusExpandedPerformanceTests|StatusMotionBenchmarkTests|PetExpandedPerformanceTests|ZodiacRendererBenchmarkTests|WorkflowCoverageTests/testLiveClipboardLatestSearchWinsAndKeyboardRevealsTheSelectedCard|SpatialDockTransferShelfProviderTests/testSharedShelfDisplayClockRespectsVisibleDemandAndPause'
 run boundaries env FINDERX_COVERAGE_PERF=1 swift test --skip-build --filter 'FeaturePerformanceBoundaryTests|AgentUsageAndFeedbackTests/testCodexLargeSessionUsesWindowBoundaryAndExcludesCopiedFork'
 run composite env FINDERX_EXTENDED_PERF=1 FINDERX_WORKFLOW_PERF=1 FINDERX_COMPOSITE_SECONDS=30 FINDERX_COMPOSITE_ACTIVITY_ONLY=1 swift test --skip-build --filter ProductCompositePerformanceTests

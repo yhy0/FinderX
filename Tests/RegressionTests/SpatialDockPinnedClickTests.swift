@@ -137,6 +137,138 @@ final class SpatialDockPinnedClickTests: XCTestCase {
         XCTAssertNil(target(display:2)); XCTAssertNil(target(reverse:nil)); XCTAssertNil(target(reverse:[10,90]))
     }
 
+    func testParkedNativeSingletonRequiresCompleteCurrentSpaceAndDetachedSiblings() {
+        let desktop = SpatialDockDesktopScope(display:1,currentID:10,currentType:0,ordinaryCount:2,
+                                              ordinaryIDs:[10,11],allSpaceIDs:[10,11,90],fullscreenIDs:[90])
+        let screen = SpatialDockDisplay(id:1,bounds:CGRect(x:0,y:0,width:1728,height:1117))
+        let parked = CGRect(x:12,y:200,width:125,height:128)
+        let live = CGRect(x:110,y:100,width:1301,height:798)
+        let records: [CGWindowID:SpatialDockWindow] = [
+            7:.init(id:7,pid:42,bounds:parked),
+            8:.init(id:8,pid:42,bounds:CGRect(x:20,y:20,width:500,height:500))]
+        var reverse: [CGWindowID:Set<UInt64>] = [7:[10],8:[],9:[]]
+        func allowed(stage:Bool=true, axIDs:[CGWindowID]=[7], standard:Bool=true,
+                     minimized:Bool?=false, fullscreen:Bool?=false, ax:CGRect=live,
+                     owned:Set<CGWindowID>?=[7,8,9], orders:[UInt64:[CGWindowID]]=[10:[7],11:[]],
+                     destination:UInt64=10, display:CGDirectDisplayID=1,
+                     scopes:[SpatialDockDesktopScope]=[desktop]) -> Bool {
+            let inventory = SpatialDockOrdinaryInventory(desktops:scopes,orders:orders,records:records,displays:[screen],
+                stageManagerEnabled:stage,ownedLayerZeroIDs:owned)
+            return SpatialDockParkedNativeFocusPolicy.singleton(inventory:inventory,pid:42,id:7,
+                display:display,space:destination,axIDs:axIDs,standard:standard,minimized:minimized,
+                fullscreen:fullscreen,axBounds:ax,reverseSpaces:{reverse[$0]})
+        }
+        XCTAssertTrue(allowed())
+        XCTAssertFalse(allowed(stage:false))
+        XCTAssertFalse(allowed(axIDs:[])); XCTAssertFalse(allowed(axIDs:[7,8]))
+        XCTAssertFalse(allowed(axIDs:[8])); XCTAssertFalse(allowed(axIDs:[7,7]))
+        XCTAssertFalse(allowed(standard:false))
+        XCTAssertFalse(allowed(minimized:nil)); XCTAssertFalse(allowed(minimized:true))
+        XCTAssertFalse(allowed(fullscreen:nil)); XCTAssertFalse(allowed(fullscreen:true))
+        XCTAssertFalse(allowed(ax:parked), "A genuinely small real window is not a parked document")
+        XCTAssertFalse(allowed(owned:nil)); XCTAssertFalse(allowed(owned:[7,9]))
+        XCTAssertFalse(allowed(destination:11)); XCTAssertFalse(allowed(display:2))
+        XCTAssertFalse(allowed(orders:[10:[7]]), "Incomplete ordinary topology")
+        XCTAssertFalse(allowed(orders:[10:[7,8],11:[]]), "Conflicting forward sibling")
+        XCTAssertFalse(allowed(orders:[10:[],11:[7]]))
+        XCTAssertFalse(allowed(scopes:[desktop,.init(display:2,currentID:10,currentType:0,ordinaryCount:2,
+            ordinaryIDs:[10,11],allSpaceIDs:[10,11,90],fullscreenIDs:[90])]), "Ambiguous shared display")
+        reverse[8] = [11]; XCTAssertFalse(allowed())
+        reverse[8] = [10]; XCTAssertFalse(allowed(), "Even another attached local native surface vetoes the singleton")
+        reverse[8] = [90]; XCTAssertFalse(allowed())
+        reverse[8] = [10,90]; XCTAssertFalse(allowed())
+        reverse.removeValue(forKey:8); XCTAssertFalse(allowed(), "Unknown is not detached")
+        reverse[8] = []; reverse[7] = []; XCTAssertFalse(allowed())
+        reverse[7] = [10]; XCTAssertTrue(allowed())
+    }
+
+    func testParkedNativePresentationRejectsOnscreenThumbnailAndUnrelatedGeometry() {
+        let ax = CGRect(x:100,y:100,width:1301,height:798)
+        let parked = CGRect(x:12,y:180,width:125,height:128)
+        XCTAssertTrue(SpatialDockParkedNativeFocusPolicy.isThumbnail(native:parked,ax:ax))
+        XCTAssertFalse(SpatialDockParkedNativeFocusPolicy.isPresented(native:parked,ax:ax,previouslyParked:parked))
+        XCTAssertFalse(SpatialDockParkedNativeFocusPolicy.isPresented(native:parked,ax:parked,previouslyParked:parked),
+            "A provider that changes AX geometry to the tiny proxy has still not presented the document")
+        XCTAssertTrue(SpatialDockParkedNativeFocusPolicy.isPresented(native:ax,ax:ax,previouslyParked:parked))
+        XCTAssertTrue(SpatialDockParkedNativeFocusPolicy.isPresented(native:ax.insetBy(dx:4,dy:4),ax:ax,previouslyParked:parked))
+        XCTAssertFalse(SpatialDockParkedNativeFocusPolicy.isPresented(native:CGRect(x:0,y:0,width:1100,height:500),ax:ax,previouslyParked:parked))
+        XCTAssertFalse(SpatialDockParkedNativeFocusPolicy.isPresented(native:.zero,ax:ax,previouslyParked:parked))
+        XCTAssertFalse(SpatialDockParkedNativeFocusPolicy.isThumbnail(native:parked,ax:parked))
+    }
+
+    private final class NativeFocusClock {
+        private var events: [(time: TimeInterval, work: @Sendable () -> Void)] = []
+        var now: TimeInterval = 0
+        func schedule(_ delay:TimeInterval, _ work:@escaping @Sendable () -> Void) {
+            events.append((now+delay,work))
+        }
+        func advance(to end:TimeInterval) {
+            while let i = events.indices.min(by:{events[$0].time < events[$1].time}),
+                  events[i].time <= end {
+                let event = events.remove(at:i)
+                now = event.time
+                event.work()
+            }
+            now = end
+        }
+    }
+
+    /// Drive the same one-shot executor used by the actual native click, but
+    /// inject system observations; no real application is activated by tests.
+    func testParkedNativeOpensOnceThenWaitsForActualPresentation() {
+        let clock = NativeFocusClock()
+        var issues = 0, observations = 0
+        var reply: (@Sendable (Bool) -> Void)?
+        var results: [SpatialDockPinnedHereResult] = []
+        let attempt = SpatialDockParkedNativeFocusAttempt(now:{clock.now},current:{true},canIssue:{true},
+            schedule:clock.schedule,issue:{ issues += 1; reply=$0 },
+            observe:{ observations += 1; return observations == 1 ? .pending : .presented },
+            complete:{ results.append($0) })
+        attempt.start(); attempt.start()
+        XCTAssertEqual(issues,1)
+        reply?(true); clock.advance(to:0)
+        XCTAssertEqual(observations,1)
+        XCTAssertTrue(results.isEmpty,"LaunchServices acceptance is not presentation")
+        clock.advance(to:0.06)
+        XCTAssertEqual(results,[.focused])
+        reply?(false); clock.advance(to:1)
+        XCTAssertEqual(issues,1)
+        XCTAssertEqual(results,[.focused],"Late callback and deadline cannot finish a second time")
+    }
+
+    func testParkedNativeVetoesStaleIssueAndNeverReopensAfterUnconfirmedAcceptance() {
+        func verify(currentAtStart:Bool=true,canIssue:Bool=true,loseContext:Bool=false,
+                    replyValue:Bool?=true,observation:SpatialDockParkedNativeFocusAttempt.Observation = .pending,
+                    expected:SpatialDockPinnedHereResult,expectedIssues:Int) {
+            let clock = NativeFocusClock()
+            var current = currentAtStart
+            var issues=0,observations=0
+            var results:[SpatialDockPinnedHereResult]=[]
+            var reply: (@Sendable (Bool) -> Void)?
+            let attempt = SpatialDockParkedNativeFocusAttempt(now:{clock.now},current:{current},canIssue:{canIssue},
+                schedule:clock.schedule,issue:{issues += 1; reply=$0},
+                observe:{observations += 1; return observation},
+                complete:{results.append($0)})
+            attempt.start()
+            if loseContext { current = false }
+            if let replyValue { reply?(replyValue) }
+            clock.advance(to:2)
+            XCTAssertEqual(issues,expectedIssues)
+            XCTAssertEqual(results,[expected])
+            if loseContext || !currentAtStart || !canIssue || replyValue != true { XCTAssertEqual(observations,0) }
+            reply?(true); clock.advance(to:3)
+            XCTAssertEqual(results,[expected],"No duplicate completion for a late accepted reply")
+            XCTAssertFalse(SpatialDockNativeFallbackPolicy.shouldOpen(for:expected,current:true))
+        }
+        verify(currentAtStart:false,expected:.contextChanged,expectedIssues:0)
+        verify(canIssue:false,expected:.contextChanged,expectedIssues:0)
+        verify(loseContext:true,expected:.contextChanged,expectedIssues:1)
+        verify(replyValue:false,expected:.nativeOpenUnconfirmed,expectedIssues:1)
+        verify(replyValue:nil,expected:.nativeOpenUnconfirmed,expectedIssues:1)
+        verify(expected:.nativeOpenUnconfirmed,expectedIssues:1)
+        verify(observation:.contextChanged,expected:.contextChanged,expectedIssues:1)
+    }
+
     func testOwnPanelIdentityDoesNotBlockConfirmedWindowlessOpen() {
         var reverse: [CGWindowID:Set<UInt64>] = [3:[]]
         func allows(records:Set<CGWindowID>=[1,2,3],forward:Set<CGWindowID>=[1],

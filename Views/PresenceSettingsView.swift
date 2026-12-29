@@ -301,12 +301,12 @@ final class PresenceSettingsView: NSView {
             devicesGroup,
             SettingsUI.makeRow(
                 title: L("多设备判定", "Multi-Device Rule"),
-                subtitle: L("任一设备：全部离开才锁屏；全部设备：任一确认离开即可锁屏。", "Any Device: lock when all leave. All Devices: lock when any confirmed departure occurs."),
+                subtitle: L("仅本次会话确认在场的设备参与。任一设备：全部离开才锁屏；全部设备：任一确认离开即可锁屏。未携带的设备不阻塞布防。", "Only devices confirmed nearby this session participate. Any Device: lock when all leave. All Devices: lock when any leaves. Devices left behind do not block arming."),
                 control: matchModePopup
             ),
             SettingsUI.makeRow(
                 title: L("离开自动锁屏", "Auto-Lock on Walk-Away"),
-                subtitle: L("确认离开且 Mac 闲置才锁屏；期间操作取消本次锁屏。", "Lock after confirmed departure and Mac inactivity; activity during departure cancels that episode."),
+                subtitle: L("确认离开且 Mac 闲置才锁屏；操作取消本次离开。解锁后重新确认在场设备，避免反复锁屏。", "Lock after confirmed departure and Mac inactivity. Activity cancels that episode. After unlocking, re-confirm nearby devices to prevent repeated locks."),
                 control: lockOnAwaySwitch
             ),
             SettingsUI.makeRow(
@@ -397,21 +397,52 @@ final class PresenceSettingsView: NSView {
             statusLabel.textColor = .secondaryLabelColor
         } else {
             let guardTag = snap.isManualLockGuarded ? L(" · 手动锁屏保护中", " · Manual Lock Guard") : ""
-            let eventTag: String
-            if snap.lockStatus != .present && snap.lockStatus != .disabled {
-                eventTag = " · \(snap.lockStatus.title)"
+            let session = snap.lockSession
+            let scopeCount = session?.monitoredDeviceIDs.count ?? 0
+            let scopeTag = session != nil && scopeCount > 0
+                ? L(" · 本次已布防 \(scopeCount)/\(trusted.count)", " · \(scopeCount)/\(trusted.count) armed this session") : ""
+            let displayState = session?.state ?? snap.overallState
+            if snap.lockStatus == .notArmed || (snap.lockStatus == .activityVeto && scopeCount == 0) {
+                // A device's physical "away" label is not a pending lock.
+                // No session baseline means no auto-lock authorization.
+                statusLabel.stringValue = snap.lockStatus.title + guardTag
+                statusLabel.textColor = .secondaryLabelColor
+            } else if snap.lockStatus == .screenLocked {
+                statusLabel.stringValue = snap.lockStatus.title + guardTag
+                statusLabel.textColor = .secondaryLabelColor
+            } else if snap.lockStatus == .deviceConflict {
+                statusLabel.stringValue = L("设备信号不一致", "Device signals disagree") + guardTag + " · " + snap.lockStatus.title + scopeTag
+                statusLabel.textColor = .secondaryLabelColor
+            } else if snap.lockStatus == .present, session != nil {
+                statusLabel.stringValue = snap.lockStatus.title + scopeTag +
+                    (scopeCount < trusted.count ? L(" · 其余设备暂不参与", " · Other devices not yet participating") : "") + guardTag
+                statusLabel.textColor = .systemGreen
             } else {
-                eventTag = snap.lastEventSummary.map { " · \($0)" } ?? ""
-            }
-            if snap.lockStatus == .deviceConflict {
-                statusLabel.stringValue = L("设备信号不一致", "Device signals disagree") + guardTag + eventTag
-            } else {
-                statusLabel.stringValue = "\(snap.overallState.title)\(guardTag)\(eventTag)"
-            }
-            switch snap.overallState {
-            case .near: statusLabel.textColor = .systemGreen
-            case .away: statusLabel.textColor = .systemOrange
-            case .unknown: statusLabel.textColor = .secondaryLabelColor
+                let eventTag: String
+                if snap.lockStatus != .present && snap.lockStatus != .disabled {
+                    eventTag = " · \(snap.lockStatus.title)"
+                } else {
+                    eventTag = snap.lastEventSummary.map { " · \($0)" } ?? ""
+                }
+                var progressTag = ""
+                if [.confirming,.extendedProtection,.activeUser].contains(snap.lockStatus),
+                   let progress = session?.progress {
+                    var remaining: [String] = []
+                    if progress.confirmationRemaining > 0 {
+                        let seconds = progress.confirmationRemaining
+                        remaining.append(L("确认剩余 \(seconds)s", "Confirming: \(seconds)s"))
+                    }
+                    if let seconds = progress.idleRemaining, seconds > 0 {
+                        remaining.append(L("仍需闲置 \(seconds)s", "Idle needed: \(seconds)s"))
+                    }
+                    if !remaining.isEmpty { progressTag = " · " + remaining.joined(separator: " · ") }
+                }
+                statusLabel.stringValue = "\(displayState.title)\(guardTag)\(eventTag)\(progressTag)\(scopeTag)"
+                switch displayState {
+                case .near: statusLabel.textColor = .systemGreen
+                case .away: statusLabel.textColor = .systemOrange
+                case .unknown: statusLabel.textColor = .secondaryLabelColor
+                }
             }
         }
 
@@ -499,6 +530,11 @@ final class PresenceSettingsView: NSView {
             item.name.toolTip = trustedName
             if item.meta.stringValue != rssiText { item.meta.stringValue = rssiText }
             item.meta.textColor = .secondaryLabelColor
+            item.meta.toolTip = snap.lockSession.map { session in
+                session.monitoredDeviceIDs.contains(device.id)
+                    ? L("本次会话已布防；离开按多设备规则判断。", "Armed this session; departure follows the multi-device rule.")
+                    : L("本次会话尚未确认在场，不会因该设备原本远离而锁屏。", "Not yet confirmed nearby this session; its existing absence cannot trigger a lock.")
+            }
             item.button.title = L("移除", "Remove")
             moveRow(item.row, to: idx, in: trustedStack)
         }

@@ -214,7 +214,7 @@ enum SpatialDockNativeFallbackPolicy {
         guard current else { return false }
         switch result {
         case .unavailable, .moveUnavailable, .notCreatedHere, .fullscreenOnly: return true
-        case .focused, .movedHere, .createdHere, .contextChanged: return false
+        case .focused, .movedHere, .createdHere, .contextChanged, .nativeOpenUnconfirmed: return false
         }
     }
 }

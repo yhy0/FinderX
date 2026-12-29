@@ -145,6 +145,128 @@ final class FolderSizeCalculatorTests: XCTestCase {
         XCTAssertNil(calculator.cachedMeasurement(for: root))
     }
 
+    func testDetachedQueuedPathsDoNotDelayNewVisibleConsumer() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lock = NSLock()
+        var measured: [String] = []
+        let gate = DispatchSemaphore(value: 0)
+        let began = expectation(description: "Both workers occupied")
+        began.expectedFulfillmentCount = 2
+        let calculator = FolderSizeCalculator(maxConcurrentOperations: 2, measure: { url in
+            lock.withLock { measured.append(url.lastPathComponent) }
+            if url.lastPathComponent.hasPrefix("held") {
+                began.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return 10
+        })
+        defer { gate.signal(); gate.signal(); calculator.cancelAll() }
+        let oldPane = UUID(), newPane = UUID()
+        let retained = root.appendingPathComponent("held-0")
+        for index in 0..<2 {
+            calculator.calculateSize(for: root.appendingPathComponent("held-\(index)"), subscriber: oldPane) { _, _ in }
+        }
+        await fulfillment(of: [began], timeout: 3)
+        for index in 0..<8 {
+            calculator.calculateSize(for: root.appendingPathComponent("detached-\(index)"), subscriber: oldPane) { _, _ in }
+        }
+        calculator.unsubscribe(oldPane)
+        let foreground = expectation(description: "New visible path")
+        calculator.calculateSize(for: root.appendingPathComponent("foreground"), subscriber: newPane) { _, bytes in
+            XCTAssertEqual(bytes, 10)
+            foreground.fulfill()
+        }
+        gate.signal(); gate.signal()
+        await fulfillment(of: [foreground], timeout: 5)
+        let completeBy = Date().addingTimeInterval(2)
+        while calculator.cachedSize(for: retained) == nil, Date() < completeBy {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(lock.withLock { measured.contains { $0.hasPrefix("detached") } })
+        XCTAssertEqual(calculator.cachedSize(for: retained), 10, "Already-started work still warms the shared cache")
+    }
+
+    func testPerPathDemandKeepsOtherPaneAndDirectConsumers() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lock = NSLock()
+        var measured: [String] = []
+        let gate = DispatchSemaphore(value: 0)
+        let began = expectation(description: "Worker occupied")
+        let calculator = FolderSizeCalculator(maxConcurrentOperations: 1, measure: { url in
+            lock.withLock { measured.append(url.lastPathComponent) }
+            if url.lastPathComponent == "held" {
+                began.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return 12
+        })
+        defer { gate.signal(); calculator.cancelAll() }
+        let pane = UUID(), other = UUID()
+        let held = root.appendingPathComponent("held")
+        let visible = root.appendingPathComponent("visible")
+        let shared = root.appendingPathComponent("shared")
+        let direct = root.appendingPathComponent("direct")
+        let gone = root.appendingPathComponent("gone")
+        calculator.calculateSize(for: held, subscriber: pane) { _, _ in }
+        await fulfillment(of: [began], timeout: 3)
+        let delivered = expectation(description: "Remaining consumers")
+        delivered.expectedFulfillmentCount = 3
+        for url in [visible, shared, direct, gone] {
+            calculator.calculateSize(for: url, subscriber: pane) { url, _ in
+                XCTAssertEqual(url.standardizedFileURL.path, visible.standardizedFileURL.path)
+                delivered.fulfill()
+            }
+        }
+        calculator.calculateSize(for: shared, subscriber: other) { _, _ in delivered.fulfill() }
+        calculator.calculateSize(for: direct) { _, _ in delivered.fulfill() }
+        calculator.unsubscribe(pane, keepingPaths: [visible.standardizedFileURL.path])
+        gate.signal()
+        await fulfillment(of: [delivered], timeout: 5)
+        XCTAssertEqual(Set(lock.withLock { measured }), Set(["held", "visible", "shared", "direct"]))
+        XCTAssertEqual(lock.withLock { measured.count }, 4, "Shared path is walked once")
+    }
+
+    func testPendingInvalidationRetryStopsWhenLastSubscriberLeaves() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lock = NSLock()
+        var count = 0
+        let gate = DispatchSemaphore(value: 0)
+        let began = expectation(description: "First walk began")
+        let calculator = FolderSizeCalculator(measure: { _ in
+            let attempt = lock.withLock { count += 1; return count }
+            if attempt == 1 {
+                began.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+                return 20
+            }
+            return 40
+        })
+        defer { gate.signal(); calculator.cancelAll() }
+        let old = UUID()
+        let obsolete = expectation(description: "Detached callback")
+        obsolete.isInverted = true
+        calculator.calculateSize(for: root, subscriber: old) { _, _ in obsolete.fulfill() }
+        await fulfillment(of: [began], timeout: 3)
+        calculator.invalidate(containing: root)
+        gate.signal()
+        let limit = Date().addingTimeInterval(3)
+        while calculator.lastMeasurement(for: root) == nil, Date() < limit {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(calculator.lastMeasurement(for: root)?.bytes, 20)
+        XCTAssertNil(calculator.cachedSize(for: root))
+        calculator.unsubscribe(old)
+        await fulfillment(of: [obsolete], timeout: 1.0)
+        XCTAssertEqual(lock.withLock { count }, 1, "A detached retry must never walk the directory")
+        XCTAssertEqual(calculator.lastMeasurement(for: root)?.bytes, 20)
+        let refreshed = await size(calculator, root)
+        XCTAssertEqual(refreshed, 40)
+        XCTAssertEqual(lock.withLock { count }, 2)
+    }
+
     func testUnavailableDirectoryIsNotReportedAsExactZero() async throws {
         let root = try makeDirectory()
         try FileManager.default.removeItem(at: root)
@@ -222,6 +344,87 @@ final class FolderSizeCalculatorTests: XCTestCase {
         XCTAssertEqual(lock.withLock { measurements }, 2, "One changed branch needs one additional measurement")
         print(String(format:"Folder size: 5 real pane pause/resume cycles %.1fms, one scan; recursive FSEvent to visible 4KiB %.1fms",
                      switchTime, (ProcessInfo.processInfo.systemUptime - eventStart) * 1000))
+    }
+
+    @MainActor
+    func testRealPaneOcclusionAndScrollStopDetachedSizeDemand() throws {
+        _ = NSApplication.shared
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for index in 0..<40 {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("branch-\(index)"),
+                                                    withIntermediateDirectories: false)
+        }
+        let lock = NSLock()
+        var measured: [URL] = []
+        let firstGate = DispatchSemaphore(value: 0), secondGate = DispatchSemaphore(value: 0)
+        let calculator = FolderSizeCalculator(maxConcurrentOperations: 1, measure: { url in
+            let attempt = lock.withLock { measured.append(url); return measured.count }
+            if attempt == 1 { _ = firstGate.wait(timeout: .now() + 8) }
+            if attempt == 2 { _ = secondGate.wait(timeout: .now() + 8) }
+            return 1024
+        })
+        let pane = FilePaneViewController(paneIndex: 0, initialURL: root, folderSizes: calculator, folderSizesEnabled: { true })
+        let panel = NSPanel(contentRect: CGRect(x: -10000, y: -10000, width: 840, height: 360),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.contentViewController = pane
+        panel.setContentSize(NSSize(width: 840, height: 360))
+        panel.orderBack(nil)
+        defer {
+            firstGate.signal(); secondGate.signal()
+            pane.setUpdatesPaused(true)
+            panel.orderOut(nil); panel.contentViewController = nil; panel.close()
+            calculator.cancelAll(); calculator.stopWatches()
+        }
+        pane.setBrowsingMode(.list, persist: false)
+        pane.view.layoutSubtreeIfNeeded()
+        let list = try XCTUnwrap(pane.view.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSOutlineView }.first)
+        let column = list.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.size.rawValue))
+        XCTAssertGreaterThanOrEqual(column, 0)
+        guard column >= 0 else { return }
+        func wait(_ seconds: TimeInterval = 5, until condition: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            while !condition(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            return condition()
+        }
+        func visiblePaths(requestCells: Bool = false) -> Set<String> {
+            let range = list.rows(in: list.visibleRect)
+            guard range.location != NSNotFound, range.location < min(NSMaxRange(range), list.numberOfRows) else { return [] }
+            return Set((range.location..<min(NSMaxRange(range), list.numberOfRows)).compactMap { row in
+                if requestCells { _ = list.view(atColumn: column, row: row, makeIfNecessary: true) }
+                return (list.item(atRow: row) as? FileNode)?.item.url.standardizedFileURL.path
+            })
+        }
+        XCTAssertTrue(wait { list.numberOfRows == 40 && visiblePaths(requestCells: true).count > 1 && lock.withLock { measured.count == 1 } })
+        let first = try XCTUnwrap(lock.withLock { measured.first })
+        let initial = visiblePaths(requestCells: true)
+        XCTAssertTrue(initial.contains(first.standardizedFileURL.path))
+        pane.setPresentationActive(false)
+        firstGate.signal()
+        XCTAssertTrue(wait { calculator.cachedSize(for: first) == 1024 })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        XCTAssertEqual(lock.withLock { measured.count }, 1, "Occluded list must not execute other queued paths")
+
+        list.scrollRowToVisible(39)
+        list.layoutSubtreeIfNeeded()
+        XCTAssertTrue(wait { !visiblePaths().isEmpty && visiblePaths().isDisjoint(with: initial) })
+        let bottom = visiblePaths()
+        pane.setPresentationActive(true)
+        XCTAssertTrue(wait { _ = visiblePaths(requestCells: true); return lock.withLock { measured.count >= 2 } })
+        let second = try XCTUnwrap(lock.withLock { measured.dropFirst().first })
+        XCTAssertTrue(bottom.contains(second.standardizedFileURL.path), "Returning pane requests the new viewport")
+        list.scrollRowToVisible(0)
+        list.layoutSubtreeIfNeeded()
+        XCTAssertTrue(wait { !visiblePaths().isEmpty && visiblePaths().isDisjoint(with: bottom) })
+        // Allow coalesced viewport reconciliation while a bottom row is active.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+        secondGate.signal()
+        XCTAssertTrue(wait { _ = visiblePaths(requestCells: true); return lock.withLock { measured.count >= 3 } })
+        XCTAssertTrue(lock.withLock { measured.dropFirst(2).allSatisfy { !bottom.contains($0.standardizedFileURL.path) } },
+                      "Rows scrolled away while queued must not run")
+        XCTAssertEqual(lock.withLock { measured.filter { $0 == first }.count }, 1, "Return to an unchanged path uses cache")
     }
 
     func testPartialScanIsCachedButNeverPresentedAsComplete() async throws {

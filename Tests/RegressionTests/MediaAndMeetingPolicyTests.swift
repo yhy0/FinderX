@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import FinderX
@@ -14,7 +15,7 @@ final class MediaAndMeetingPolicyTests: XCTestCase {
             duration: 180, position: 10, bundleIdentifier: "com.netease.163music",
             appName: "NetEaseMusic", artworkData: nil, updatedAt: 100
         )
-        XCTAssertEqual(MediaRemotePollingPolicy.interval(for: playing, consecutiveEmptyProbes: 0), 4.0)
+        XCTAssertEqual(MediaRemotePollingPolicy.interval(for: playing, consecutiveEmptyProbes: 0), 1.5)
         XCTAssertEqual(MediaRemotePollingPolicy.interval(for: paused, consecutiveEmptyProbes: 0), 12.0)
         XCTAssertEqual(MediaRemotePollingPolicy.interval(for: nil, consecutiveEmptyProbes: 0), 4.0)
         XCTAssertEqual(MediaRemotePollingPolicy.interval(for: nil, consecutiveEmptyProbes: 1), 10.0)
@@ -23,6 +24,80 @@ final class MediaAndMeetingPolicyTests: XCTestCase {
         XCTAssertEqual(MediaRemotePollingPolicy.interval(for: nil, consecutiveEmptyProbes: 20), 30.0)
         XCTAssertEqual(MediaRemotePollingPolicy.interval(for: nil, consecutiveEmptyProbes: 20, hasAudioWake: false), 10.0)
     }
+
+    func testMediaRecoveryClockIsFastOnlyWithActiveDemandAndKnownProvidersKeepSlowBridge() {
+        XCTAssertEqual(SpatialMediaRecoveryPolicy.tick(qqOutput: true, qqPlaying: false, remotePlaying: false), 0.5)
+        XCTAssertEqual(SpatialMediaRecoveryPolicy.tick(qqOutput: nil, qqPlaying: true, remotePlaying: false), 0.5)
+        XCTAssertEqual(SpatialMediaRecoveryPolicy.tick(qqOutput: false, qqPlaying: false, remotePlaying: true), 0.5)
+        XCTAssertEqual(SpatialMediaRecoveryPolicy.tick(qqOutput: false, qqPlaying: false, remotePlaying: false), 2)
+        XCTAssertEqual(SpatialMediaRecoveryPolicy.qqInterval(playing: true, output: true, hasVisiblePausedTrack: false), 0.45)
+        XCTAssertEqual(SpatialMediaRecoveryPolicy.qqInterval(playing: false, output: false, hasVisiblePausedTrack: true), 1.4)
+        XCTAssertEqual(SpatialMediaRecoveryPolicy.qqInterval(playing: false, output: nil, hasVisiblePausedTrack: false), 9)
+        let native = MediaRemoteSnapshot(title:"Synthetic", artist:"Fixture", playing:true, duration:nil,
+                                         position:nil, bundleIdentifier:"COM.TENCENT.QQMUSICMAC", appName:nil,
+                                         artworkData:nil, updatedAt:1)
+        XCTAssertEqual(MediaRemotePollingPolicy.interval(for:native, consecutiveEmptyProbes:0),4)
+    }
+
+    func testMediaRemoteAcceptedSkipWaitsForAuthoritativeMetadataAndStopsBoundedly() {
+        func song(_ name: String, bundle: String = "com.google.Chrome", now: Double) -> MediaRemoteSnapshot {
+            .init(title:name, artist:"Fixture", playing:true, duration:180, position:1, bundleIdentifier:bundle,
+                  appName:nil, artworkData:nil, updatedAt:now)
+        }
+        var confirmation = MediaRemoteSkipConfirmation()
+        let old = song("First",now:1)
+        confirmation.accepted(previous:old,at:2)
+        XCTAssertTrue(confirmation.shouldRetry(snapshot:nil,at:2.1))
+        XCTAssertTrue(confirmation.shouldRetry(snapshot:song("First",now:2.3),at:2.3))
+        XCTAssertFalse(confirmation.shouldRetry(snapshot:song("Next",now:2.5),at:2.5))
+        XCTAssertFalse(confirmation.shouldRetry(snapshot:nil,at:2.6))
+        confirmation.accepted(previous:old,at:4)
+        XCTAssertFalse(confirmation.shouldRetry(snapshot:song("First",bundle:"org.mozilla.firefox",now:4.1),at:4.1))
+        confirmation.accepted(previous:old,at:6)
+        for step in 1...3 { XCTAssertTrue(confirmation.shouldRetry(snapshot:old,at:6 + Double(step)*0.1)) }
+        XCTAssertFalse(confirmation.shouldRetry(snapshot:old,at:6.4))
+        confirmation.accepted(previous:old,at:8)
+        XCTAssertFalse(confirmation.shouldRetry(snapshot:nil,at:9))
+    }
+
+    #if DEBUG
+    @MainActor
+    func testRecoveredQQGaplessSwitchUpdatesRealDockPillAndHUDEventWithoutAudioTransition() throws {
+        _ = NSApplication.shared
+        let bar = SpatialDockBarView(frame:CGRect(x:0,y:0,width:900,height:64))
+        defer { bar.releaseResources() }
+        var received:[SpatialMediaTrack] = [], events:[SpatialMediaTrack] = []
+        let service = SpatialDockMediaService.recoveryFixture({ track,_ in
+            guard let track else { return }
+            received.append(track)
+            if bar.hasMediaControls { bar.updatePlayback(track) }
+            else {
+                bar.renderRail([],media:track,availableWidth:900,activities:[.playing(track)],
+                               musicPinned:true,icon:{_ in nil})
+                bar.settle(immediate:true)
+            }
+        },event:{ events.append($0) })
+        func playback(_ title: String, _ action: SpatialQQMusicPolicy.Toggle) -> SpatialQQMusicPolicy.Playback {
+            .init(action:action,song:.init(title:title,artist:"Synthetic artist"))
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        service.recoveryFixtureReceiveQQ(playback("First",.pause),output:true,at:now)
+        let pill = try XCTUnwrap(bar.subviews.flatMap(\.subviews).compactMap{$0 as? SpatialDockMediaPill}.first)
+        XCTAssertEqual(pill.toolTip,"First\nSynthetic artist")
+        // No AX or CoreAudio change event: the shared recovery result is the
+        // only input. It must still deliver to both real Dock view and HUD.
+        let start = ProcessInfo.processInfo.systemUptime
+        service.recoveryFixtureReceiveQQ(playback("Next",.pause),output:true,at:now+0.5)
+        XCTAssertEqual(pill.toolTip,"Next\nSynthetic artist")
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime-start,0.1)
+        service.recoveryFixtureReceiveQQ(playback("Next",.pause),output:true,at:now+1)
+        XCTAssertEqual(received.map(\.title),["First","Next"])
+        XCTAssertEqual(events.map(\.title),["First","Next"])
+        service.recoveryFixtureReceiveQQ(playback("Next",.play),output:false,at:now+1.5)
+        XCTAssertEqual(events.last?.playing,false)
+        XCTAssertEqual(received.last?.playing,false)
+    }
+    #endif
 
     func testMediaRemoteCommandJXAEmbedsLiveTargetVerification() throws {
         let script = try XCTUnwrap(MediaRemoteAdapterService.buildCommandJXA(.toggle, expectedBundleID: "com.google.Chrome"))

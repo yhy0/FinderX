@@ -367,6 +367,7 @@ final class SpatialDockController {
         for panel in panels.values { panel.close() }
         panels.removeAll()
         DynamicIslandHUD.shared.setDockTransferVisible(false)
+        DynamicIslandHUD.shared.setDockMusicVisible(false)
         reconcileRuntime()
     }
 
@@ -426,7 +427,6 @@ final class SpatialDockController {
             let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.shouldRun else { return }
-                    if self.mediaToken != nil { SpatialDockMediaService.shared.reconcilePlayback() }
                     self.trashMonitor.refresh()
                     if self.refreshWork == nil { self.refresh() }
                 }
@@ -556,6 +556,7 @@ final class SpatialDockController {
             guard panel.refreshActivityContent(media: track, activities: activities, musicPinned: pinned) else { return false }
         }
         DynamicIslandHUD.shared.setDockTransferVisible(isShowingActivity(.transfer) && activitySnapshots[.transfer]?.active == true)
+        DynamicIslandHUD.shared.setDockMusicVisible(isShowingActivity(.music))
         return true
     }
     private func stopActivities() {
@@ -563,6 +564,7 @@ final class SpatialDockController {
         transferShelf.onChange=nil;agentActivity.onChange=nil;systemActivity.onChange=nil
         transferShelf.stop();agentActivity.stop();systemActivity.stop();activitySnapshots.removeAll()
         DynamicIslandHUD.shared.setDockTransferVisible(false)
+        DynamicIslandHUD.shared.setDockMusicVisible(false)
     }
     func isShowingActivity(_ kind:SpatialDockActivityKind)->Bool {
         guard shouldRun,spaceTransition==nil else{return false}
@@ -726,6 +728,7 @@ final class SpatialDockController {
                         self.parkPanel(display: shown, animated: true)
                     } else { item.hideForEdgeRetreat(animated: true) }
                     DynamicIslandHUD.shared.setDockTransferVisible(self.isShowingActivity(.transfer) && self.activitySnapshots[.transfer]?.active == true)
+                    DynamicIslandHUD.shared.setDockMusicVisible(self.isShowingActivity(.music))
                 }
                 edgeRetreatWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + SpatialDockEdgeRevealPolicy.retreat, execute: work)
@@ -768,6 +771,7 @@ final class SpatialDockController {
             panel.showForEdgeDwell()
             DebugLog.info("SpatialDock", "edgeRevealPresented display=\(target) fullscreen=\(isFullscreen) visible=\(panel.panel.isVisible) elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime-dwellStarted)*1000))")
             DynamicIslandHUD.shared.setDockTransferVisible(self.isShowingActivity(.transfer) && self.activitySnapshots[.transfer]?.active == true)
+            DynamicIslandHUD.shared.setDockMusicVisible(self.isShowingActivity(.music))
         }
         edgeDwellWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + SpatialDockEdgeRevealPolicy.dwell, execute: work)
@@ -1218,6 +1222,7 @@ final class SpatialDockController {
         // presentation once, so repeated retries cannot restart the Dock.
         for panel in panels.values { panel.hide() }
         DynamicIslandHUD.shared.setDockTransferVisible(false)
+        DynamicIslandHUD.shared.setDockMusicVisible(false)
         SpatialNativeDockVisibility.shared.setDesired(false)
     }
 
@@ -1479,6 +1484,7 @@ final class SpatialDockController {
         trace?.advance("edgePolicy")
         reconcileEdgeReveal(snapshot: snapshot, screens: screens)
         DynamicIslandHUD.shared.setDockTransferVisible(isShowingActivity(.transfer) && activitySnapshots[.transfer]?.active==true)
+        DynamicIslandHUD.shared.setDockMusicVisible(isShowingActivity(.music))
         // Only take over once every ordinary screen has a visible working rail.
         // A system fullscreen Space intentionally has no rail: keep an existing
         // lease across this native transition, avoiding repeated Dock restarts.
@@ -1709,7 +1715,7 @@ final class SpatialDockController {
         DebugLog.info("SpatialDock","pinnedClickStart pid=\(app.processIdentifier) token=\(token) display=\(panel.displayID) unified=\(ordinaryUnified)")
         index.openRunningPinnedAppHere(pid: app.processIdentifier, display: panel.displayID, displays: displaySnapshot(),
                                       expectedIdentity: identity, token: token, expectedSpace: expectedSpace,
-                                      moveMode: mode,
+                                      moveMode: mode, allowParkedNativeFocus:true,
                                       openOwnWindow: { [weak self, weak panel] in
             guard let self, let panel, self.lifecycle == current, self.shouldRun, self.spaceTransition == nil,
                   self.panels[panel.displayID] === panel, self.index.isInteractionCurrent(token),

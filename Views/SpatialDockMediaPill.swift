@@ -170,18 +170,23 @@ final class SpatialDockMediaPill: NSView {
         refreshTitleMotion()
     }
 
+    /// Both the expanded player and compact notch shoulders use this
+    /// same source palette, with an opaque black background in the island.
+    static func playbackAccent(for source: SpatialMediaSource?) -> NSColor {
+        switch source {
+        case .qqMusic: return NSColor(srgbRed: 0.29, green: 0.92, blue: 0.72, alpha: 1)
+        case .spotify: return NSColor(srgbRed: 0.39, green: 0.93, blue: 0.56, alpha: 1)
+        case .music: return NSColor(srgbRed: 1, green: 0.49, blue: 0.58, alpha: 1)
+        case .system: return NSColor(srgbRed: 0.45, green: 0.72, blue: 1.0, alpha: 1)
+        case nil: return NSColor(calibratedWhite: 0.82, alpha: 1)
+        }
+    }
+
     private func updateColors() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ||
                     NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        let accent: NSColor
-        switch track?.source {
-        case .qqMusic: accent = NSColor(srgbRed: 0.29, green: 0.92, blue: 0.72, alpha: 1)
-        case .spotify: accent = NSColor(srgbRed: 0.39, green: 0.93, blue: 0.56, alpha: 1)
-        case .music: accent = NSColor(srgbRed: 1, green: 0.49, blue: 0.58, alpha: 1)
-        case .system: accent = NSColor(srgbRed: 0.45, green: 0.72, blue: 1.0, alpha: 1)
-        case nil: accent = NSColor(calibratedWhite: 0.82, alpha: 1)
-        }
+        let accent = Self.playbackAccent(for: track?.source)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer?.backgroundColor = presentation == .island ? NSColor.clear.cgColor : NSColor(calibratedWhite: 0.055, alpha: solid ? 1 : (dark ? 0.66 : 0.74)).cgColor

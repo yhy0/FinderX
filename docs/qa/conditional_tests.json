@@ -1,6 +1,24 @@
 {
   "baseline": "2026-12-28 historical 112 skips plus later WorkspaceSpacingAuditTests",
   "groups": {
+    "FINDERX_SPOTLIGHT_REAL_DIRECTORY": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpotlightQuickSearchTests/testRealGlobalIndexExactFolderWinsBeforeContentHits",
+          "reason": "Opt-in actual local Spotlight directory query"
+        }
+      ]
+    },
+    "FINDERX_DOCK_REAL_DATA_QA": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockRealDataPerformanceTests/testRealDataCombinedRailSweep",
+          "reason": "Opt-in existing-machine Dock data and native panel replay"
+        }
+      ]
+    },
     "FINDERX_EXTENDED_PERF": {
       "tier": "controlled_performance",
       "cases": [
@@ -197,6 +215,10 @@
         {
           "test": "IslandPresentationTests/testActualNotchPanelClosedHoverExpandFoldAndRestore",
           "reason": "Opt-in real nonactivating window fixture"
+        },
+        {
+          "test": "ControlCenterTests/testNotchMusicHoverFoldRetainsActivityAndStopsHiddenMotion",
+          "reason": "Opt-in nonactivating physical notch fixture"
         }
       ]
     },
@@ -1018,6 +1040,9 @@
     "IslandPresentationTests": [
       "Requires pointer on physical, non-native notch display"
     ],
+    "ControlCenterTests": [
+      "Requires physical compatibility notch"
+    ],
     "MeetingReminderLifecycleTests": [
       "Requires an AppKit screen"
     ],
@@ -1094,6 +1119,15 @@
     ],
     "SpatialDockEdgeRenderingTests": [
       "Single display fixture"
+    ],
+    "SpotlightQuickSearchTests": [
+      "Requires an existing indexed local directory"
+    ],
+    "SpatialDockRealDataPerformanceTests": [
+      "Requires display-link and enabled motion",
+      "No existing FinderX Dock pin data",
+      "No live rail content",
+      "Live display link unavailable"
     ],
     "SpatialDockExpandedPerformanceTests": [
       "Current display is native fullscreen; no real Space switch is performed",

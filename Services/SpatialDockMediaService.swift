@@ -201,8 +201,27 @@ enum SpatialMediaPollingPolicy {
     }
 }
 
-/// The transient HUD receives events. The Dock also reconciles missed changes
-/// on its existing low-frequency clock. Audio samples never leave the player.
+enum SpatialMediaRecoveryPolicy {
+    // QQ can switch songs without changing CoreAudio output and without
+    // emitting AX notifications. Recover only while the player is relevant.
+    static let activeTick: TimeInterval = 0.5
+    static let idleTick: TimeInterval = 2
+    static func tick(qqOutput: Bool?, qqPlaying: Bool, remotePlaying: Bool) -> TimeInterval {
+        qqOutput == true || qqPlaying || remotePlaying ? activeTick : idleTick
+    }
+    static func qqInterval(playing: Bool, output: Bool?, hasVisiblePausedTrack: Bool) -> TimeInterval {
+        if playing || output == true { return 0.45 }
+        return hasVisiblePausedTrack ? 1.4 : 9
+    }
+    static func changedSongOrPlayback(_ before: SpatialMediaTrack?, _ after: SpatialMediaTrack) -> Bool {
+        before?.source != after.source || before?.title != after.title ||
+            before?.artist != after.artist || before?.playing != after.playing ||
+            before?.resolvedBundleID != after.resolvedBundleID
+    }
+}
+
+/// All surfaces share one demand-driven recovery clock and player event feed.
+/// Audio samples never leave the player.
 @MainActor
 final class SpatialDockMediaService {
     static let shared = SpatialDockMediaService()
@@ -249,6 +268,8 @@ final class SpatialDockMediaService {
     private var generation: UInt64 = 0
     private var seedRequested = false
     private var eventRecoveryTimer: Timer?
+    private var recoveryTickInterval: TimeInterval?
+    private var lastMediaDiagnosticAt: [SpatialMediaSource: TimeInterval] = [:]
     private let scriptQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.media", qos: .utility)
     private let qqQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.qqMusic", qos: .userInitiated)
     private let qqControls = SpatialQQMusicControls()
@@ -291,27 +312,34 @@ final class SpatialDockMediaService {
             seedRequested = false
             pauseExpiry?.cancel(); pauseExpiry = nil
             if eventSubscribers.isEmpty { stop() }
-            else { qqQueue.async { [qqControls] in qqControls.reset() } }
+            // A HUD-only demand still needs the verified playback strip
+            // cache/listener while QQ is playing; reset only on full stop.
         }
         syncEventRecoveryTimer()
     }
 
     private func syncEventRecoveryTimer() {
-        // Dock already owns a 2s recovery tick. Only a HUD-only subscriber
-        // without a Dock media subscription needs the shared fallback timer.
-        guard subscribers.isEmpty, !eventSubscribers.isEmpty else {
-            eventRecoveryTimer?.invalidate(); eventRecoveryTimer = nil
+        #if DEBUG
+        if isRecoveryFixture { return }
+        #endif
+        guard !subscribers.isEmpty || !eventSubscribers.isEmpty else {
+            eventRecoveryTimer?.invalidate(); eventRecoveryTimer = nil; recoveryTickInterval = nil
             return
         }
-        guard eventRecoveryTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.subscribers.isEmpty, !self.eventSubscribers.isEmpty else { return }
-                MediaRemoteAdapterService.shared.probeIfNeeded()
-            }
+        let qqPlaying = state.tracks[.qqMusic]?.playing == true
+        let interval = SpatialMediaRecoveryPolicy.tick(
+            qqOutput: qqOutput, qqPlaying: qqPlaying,
+            remotePlaying: state.tracks[.system]?.playing == true)
+        guard eventRecoveryTimer == nil || interval != recoveryTickInterval else { return }
+        eventRecoveryTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reconcilePlayback() }
         }
-        timer.tolerance = 1
-        eventRecoveryTimer = timer
+        // The clock is independent of window/Dock discovery, including when
+        // menus or mouse tracking temporarily run in a non-default mode.
+        timer.tolerance = interval == SpatialMediaRecoveryPolicy.activeTick ? 0.04 : 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        eventRecoveryTimer = timer; recoveryTickInterval = interval
     }
 
     private func startIfNeeded() {
@@ -397,6 +425,7 @@ final class SpatialDockMediaService {
                       self.qqTarget?.identity==identity else{return}
                 let isEvent=self.qqReceivedSignal
                 self.qqReceivedSignal=true;self.qqOutput=output
+                self.syncEventRecoveryTimer()
                 if output==true || self.state.tracks[.qqMusic] != nil || !self.subscribers.isEmpty {
                     self.scheduleQQRefresh(event:isEvent)
                 }
@@ -418,14 +447,15 @@ final class SpatialDockMediaService {
     }
 
     func qqControlChanged(pid: pid_t) {
-        guard pid == qqTarget?.pid, !subscribers.isEmpty else { return }
+        guard pid == qqTarget?.pid, !subscribers.isEmpty || !eventSubscribers.isEmpty else { return }
         scheduleQQRefresh(event: true)
     }
 
     /// CoreAudio can stay active for gapless playback; some versions of QQ
-    /// also omit AX change notifications. Reuse the Dock's recovery tick.
-    func reconcilePlayback() {
-        guard !subscribers.isEmpty else { return }
+    /// also omit AX change notifications. This clock belongs to the media
+    /// service, not to a particular Dock or control-center window.
+    private func reconcilePlayback() {
+        guard !subscribers.isEmpty || !eventSubscribers.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
         // Launch notifications may arrive before the app has an identity,
         // or be missed across sleep. Use the existing tick to repair a
@@ -437,9 +467,11 @@ final class SpatialDockMediaService {
             if previous != runningSourceHint { publish() }
         }
         let playing = state.tracks[.qqMusic]?.playing == true
-        let needsFastCheck = playing || qqOutput == true || (qqOutput == nil && keepsPaused)
+        let qqInterval = SpatialMediaRecoveryPolicy.qqInterval(
+            playing: playing, output: qqOutput,
+            hasVisiblePausedTrack: keepsPaused && state.tracks[.qqMusic] != nil)
         if qqTarget != nil, qqRefreshWork == nil, !qqReading,
-           now - lastQQProbe >= (needsFastCheck ? 1.5 : 9) {
+           now - lastQQProbe >= qqInterval {
             scheduleQQRefresh(event: false)
         }
         for source in SpatialMediaSource.knownApps {
@@ -461,23 +493,29 @@ final class SpatialDockMediaService {
         if qqReading { qqReadAgain = true; return }
         qqProbeEpoch &+= 1
         let epoch = qqProbeEpoch, current = generation
+        let scheduledAt = ProcessInfo.processInfo.systemUptime
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.generation == current, self.qqProbeEpoch == epoch else { return }
             self.qqRefreshWork = nil
             self.qqReading = true
             let emit = self.qqShouldPublishEvent
             self.qqShouldPublishEvent = false
-            let dock = !self.subscribers.isEmpty
+            // Event consumers also display song metadata. Only avoid AX
+            // strip discovery for event-only quiet/unknown output.
+            let needsMetadata = !self.subscribers.isEmpty || self.qqOutput == true ||
+                self.state.tracks[.qqMusic]?.playing == true
             self.lastQQProbe = ProcessInfo.processInfo.systemUptime
             self.qqQueue.async { [weak self, qqControls = self.qqControls] in
+                let queryStarted = ProcessInfo.processInfo.systemUptime
                 var playback = SpatialQQMusicPolicy.Playback()
                 let app = NSRunningApplication(processIdentifier: target.pid)
                 let sameProcess = app?.bundleIdentifier == SpatialMediaSource.qqMusic.bundleID &&
                     app.flatMap(SpatialDockProcessIdentity.read) == target.identity
                 if sameProcess {
-                    if dock { playback = qqControls.read(pid: target.pid) }
+                    if needsMetadata { playback = qqControls.read(pid: target.pid) }
                     else { playback.action = SpatialQQMusicMenu.readToggle(pid: target.pid) }
                 }
+                let queryFinished = ProcessInfo.processInfo.systemUptime
                 DispatchQueue.main.async { [weak self, playback] in
                     guard let self, self.generation == current, self.qqProbeEpoch == epoch,
                           self.qqTarget?.pid == target.pid, self.qqTarget?.identity == target.identity else { return }
@@ -505,18 +543,48 @@ final class SpatialDockMediaService {
                         self.scheduleQQRefresh(event: emit, retry: true)
                         return
                     }
-                    let track = self.qqContinuity.resolve(playback, output: output, previous: previous,
-                                                          now: now, keepsPaused: self.keepsPaused)
-                    guard track != previous else { return }
-                    self.state.receive(track, source: .qqMusic)
-                    if emit, let track { for callback in Array(self.eventSubscribers.values) { callback(track) } }
-                    self.publish()
+                    self.receiveQQPlayback(playback, output: output, previous: previous, now: now, emit: emit)
+                    if let track = self.state.tracks[.qqMusic],
+                       SpatialMediaRecoveryPolicy.changedSongOrPlayback(previous, track) {
+                        self.logMediaChange(source: .qqMusic, trigger: emit ? "event" : "recovery",
+                                            scheduledAt: scheduledAt, queryStarted: queryStarted,
+                                            queryFinished: queryFinished)
+                    }
                 }
             }
         }
         qqRefreshWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + (retry ? 0.22 : 0.06), execute: work)
     }
+
+    private func receiveQQPlayback(_ playback: SpatialQQMusicPolicy.Playback, output: Bool?,
+                                   previous: SpatialMediaTrack?, now: TimeInterval, emit: Bool) {
+        let track = qqContinuity.resolve(playback, output: output, previous: previous,
+                                         now: now, keepsPaused: keepsPaused)
+        guard track != previous else { return }
+        state.receive(track, source: .qqMusic)
+        if let track, emit || SpatialMediaRecoveryPolicy.changedSongOrPlayback(previous, track) {
+            for callback in Array(eventSubscribers.values) { callback(track) }
+        }
+        publish()
+    }
+
+    #if DEBUG
+    // Detached service fixture exercises the same state/publication entry as
+    // a scheduled AX read. It installs no system observers or player commands.
+    static func recoveryFixture(_ subscriber: @escaping (SpatialMediaTrack?, SpatialMediaSource?) -> Void,
+                                event: @escaping (SpatialMediaTrack) -> Void) -> SpatialDockMediaService {
+        let fixture = SpatialDockMediaService()
+        fixture.isRecoveryFixture = true
+        fixture.subscribers[UUID()] = Subscriber(keepsPaused: true, callback: subscriber)
+        fixture.eventSubscribers[UUID()] = event
+        return fixture
+    }
+    private var isRecoveryFixture = false
+    func recoveryFixtureReceiveQQ(_ playback: SpatialQQMusicPolicy.Playback, output: Bool?, at now: TimeInterval) {
+        receiveQQPlayback(playback, output: output, previous: state.tracks[.qqMusic], now: now, emit: false)
+    }
+    #endif
 
     private func seedIfNeeded() {
         guard !seedRequested, !subscribers.isEmpty else { return }
@@ -531,19 +599,25 @@ final class SpatialDockMediaService {
     /// Only query an already-authorized, running player. Discard replies that
     /// raced a newer notification or a relaunch of the same bundle.
     private func refreshScript(_ source: SpatialMediaSource, includeArtwork: Bool) {
-        guard source.isKnownApp, source != .qqMusic, !subscribers.isEmpty, !scriptInFlight.contains(source) else { return }
+        guard source.isKnownApp, source != .qqMusic,
+              !subscribers.isEmpty || !eventSubscribers.isEmpty,
+              !scriptInFlight.contains(source) else { return }
         // Count absent or unauthorized players as attempts as well. Avoid
         // re-enumerating them on every 2-second Dock refresh.
         scriptReadAt[source] = ProcessInfo.processInfo.systemUptime
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleID).first,
               let identity = SpatialDockProcessIdentity.read(app), scriptInFlight.insert(source).inserted else { return }
         let current = generation, old = state.tracks[source]
+        let scheduledAt = ProcessInfo.processInfo.systemUptime
         scriptQueue.async { [weak self] in
+            let queryStarted = ProcessInfo.processInfo.systemUptime
             let result = Self.canAutomateWithoutPrompt(source) ? Self.query(source, includeArtwork: includeArtwork) : nil
+            let queryFinished = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == current else { return }
                 self.scriptInFlight.remove(source)
-                guard !self.subscribers.isEmpty, let result, SpatialDockProcessIdentity.read(app) == identity else { return }
+                guard !self.subscribers.isEmpty || !self.eventSubscribers.isEmpty,
+                      let result, SpatialDockProcessIdentity.read(app) == identity else { return }
                 guard self.state.tracks[source] == old else {
                     // If a different track arrived while the script was busy,
                     // give it one chance to obtain its own clock and cover.
@@ -562,7 +636,16 @@ final class SpatialDockMediaService {
                    let position = old.estimatedPosition(at: result.updatedAt),
                    let actual = result.position, abs(position - actual) < 1 { return }
                 self.state.receive(result, source: source)
+                let changed = SpatialMediaRecoveryPolicy.changedSongOrPlayback(old, result)
+                if changed {
+                    for callback in Array(self.eventSubscribers.values) { callback(result) }
+                }
                 self.publish()
+                if changed {
+                    self.logMediaChange(source: source, trigger: "script",
+                                        scheduledAt: scheduledAt, queryStarted: queryStarted,
+                                        queryFinished: queryFinished)
+                }
             }
         }
     }
@@ -570,6 +653,7 @@ final class SpatialDockMediaService {
     private func stop() {
         generation &+= 1; seedRequested=false
         scriptInFlight.removeAll(); scriptReadAt.removeAll()
+        lastMediaDiagnosticAt.removeAll()
         runningSources.removeAll(); preferredRunningSource = nil; lastRunningDiscovery = -.infinity
         for token in distributed { DistributedNotificationCenter.default().removeObserver(token) }
         distributed.removeAll()
@@ -597,7 +681,15 @@ final class SpatialDockMediaService {
         // Avoid duplicating tracks already handled natively by Apple Music, Spotify, or QQ Music.
         if let bid = snapshot.bundleIdentifier,
            let known = SpatialMediaSource.knownApps.first(where: { $0.bundleID.caseInsensitiveCompare(bid) == .orderedSame }),
-           state.tracks[known] != nil {
+           let existing = state.tracks[known] {
+            // A system feed identifying the same app can expose a new track
+            // before its native notification. Keep native transport/metadata
+            // authoritative; immediately verify rather than suppress the hint.
+            if existing.title != snapshot.title || existing.playing != snapshot.playing ||
+                (!snapshot.artist.isEmpty && existing.artist != snapshot.artist) {
+                if known == .qqMusic { scheduleQQRefresh(event: true) }
+                else { refreshScript(known, includeArtwork: false) }
+            }
             if state.tracks[.system] != nil {
                 state.receive(nil, source: .system)
                 publish()
@@ -665,6 +757,10 @@ final class SpatialDockMediaService {
         state.receive(track,source:source)
         if let track { for callback in Array(eventSubscribers.values) { callback(track) } }
         publish()
+        if let track, SpatialMediaRecoveryPolicy.changedSongOrPlayback(old, track) {
+            logMediaChange(source: source, trigger: "notification",
+                           scheduledAt: now, queryStarted: now, queryFinished: now)
+        }
         if raw != "stopped", state.tracks[source]?.position == nil || (source == .music && artwork == nil && state.tracks[source]?.artwork == nil) {
             refreshScript(source, includeArtwork: artwork == nil && state.tracks[source]?.artwork == nil)
         }
@@ -681,7 +777,19 @@ final class SpatialDockMediaService {
         }
     }
 
+    /// Record only bounded stage timings on actual playback changes. No
+    /// title, artist, app identity, artwork, or user data is written.
+    private func logMediaChange(source: SpatialMediaSource, trigger: String, scheduledAt: TimeInterval,
+                                queryStarted: TimeInterval, queryFinished: TimeInterval) {
+        guard DebugLog.isEnabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - (lastMediaDiagnosticAt[source] ?? -.infinity) >= 0.5 else { return }
+        lastMediaDiagnosticAt[source] = now
+        DebugLog.info("Media", "playbackChange source=\(source.rawValue) trigger=\(trigger) queueMs=\(Int(max(0,queryStarted-scheduledAt)*1000)) readMs=\(Int(max(0,queryFinished-queryStarted)*1000)) deliverMs=\(Int(max(0,now-queryFinished)*1000)) totalMs=\(Int(max(0,now-scheduledAt)*1000))")
+    }
+
     private func publish() {
+        syncEventRecoveryTimer()
         guard !subscribers.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let active = state.active(now: now)
