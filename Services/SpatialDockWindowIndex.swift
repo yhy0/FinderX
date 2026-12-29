@@ -140,14 +140,33 @@ struct SpatialDockWindowChoice: Sendable {
     let window: SpatialDockWindow
     let title: String
     let isFocused: Bool
-    init(window: SpatialDockWindow, title: String, isFocused: Bool = false) {
+    let nativeMenuOnly: Bool
+    let nativeMenuReference: SpatialDockNativeWindowMenu.Reference?
+    let presentationTitle: String?
+    let profileName: String?
+    let profileReference: SpatialDockNativeWindowMenu.Reference?
+    init(window: SpatialDockWindow, title: String, isFocused: Bool = false, nativeMenuOnly: Bool = false,
+         nativeMenuReference: SpatialDockNativeWindowMenu.Reference? = nil,
+         presentationTitle: String? = nil, profileName: String? = nil,
+         profileReference: SpatialDockNativeWindowMenu.Reference? = nil) {
         self.window = window
         self.title = title
         self.isFocused = isFocused
+        self.nativeMenuOnly = nativeMenuOnly
+        self.nativeMenuReference = nativeMenuReference
+        self.presentationTitle = presentationTitle
+        self.profileName = profileName
+        self.profileReference = profileReference
     }
 
+    var displayTitle: String { presentationTitle ?? title }
     var menuDisplayTitle: String {
-        window.minimized ? "◆ " + title : title
+        window.minimized ? "◆ " + String(displayTitle.prefix(160)) : String(displayTitle.prefix(160))
+    }
+
+    func withProfilePresentation(title: String, label: String?, reference: SpatialDockNativeWindowMenu.Reference?) -> Self {
+        .init(window: window, title: self.title, isFocused: isFocused, nativeMenuOnly: nativeMenuOnly,
+              nativeMenuReference: nativeMenuReference, presentationTitle: title, profileName: label, profileReference: reference)
     }
 }
 
@@ -174,7 +193,8 @@ enum SpatialDockWindowMenuSelection {
     static func applying(to rows: [SpatialDockWindowChoice], focused: [Int], main: [Int]) -> [SpatialDockWindowChoice] {
         let selected = selectedIndex(minimized: rows.map { $0.window.minimized }, focused: focused, main: main)
         return rows.enumerated().map { index, row in
-            SpatialDockWindowChoice(window: row.window, title: row.title, isFocused: index == selected)
+            SpatialDockWindowChoice(window: row.window, title: row.title, isFocused: index == selected, nativeMenuOnly: row.nativeMenuOnly, nativeMenuReference: row.nativeMenuReference,
+                                    presentationTitle: row.presentationTitle, profileName: row.profileName, profileReference: row.profileReference)
         }
     }
 }
@@ -286,6 +306,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.local.FinderX.spatialDock.windows", qos: .utility)
     // WindowServer-only transition reads must not wait behind a foreign AX
     // menu, focus request, minimize verification or another slow interaction.
+    private let windowMenuQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.windowMenu", qos: .userInitiated)
     private let transitionQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.transition", qos: .userInitiated)
     // The provisional wave is strictly optional: a native IPC that exceeds
     // its soft budget must never serialize the authoritative input gate.
@@ -393,9 +414,19 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     }
 
     static func currentWindows(regularPIDs: Set<pid_t>) -> [SpatialDockWindow]? {
+        currentWindowInventory(regularPIDs: regularPIDs)?.windows
+    }
+
+    private static func currentWindowInventory(regularPIDs: Set<pid_t>,
+                                               railWindows: Set<CGWindowID> = []) -> (windows: [SpatialDockWindow], visibleRails: Set<CGWindowID>)? {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return nil }
-        return info.compactMap { entry in
+        var visibleRails = Set<CGWindowID>()
+        let windows: [SpatialDockWindow] = info.compactMap { entry in
+            if let id = entry[kCGWindowNumber as String] as? CGWindowID,
+               railWindows.contains(id), entry[kCGWindowOwnerPID as String] as? pid_t == getpid() {
+                visibleRails.insert(id)
+            }
             guard let id = entry[kCGWindowNumber as String] as? CGWindowID,
                   let pid = entry[kCGWindowOwnerPID as String] as? pid_t, regularPIDs.contains(pid),
                   entry[kCGWindowLayer as String] as? Int == 0,
@@ -405,6 +436,23 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                   bounds.width >= 64, bounds.height >= 48 else { return nil }
             return SpatialDockWindow(id: id, pid: pid, bounds: bounds)
         }
+        return (windows, visibleRails)
+    }
+
+    /// A visible AppKit window can have lost its actual WindowServer Space
+    /// membership after being ordered out during a native fullscreen slide.
+    /// Verify only the missing, explicitly submitted own rail IDs, using the
+    /// already acquired Quartz list and a bounded reverse query per display.
+    static func detachedRailWindows(expected: [CGWindowID: CGDirectDisplayID],
+                                    visible: Set<CGWindowID>,
+                                    topology: [SpatialDockDesktopScope],
+                                    spaces: (CGWindowID) -> Set<UInt64>?) -> Set<CGWindowID> {
+        let ordinary = Dictionary(uniqueKeysWithValues: topology.filter(\.isOrdinary).map { ($0.display, $0.currentID) })
+        return Set(expected.compactMap { id, display in
+            guard !visible.contains(id), let current = ordinary[display],
+                  let membership = spaces(id), !membership.contains(current) else { return nil }
+            return id
+        })
     }
 
     /// A parked window proven to belong to an inactive Space cannot affect
@@ -628,12 +676,14 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     /// Production unified refresh takes a fresh inventory off-main rather
     /// than repeatedly querying LaunchServices on the render thread.
     func unifiedSnapshot(displays:[SpatialDockDisplay], fallbackTitle:String,
+                         railWindows: [CGWindowID: CGDirectDisplayID] = [:],
                          diagnostic: (@MainActor @Sendable (SpatialDockUnifiedProbeTiming) -> Void)? = nil,
                          completion:@escaping @MainActor @Sendable (SpatialDockSnapshot?, SpatialDockApplicationInventory?)->Void) {
-        unifiedSnapshot(regularPIDs:nil, fallbackTitle:fallbackTitle, displays:displays, diagnostic:diagnostic, completion:completion)
+        unifiedSnapshot(regularPIDs:nil, fallbackTitle:fallbackTitle, displays:displays, railWindows:railWindows, diagnostic:diagnostic, completion:completion)
     }
 
     private func unifiedSnapshot(regularPIDs:Set<pid_t>?, fallbackTitle:String?, displays:[SpatialDockDisplay],
+                         railWindows: [CGWindowID: CGDirectDisplayID] = [:],
                          diagnostic: (@MainActor @Sendable (SpatialDockUnifiedProbeTiming) -> Void)?,
                          completion:@escaping @MainActor @Sendable (SpatialDockSnapshot?, SpatialDockApplicationInventory?)->Void) {
         let token=epoch()
@@ -659,16 +709,19 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 let t1 = tracing ? ProcessInfo.processInfo.systemUptime : 0
                 if tracing { timing.topology = t1 - t0 }
                 guard let topology else { timing.result = "topologyUnavailable"; return nil }
-                let visible = Self.currentWindows(regularPIDs: regularPIDs)
+                let visible = Self.currentWindowInventory(regularPIDs: regularPIDs, railWindows: Set(railWindows.keys))
                 let t2 = tracing ? ProcessInfo.processInfo.systemUptime : 0
                 if tracing { timing.visibleWindows = t2 - t1 }
                 guard let visible else { timing.result = "windowsUnavailable"; return nil }
+                let detached = Self.detachedRailWindows(expected: railWindows, visible: visible.visibleRails, topology: topology,
+                                                        spaces: { SpatialDockSpaceScope.spaces(for: [$0]) })
                 guard isCurrent(token) else { timing.result = "staleBeforeVerify"; return nil }
                 let verified = SpatialDockSpaceScope.topology(displays: displays)
                 let t3 = tracing ? ProcessInfo.processInfo.systemUptime : 0
                 if tracing { timing.verifyTopology = t3 - t2 }
                 guard verified == topology else { timing.result = "topologyChanged"; return nil }
-                let result = Self.unifiedTopologyProjection(topology, displays: displays, visibleWindows: visible)
+                var result = Self.unifiedTopologyProjection(topology, displays: displays, visibleWindows: visible.windows)
+                result?.detachedRailWindowIDs = detached
                 if tracing { timing.projection = ProcessInfo.processInfo.systemUptime - t3 }
                 timing.result = result == nil ? "projectionUnavailable" : "ready"
                 return result
@@ -1042,7 +1095,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 return
             }
             let resolved = resolveFullscreen(group.windows, pid: group.pid, displays: displays, expected: expectedLaunch, token: token)
-            guard isInteractionCurrent(token), !resolved.isEmpty else {
+            guard isInteractionCurrent(token) else {
                 DispatchQueue.main.async { completion([]) }; return
             }
             let deadline = ProcessInfo.processInfo.systemUptime + 0.4
@@ -1050,10 +1103,24 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             let rows = resolved.enumerated().map { i, item in
                 let raw = isInteractionCurrent(token) && ProcessInfo.processInfo.systemUptime < deadline
                     ? DockWindowActionExecutor.copyString(kAXTitleAttribute, from: item.1)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" : ""
-                return SpatialDockWindowChoice(window: item.0, title: raw.isEmpty ? L("全屏窗口", "Fullscreen window") + " \(i + 1)" : String(raw.prefix(160)))
+                let title = raw.isEmpty ? L("全屏窗口", "Fullscreen window") + " \(i + 1)" : raw
+                let isChrome = NSRunningApplication(processIdentifier: group.pid)?.bundleIdentifier == SpatialDockChromeProfile.bundleID
+                return SpatialDockWindowChoice(window: item.0, title: title, presentationTitle: isChrome ? SpatialDockChromeProfile.privacyTitle(title) : nil)
             }
             let marked = references.mark(rows, handles: resolved.map { $0.1 })
-            DispatchQueue.main.async { completion(self.isInteractionCurrent(token) ? marked : []) }
+            if Set(marked.map { $0.window.id }) == Set(group.windows.map(\.id)) {
+                DispatchQueue.main.async { completion(self.isInteractionCurrent(token) ? marked : []) }
+                return
+            }
+            let live = liveFullscreen(group.windows, pid: group.pid, displays: displays, expected: expectedLaunch, token: token)
+            let scoped = Dictionary(uniqueKeysWithValues: live.map { ($0.id, $0) })
+            let supplement = SpatialDockNativeWindowMenu.supplement(pid: group.pid, existing: marked, deadline: deadline,
+                                                                    shouldProceed: { self.isInteractionCurrent(token) }).rows.compactMap { row -> SpatialDockWindowChoice? in
+                guard let window = scoped[row.window.id] else { return nil }
+                return .init(window: window, title: row.title, nativeMenuOnly: true)
+            }
+            let result = marked + supplement
+            DispatchQueue.main.async { completion(self.isInteractionCurrent(token) ? result : []) }
         }
     }
 
@@ -1158,7 +1225,9 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 } else { raw = "" }
                 return SpatialDockWindowChoice(
                     window: item,
-                    title: raw.isEmpty ? L("窗口", "Window") + " \(index + 1)" : String(raw.prefix(160))
+                    title: raw.isEmpty ? L("窗口", "Window") + " \(index + 1)" : raw,
+                    presentationTitle: NSRunningApplication(processIdentifier: group.pid)?.bundleIdentifier == SpatialDockChromeProfile.bundleID && !raw.isEmpty
+                        ? SpatialDockChromeProfile.privacyTitle(raw) : nil
                 )
             }
             let marked = references.mark(rows, handles: resolved.map { $0.1 })
@@ -1191,18 +1260,22 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     /// One bounded read shared by the explicit menu and the hover cards.
     /// Keep exact AX references only on the caller's worker until dismissal.
     static func readMenuWindowCandidates(pid: pid_t, deadline: TimeInterval,
-                                         shouldProceed: () -> Bool) -> (rows: [SpatialDockWindowChoice], handles: [AXUIElement], partial: Bool) {
+                                         shouldProceed: () -> Bool, redactTitles: Bool = false, chromeProfilesEnabled: Bool = false) -> (rows: [SpatialDockWindowChoice], handles: [AXUIElement?], partial: Bool) {
         guard AXIsProcessTrusted(), shouldProceed(), ProcessInfo.processInfo.systemUptime < deadline else { return ([], [], true) }
+        let isChrome = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == SpatialDockChromeProfile.bundleID
         let axApp = DockWindowActionExecutor.makeAXApp(pid)
-        let references = SpatialDockMenuAXReferences(app: axApp, pid: pid, deadline: deadline)
-        let handles = menuWindowHandles(app: axApp, references: references, deadline: deadline)
+        // Reserve a small second-source budget. A blocked AX provider must
+        // not consume the entire explicit-hover/menu deadline.
+        let axDeadline = max(ProcessInfo.processInfo.systemUptime, deadline - 0.12)
+        let references = SpatialDockMenuAXReferences(app: axApp, pid: pid, deadline: axDeadline)
+        let handles = menuWindowHandles(app: axApp, references: references, deadline: axDeadline)
         var rows: [SpatialDockWindowChoice] = []
         var acceptedHandles: [AXUIElement] = []
         var seenIDs = Set<CGWindowID>()
         var partial = handles.count >= 64
         for handle in handles {
-            guard shouldProceed(), ProcessInfo.processInfo.systemUptime < deadline else { partial = true; break }
-            AXUIElementSetMessagingTimeout(handle, 0.09)
+            guard shouldProceed(), let timeout = SpatialDockPinnedMotionPolicy.axTimeout(remaining: axDeadline - ProcessInfo.processInfo.systemUptime, cap: 0.08) else { partial = true; break }
+            AXUIElementSetMessagingTimeout(handle, timeout)
             var ownerPID: pid_t = 0
             guard AXUIElementGetPid(handle, &ownerPID) == .success, ownerPID == pid,
                   DockWindowActionExecutor.isStandard(handle) else { continue }
@@ -1211,16 +1284,23 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             let wid = SpatialDockAXWindowID.read(handle) ?? 0
             if wid != 0 && !seenIDs.insert(wid).inserted { continue }
             if acceptedHandles.contains(where: { CFEqual($0, handle) }) { continue }
-            let raw = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: handle)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let title = raw.isEmpty ? L("窗口", "Window") + " \(rows.count + 1)" : String(raw.prefix(160))
+            let raw = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: handle) ?? ""
+            let title = raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? L("窗口", "Window") + " \(rows.count + 1)" : raw
             let frame = DockWindowActionExecutor.frame(of: handle) ?? .zero
             var item = SpatialDockWindow(id: wid, pid: pid, bounds: frame)
             item.minimized = (state == .minimized)
-            rows.append(SpatialDockWindowChoice(window: item, title: title))
+            rows.append(SpatialDockWindowChoice(window: item, title: title,
+                presentationTitle: isChrome ? SpatialDockChromeProfile.privacyTitle(title) : nil))
             acceptedHandles.append(handle)
         }
-        return (references.mark(rows, handles: acceptedHandles), acceptedHandles, partial)
+        let marked = references.mark(rows, handles: acceptedHandles)
+        let supplement = SpatialDockNativeWindowMenu.supplement(pid: pid, existing: marked, deadline: deadline,
+                                                                shouldProceed: shouldProceed, redactTitles: redactTitles,
+                                                                chromePresentation: isChrome, chromeProfilesEnabled: chromeProfilesEnabled)
+        let retained = marked.indices.filter { supplement.retainedAX?.contains($0) != false }
+        return (retained.map { supplement.axPresentation[$0] ?? marked[$0] } + supplement.rows,
+                retained.map { Optional.some(acceptedHandles[$0]) } + Array(repeating: nil, count: supplement.rows.count),
+                partial || supplement.partial)
     }
 
     /// Enumerates all currently open standard windows of a running app (across Spaces/displays)
@@ -1244,7 +1324,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             return
         }
         let submitted = ProcessInfo.processInfo.systemUptime
-        queue.async { [self] in
+        windowMenuQueue.async { [self] in
             let started = ProcessInfo.processInfo.systemUptime
             guard isInteractionCurrent(token),
                   let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
@@ -1253,7 +1333,14 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 return
             }
             let deadline = ProcessInfo.processInfo.systemUptime + 0.45
-            var rows = Self.readMenuWindowCandidates(pid: pid, deadline: deadline, shouldProceed: { self.isInteractionCurrent(token) }).rows
+            let initial = Self.readMenuWindowCandidates(pid: pid, deadline: deadline, shouldProceed: { self.isInteractionCurrent(token) })
+            var rows = initial.rows
+            // The same bounded recovery as hover, without repeating a
+            // definitive single-window result. Prefer a complete fresh result.
+            if initial.partial, rows.count < 2, isInteractionCurrent(token), ProcessInfo.processInfo.systemUptime < deadline {
+                let retried = Self.readMenuWindowCandidates(pid: pid, deadline: deadline, shouldProceed: { self.isInteractionCurrent(token) })
+                if !retried.partial || retried.rows.count >= rows.count { rows = retried.rows }
+            }
             if rows.isEmpty && isInteractionCurrent(token),
                let visible = SpatialDockSpaceScope.windowMetadata(regularPIDs: [pid])?.visible.values {
                 let sorted = visible.sorted { $0.id < $1.id }
@@ -1272,8 +1359,8 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
 
     /// Activates, deminiaturizes, and raises a specific open window selected from the Dock context menu,
     /// regardless of which Space or display it resides on.
-    func activateAnyWindow(_ window: SpatialDockWindow, expectedTitle: String,
-                           expectedLaunch: SpatialDockProcessIdentity, token: UInt64,
+    func activateAnyWindow(_ window: SpatialDockWindow, expectedTitle: String, nativeMenuOnly: Bool = false,
+                           nativeMenuReference: SpatialDockNativeWindowMenu.Reference? = nil, expectedLaunch: SpatialDockProcessIdentity, token: UInt64,
                            completion: @escaping @MainActor @Sendable (Bool) -> Void) {
         if window.pid == getpid() {
             DispatchQueue.main.async {
@@ -1298,6 +1385,12 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 DispatchQueue.main.async { completion(false) }
                 return
             }
+            if nativeMenuOnly {
+                let ok = SpatialDockNativeWindowMenu.activate(window: window, title: expectedTitle, expected: expectedLaunch,
+                                                              reference: nativeMenuReference, shouldProceed: { self.isInteractionCurrent(token) })
+                DispatchQueue.main.async { completion(ok) }
+                return
+            }
             let deadline = ProcessInfo.processInfo.systemUptime + 0.65
             let axApp = DockWindowActionExecutor.makeAXApp(window.pid)
             let references = SpatialDockMenuAXReferences(app: axApp, pid: window.pid, deadline: deadline)
@@ -1317,7 +1410,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                 } else {
                     let title = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: handle)?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if !expectedTitle.isEmpty, String(title.prefix(160)) == expectedTitle,
+                    if !expectedTitle.isEmpty, (title == expectedTitle || String(title.prefix(160)) == expectedTitle),
                        window.bounds.width > 1, window.bounds.height > 1,
                        let frame = DockWindowActionExecutor.frame(of: handle),
                        SpatialDockPolicy.uniqueMatch(frame: frame, candidates: [window]) != nil,

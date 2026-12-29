@@ -933,7 +933,10 @@ final class SpatialDockController {
                     }
                 }
             } else { diagnostic = nil }
-            index.unifiedSnapshot(displays:displays,fallbackTitle:L("应用","Application"),diagnostic:diagnostic) { [weak self] sample,inventory in
+            let railWindows = Dictionary(uniqueKeysWithValues: panels.compactMap { id, panel in
+                panel.ordinaryNativeWindowID.map { ($0, id) }
+            })
+            index.unifiedSnapshot(displays:displays,fallbackTitle:L("应用","Application"),railWindows:railWindows,diagnostic:diagnostic) { [weak self] sample,inventory in
                 guard let self,self.lifecycle==current else{return}
                 if sample != nil, let inventory { self.applyApplicationInventory(inventory) }
                 if DebugLog.isEnabled {
@@ -1372,7 +1375,7 @@ final class SpatialDockController {
             } else {
                 reusedParked = false
                 trace?.advance("panelCreate")
-                item = SpatialDockPanel(displayID: id)
+                item = SpatialDockPanel(displayID: id, fullscreen: nativeFullscreen)
                 item.bar.hoverStatusResolver = { [weak self] entry in self?.hoverStatus(for:entry,display:id) }
                 item.bar.hoverPIDResolver = { [weak self] entry in self?.runningPID(for: entry) }
                 item.bar.selectItem = { [weak self,weak item] entry,anchor,menu in
@@ -1419,6 +1422,12 @@ final class SpatialDockController {
                 panels[id] = item
             }
             trace?.advance("panelMode")
+            if reusedParked, !nativeFullscreen, !item.isFullscreenReveal {
+                // Even when the mode flag stayed ordinary, an intervening
+                // fullscreen Space may have invalidated its native window.
+                // Reuse only the content hierarchy, not that native surface.
+                item.renewNativeSurface()
+            }
             item.setFullscreenReveal(nativeFullscreen)
             item.setNativeDockSuppressed(native)
             let alreadyRevealed = edgeRevealedDisplay == id && item.panel.isVisible && !item.edgeHidden
@@ -1460,7 +1469,12 @@ final class SpatialDockController {
             if SpatialDockWorkArea.shared.shouldRetreat(displayID: id) {
                 retreatedIDs.insert(id)
                 if edgeRevealedDisplay != id, !panel.edgeHidden { panel.hideForEdgeRetreat(animated: false) }
-            } else if panel.edgeHidden { panel.showNormally() }
+            } else {
+                if panel.edgeHidden { panel.showNormally() }
+                if panel.repairDetachedOrdinaryRail(snapshot.detachedRailWindowIDs) {
+                    DebugLog.info("SpatialDock", "nativeRailReattached display=\(id) gen=\(lifecycle)")
+                }
+            }
         }
         trace?.advance("edgePolicy")
         reconcileEdgeReveal(snapshot: snapshot, screens: screens)
@@ -1469,7 +1483,13 @@ final class SpatialDockController {
         // A system fullscreen Space intentionally has no rail: keep an existing
         // lease across this native transition, avoiding repeated Dock restarts.
         trace?.advance("nativeLease")
-        let visibleIDs = Set(panels.compactMap { $0.value.panel.isVisible ? $0.key : nil }).union(retreatedIDs)
+        let visibleIDs = Set(panels.compactMap { id, panel -> CGDirectDisplayID? in
+            guard panel.panel.isVisible else { return nil }
+            // A confirmed orphan cannot justify suppressing the system Dock
+            // if a repair was throttled or the previous repair did not attach.
+            if let window = panel.ordinaryNativeWindowID, snapshot.detachedRailWindowIDs.contains(window) { return nil }
+            return id
+        }).union(retreatedIDs)
         if let desired = SpatialNativeDockVisibilityPolicy.desired(eligible: nativeHideEligible,
             displayCount: screens.count, displays: screenIDs, blocked: snapshot.blockedDisplays, visible: visibleIDs) {
             SpatialNativeDockVisibility.shared.setDesired(desired)
@@ -1981,7 +2001,7 @@ final class SpatialDockController {
         var rows = [heading]
         for choice in choices {
             var row = RailMenuEntry(title: choice.menuDisplayTitle) { [weak self] in
-                self?.activateAnyWindow(choice.window, title: choice.title, expectedIdentity: expected)
+                self?.activateAnyWindow(choice.window, title: choice.title, expectedIdentity: expected, nativeMenuOnly: choice.nativeMenuOnly, nativeMenuReference: choice.nativeMenuReference)
             }
             row.checked = choice.isFocused
             rows.append(row)
@@ -2427,13 +2447,17 @@ final class SpatialDockController {
             // window alongside the real AX window. Only the resolved choices
             // determine whether a picker is necessary.
             if choices.count == 1, !forceMenu {
-                self.activateFullscreen(choices[0].window, in: panel, fallbackToNative: true)
+                if choices[0].nativeMenuOnly {
+                    self.activateAnyWindow(choices[0].window, title: choices[0].title, expectedIdentity: identity, nativeMenuOnly: true)
+                } else { self.activateFullscreen(choices[0].window, in: panel, fallbackToNative: true) }
                 return
             }
             let rows = choices.map { choice in
                 var row = RailMenuEntry(title: choice.menuDisplayTitle) { [weak self, weak panel] in
                     guard let panel else { return }
-                    self?.activateFullscreen(choice.window, in: panel)
+                    if choice.nativeMenuOnly {
+                        self?.activateAnyWindow(choice.window, title: choice.title, expectedIdentity: identity, nativeMenuOnly: true)
+                    } else { self?.activateFullscreen(choice.window, in: panel) }
                 }
                 row.checked = choice.isFocused
                 return row
@@ -2686,7 +2710,8 @@ final class SpatialDockController {
         }
     }
 
-    private func activateAnyWindow(_ window: SpatialDockWindow, title: String, expectedIdentity: SpatialDockProcessIdentity) {
+    private func activateAnyWindow(_ window: SpatialDockWindow, title: String, expectedIdentity: SpatialDockProcessIdentity, nativeMenuOnly: Bool = false,
+                                   nativeMenuReference: SpatialDockNativeWindowMenu.Reference? = nil) {
         guard shouldRun, spaceTransition == nil else { return }
         guard processIsCurrent(window.pid), let expectedLaunch = appIdentities[window.pid],
               expectedLaunch == expectedIdentity else {
@@ -2695,7 +2720,7 @@ final class SpatialDockController {
         }
         let token = index.beginInteraction()
         let current = lifecycle
-        index.activateAnyWindow(window, expectedTitle: title, expectedLaunch: expectedLaunch, token: token) { [weak self] success in
+        index.activateAnyWindow(window, expectedTitle: title, nativeMenuOnly: nativeMenuOnly, nativeMenuReference: nativeMenuReference, expectedLaunch: expectedLaunch, token: token) { [weak self] success in
             guard let self, self.lifecycle == current else { return }
             if !success, self.index.isInteractionCurrent(token), self.shouldRun, self.spaceTransition == nil {
                 // A specific row may have disappeared while the menu was open.

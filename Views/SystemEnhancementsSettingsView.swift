@@ -23,6 +23,7 @@ final class SystemEnhancementsSettingsView: NSObject {
     // MARK: - Dock Click Minimize Controls
     private let dockClickSwitch = NSSwitch()
     private let dockHoverSwitch = NSSwitch()
+    private let dockChromeProfilesSwitch = NSSwitch()
     private let spatialDockModePopup = NSPopUpButton()
     private let spatialDockMovePopup = NSPopUpButton()
     private let activityPicker = NSPopUpButton(frame: .zero, pullsDown: true)
@@ -181,6 +182,10 @@ final class SystemEnhancementsSettingsView: NSObject {
         dockClickSwitch.action = #selector(dockClickEnabledChanged)
         dockHoverSwitch.target = self
         dockHoverSwitch.action = #selector(dockHoverEnabledChanged)
+        dockChromeProfilesSwitch.target = self
+        dockChromeProfilesSwitch.action = #selector(dockChromeProfilesChanged)
+        dockChromeProfilesSwitch.identifier = .init("dockHover.chromeProfiles")
+        dockChromeProfilesSwitch.setAccessibilityLabel(L("Chrome 窗口个人资料", "Chrome Window Profile Labels"))
         for mode in SpatialDockMode.allCases { spatialDockModePopup.addItem(withTitle: mode.title) }
         spatialDockModePopup.target = self
         spatialDockModePopup.action = #selector(spatialDockModeChanged)
@@ -269,6 +274,11 @@ final class SystemEnhancementsSettingsView: NSObject {
                 control: dockHoverSwitch, searchAliases: "Dock hover window preview 悬停 速览 缩略图"
             ),
             SettingsUI.makeRow(
+                title: L("Chrome 窗口个人资料", "Chrome Window Profile Labels"),
+                subtitle: L("空间 Dock 速览按需显示可确认的个人资料名称，仅在本机临时保留，不读取邮箱或登录信息。", "Show verified profile names in Spatial Dock previews on demand. Temporary and on-device; no email or sign-in data."),
+                control: dockChromeProfilesSwitch, searchAliases: "Chrome profile accounts 个人资料 账号 窗口"
+            ),
+            SettingsUI.makeRow(
                 title: L("空间感知 Dock（实验）", "Spatial Dock (Experimental)"),
                 subtitle: L("统一 Dock：每个屏幕与桌面显示同一应用列表，窗口跟随当前桌面，即时活动照常使用。按屏幕/桌面模式保持独立窗口分组。替代系统 Dock 时，全屏底边可唤出。", "Unified Dock: the same apps on every display and Space, with app-following and live activities. Scoped modes group windows by display and desktop. Dwell at the bottom edge to reveal the replacement in full screen."),
                 control: spatialDockModePopup, searchAliases: "Spatial Dock Spaces virtual desktop multi monitor display 多屏 多桌面 显示器 独立 程序坞"
@@ -332,6 +342,8 @@ final class SystemEnhancementsSettingsView: NSObject {
 
         dockClickSwitch.state = s.dockClickMinimizeEnabled ? .on : .off
         dockHoverSwitch.state = s.dockHoverWindowListEnabled ? .on : .off
+        dockChromeProfilesSwitch.state = s.dockHoverChromeProfileLabelsEnabled ? .on : .off
+        dockChromeProfilesSwitch.isEnabled = s.dockHoverWindowListEnabled
         for (idx, mode) in SpatialDockMode.allCases.enumerated() {
             if spatialDockModePopup.item(at: idx)?.title != mode.title { spatialDockModePopup.item(at: idx)?.title = mode.title }
         }
@@ -365,6 +377,8 @@ final class SystemEnhancementsSettingsView: NSObject {
         let enabled = clickEnabled || hoverEnabled
         dockClickSwitch.state = clickEnabled ? .on : .off
         dockHoverSwitch.state = hoverEnabled ? .on : .off
+        dockChromeProfilesSwitch.state = AppSettings.shared.dockHoverChromeProfileLabelsEnabled ? .on : .off
+        dockChromeProfilesSwitch.isEnabled = hoverEnabled
         dockClickStatusLabel.isHidden = !enabled
         dockClickPermissionBtn.isHidden = true
         guard enabled else { return }
@@ -489,6 +503,12 @@ final class SystemEnhancementsSettingsView: NSObject {
         let on = (dockHoverSwitch.state == .on)
         AppSettings.shared.dockHoverWindowListEnabled = on
         if on && !PermissionManager.isGranted(.accessibility) { _ = PermissionManager.requestAccessibilityPrompt() }
+        DockClickMinimizeService.shared.syncRunningState()
+        updateDockClickStatus()
+    }
+
+    @objc private func dockChromeProfilesChanged() {
+        AppSettings.shared.dockHoverChromeProfileLabelsEnabled = dockChromeProfilesSwitch.state == .on
         DockClickMinimizeService.shared.syncRunningState()
         updateDockClickStatus()
     }

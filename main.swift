@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import ApplicationServices
+import CoreGraphics
 
 let args = CommandLine.arguments
 if args.count == 2, args[1] == SpatialNativeDockLease.helperArgument {
@@ -7,6 +9,23 @@ if args.count == 2, args[1] == SpatialNativeDockLease.helperArgument {
 }
 if args.count == 2, args[1] == SpatialNativeDockLease.recoveryArgument {
     exit(SpatialNativeDockLease.runHelper(recoveryOnly: true))
+}
+// Explicit, read-only native diagnostics. LaunchServices can run the signed
+// bundle without starting the regular app, Dock lease, settings or polling.
+// Counts only: no window titles, browser profiles or document content.
+if args.count >= 3, args[1] == "--diagnose-dock-window-menu" {
+    print("DOCK_MENU_DIAGNOSTIC capture=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted())")
+    for bundle in args.dropFirst(2) {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first,
+              !app.isTerminated else { print("DOCK_MENU_DIAGNOSTIC bundle=\(bundle) notRunning"); continue }
+        let pid = app.processIdentifier
+        for iteration in 1...3 {
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = SpatialDockWindowIndex.readMenuWindowCandidates(pid: pid, deadline: start + 0.7, shouldProceed: { true })
+            print("DOCK_MENU_DIAGNOSTIC bundle=\(bundle) round=\(iteration) rows=\(result.rows.count) native=\(result.rows.filter(\.nativeMenuOnly).count) unmapped=\(result.rows.filter { $0.nativeMenuReference != nil }.count) partial=\(result.partial) ms=\(Int((ProcessInfo.processInfo.systemUptime-start)*1000))")
+        }
+    }
+    exit(0)
 }
 if args.contains("--dry-run-junk") {
     let report = JunkCleanupScanner.dryRunSync()

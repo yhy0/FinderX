@@ -6,8 +6,11 @@ import QuartzCore
 // MARK: - Geometry and presentation policy (synthetic-testable)
 
 struct DockHoverLayout {
-    static let dwellSeconds: TimeInterval = 0.24
+    static let dwellSeconds: TimeInterval = 0.16
     static let leaveGrace: TimeInterval = 0.16
+    static func shouldRetryPartial(rows: Int, partial: Bool, retried: Bool) -> Bool {
+        partial && rows < 2 && !retried
+    }
     static let maxRows = 8
 
     /// AX/CoreGraphics top-left global coordinates -> Cocoa bottom-left coordinates.
@@ -85,22 +88,33 @@ struct DockHoverLayout {
         let documentHeight: CGFloat
         let viewportHeight: CGFloat
         let width: CGFloat
-        var height: CGFloat { viewportHeight + 38 }
+        var height: CGFloat { viewportHeight + 42 }
         var needsScroll: Bool { documentHeight > viewportHeight + 0.5 }
     }
 
-    static func cardMetrics(rowCount: Int, available: CGSize) -> CardMetrics? {
-        guard rowCount > 1, available.width.isFinite, available.height.isFinite,
-              available.width >= 160, available.height >= 134 else { return nil }
-        let gap: CGFloat = 8, inset: CGFloat = 22, height: CGFloat = 96
-        let columns = min(rowCount, 4, max(1, Int((available.width - inset + gap) / 150)))
-        let cardWidth = min(172, floor((available.width - inset - CGFloat(columns - 1) * gap) / CGFloat(columns)))
-        guard cardWidth >= 136 else { return nil }
+    static func cardMetrics(rowCount: Int, available: CGSize, preferredCardWidth: CGFloat = 144,
+                            showsProfiles: Bool = false) -> CardMetrics? {
+        let gap = LiquidGlassTokens.Spacing.control
+        let inset: CGFloat = 22, height: CGFloat = showsProfiles ? 68 : 54, minimumWidth: CGFloat = 128
+        let header: CGFloat = 42
+        guard rowCount > 0, available.width.isFinite, available.height.isFinite,
+              preferredCardWidth.isFinite, available.width >= minimumWidth + inset,
+              available.height >= height + header else { return nil }
+        // One window is still a real selectable window, not a background
+        // app. Give it a modestly wider single card for useful title text.
+        let preferred = rowCount == 1 ? min(218, max(160, preferredCardWidth)) :
+            min(164, max(minimumWidth, preferredCardWidth))
+        // Four windows form a balanced 2×2 grid, five or more at most
+        // three across. Narrow displays naturally reduce the column count.
+        let preferredColumns = rowCount == 4 ? 2 : min(rowCount, 3)
+        let columns = min(preferredColumns, max(1, Int((available.width - inset + gap) / (minimumWidth + gap))))
+        let cardWidth = min(preferred, floor((available.width - inset - CGFloat(columns - 1) * gap) / CGFloat(columns)))
+        guard cardWidth >= minimumWidth else { return nil }
         let rows = (rowCount + columns - 1) / columns
         let documentHeight = CGFloat(rows) * height + CGFloat(rows - 1) * gap
         // Never hide an entry behind a More button. The mouse wheel reaches
         // every card; the height is naturally bounded by the usable display.
-        let viewport = min(documentHeight, 2 * height + gap, available.height - 38)
+        let viewport = min(documentHeight, 2 * height + gap, available.height - header)
         return CardMetrics(columns: columns, cardWidth: cardWidth, cardHeight: height,
                            documentHeight: documentHeight, viewportHeight: viewport,
                            width: CGFloat(columns) * cardWidth + CGFloat(columns - 1) * gap + inset)
@@ -150,6 +164,7 @@ private struct DockHoverRow: Sendable {
     var nativeWindowNumber: Int? = nil
     var focused = false
     var canDrag = true
+    var profileName: String? = nil
 }
 private struct DockHoverResult: Sendable {
     let app: DockRunningAppSnapshot
@@ -164,11 +179,15 @@ private struct DockHoverResult: Sendable {
 /// title logging, and no persistent cache. Exact AX window handles exist only
 /// while a single hover list is live. A row click is an explicit user action.
 private final class DockHoverWindowProbe: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.local.FinderX.dockHover.ax", qos: .utility)
+    private let redactTitles: Bool
+    init(redactTitles: Bool = false) { self.redactTitles = redactTitles }
+    private let queue = DispatchQueue(label: "com.local.FinderX.dockHover.ax", qos: .userInitiated)
     private let inspector = DockAXInspector()
     private let lock = NSLock()
     private var generation: UInt64 = 0
+    private var profileMemory = SpatialDockChromeProfileMemory()
     private var windows: [UUID: AXUIElement] = [:] // confined to queue
+    private var nativeMenuRows: [UUID: SpatialDockWindowChoice] = [:]
     private var draggable = Set<UUID>()
     private var app: DockRunningAppSnapshot?
     private var snapshotGeneration: UInt64?
@@ -185,6 +204,10 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
     func invalidate() {
         _ = nextGeneration()
         queue.async { [self] in clearSnapshot() }
+    }
+
+    func clearProfileMemory() {
+        queue.async { [self] in profileMemory.clear() }
     }
 
     func inspect(point: CGPoint, excluded: Set<String>, completion: @escaping @MainActor @Sendable (DockHoverResult?) -> Void) {
@@ -220,7 +243,8 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
             let title = rawTitle.isEmpty ? L("无标题窗口", "Untitled window") : String(rawTitle.prefix(240))
             let winSize = Self.copySize(from: handle) ?? CGSize(width: 900, height: 620)
             let id = UUID()
-            rows.append(DockHoverRow(id: id, title: title, minimized: state == .minimized, size: winSize))
+            let visible = target.bundleIdentifier == SpatialDockChromeProfile.bundleID ? SpatialDockChromeProfile.privacyTitle(title) : title
+            rows.append(DockHoverRow(id: id, title: visible, minimized: state == .minimized, size: winSize))
             handlesByID[id] = handle
         }
         guard current(token), !rows.isEmpty else { return nil }
@@ -233,7 +257,7 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
     /// evidence is still required for a drag, not for an explicit row switch.
     func inspectSpatial(group: SpatialDockAppGroup, display: SpatialDockDisplay,
                         displays: [SpatialDockDisplay], expected: SpatialDockProcessIdentity,
-                        allowsScopedDrag: Bool,
+                        allowsScopedDrag: Bool, showChromeProfiles: Bool,
                         completion: @escaping @MainActor @Sendable (DockHoverResult?) -> Void) {
         let token = nextGeneration()
         queue.async { [self] in
@@ -246,22 +270,22 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
             var allowed = Set<CGWindowID>(), parked = Set<CGWindowID>()
             var desktopID: UInt64?
             if allowsScopedDrag {
-                let previous = Dictionary(group.windows.compactMap { w in w.scopeDisplay.map { (w.id, $0) } }, uniquingKeysWith: { a,_ in a })
-                let scope = SpatialDockSpaceScope.membership(displays: displays, pids: [group.pid], previousOwners: previous)
-                let desktop = scope?.desktops.first(where: { $0.display == display.id })
+                // The rail already owns a verified scoped snapshot. Read only
+                // the current topology identity here instead of enumerating
+                // every Space and all Quartz metadata a second time. Actual
+                // drag/move still revalidates live membership before mutation.
+                let desktop = SpatialDockSpaceScope.topology(displays: displays)?.first(where: { $0.display == display.id })
                 if let desktop, !desktop.isOrdinary { DispatchQueue.main.async { completion(nil) }; return }
                 if (group.scopeSpaceID != nil && group.scopeSpaceID != desktop?.currentID) ||
                     group.windows.contains(where: { w in w.scopeSpaceID != nil && w.scopeSpaceID != desktop?.currentID }) {
                     DispatchQueue.main.async { completion(nil) }; return
                 }
                 desktopID = desktop?.currentID
-                parked = Set(group.windows.filter { w in w.minimized &&
-                    (scope?.permitsParked(w, display: display.id) ?? (w.scopeSpaceID == nil)) }.map(\.id))
-                let fallback = SpatialDockWindowIndex.currentWindows(regularPIDs: [group.pid]) ?? []
-                let fallbackIDs = Set(fallback.filter {
-                    SpatialDockPolicy.owner(of: $0.bounds, displays: displays, previous: display.id) == display.id
-                }.map(\.id)).intersection(group.windows.map(\.id))
-                allowed = (scope?.assignedIDs(pid: group.pid, display: display.id) ?? fallbackIDs).union(parked)
+                allowed = Set(group.windows.filter { w in
+                    if let owner = w.scopeDisplay { return owner == display.id }
+                    return SpatialDockPolicy.owner(of: w.bounds, displays: displays, previous: display.id) == display.id
+                }.map(\.id))
+                parked = Set(group.windows.filter { $0.minimized && allowed.contains($0.id) }.map(\.id))
             }
             guard current(token) else { DispatchQueue.main.async { completion(nil) }; return }
             let target = Self.snapshot(running)
@@ -270,22 +294,36 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
                                              localAllowedIDs: allowed, allAppWindows: true)
                 DispatchQueue.main.async { completion(result) }; return
             }
+            let listStarted = ProcessInfo.processInfo.systemUptime
             let list = SpatialDockWindowIndex.readMenuWindowCandidates(pid: group.pid, deadline: deadline,
-                                                                       shouldProceed: { self.current(token) })
+                                                                       shouldProceed: { self.current(token) }, redactTitles: redactTitles,
+                                                                       chromeProfilesEnabled: showChromeProfiles)
+            guard current(token) else { DispatchQueue.main.async { completion(nil) }; return }
+            let profiles = target.bundleIdentifier == SpatialDockChromeProfile.bundleID
+                ? profileMemory.labels(for: list.rows, identity: expected, now: ProcessInfo.processInfo.systemUptime, enabled: showChromeProfiles)
+                : Array<String?>(repeating: nil, count: list.rows.count)
             var rows: [DockHoverRow] = [], byID: [UUID: AXUIElement] = [:]
-            for (choice, handle) in zip(list.rows, list.handles) {
+            var nativeRows: [UUID: SpatialDockWindowChoice] = [:]
+            for (index, pair) in zip(list.rows, list.handles).enumerated() {
+                let (choice, handle) = pair
                 let size = choice.window.bounds.size
-                let row = DockHoverRow(id: UUID(), title: choice.title, minimized: choice.window.minimized,
+                let row = DockHoverRow(id: UUID(), title: String(choice.displayTitle.prefix(240)), minimized: choice.window.minimized,
                     size: size.width >= 120 && size.height >= 80 ? size : CGSize(width: 900, height: 620),
-                    focused: choice.isFocused, canDrag: allowed.contains(choice.window.id))
-                rows.append(row); byID[row.id] = handle
+                    focused: choice.isFocused, canDrag: handle != nil && allowed.contains(choice.window.id),
+                    profileName: profiles[index])
+                rows.append(row)
+                if let handle { byID[row.id] = handle }
+                else if choice.nativeMenuOnly { nativeRows[row.id] = choice }
             }
-            guard current(token), !rows.isEmpty, !running.isTerminated,
+            guard current(token), !running.isTerminated,
                   SpatialDockProcessIdentity.read(running) == expected,
                   desktopID == nil || SpatialDockSpaceScope.topology(displays: displays)?.first(where: { $0.display == display.id })?.currentID == desktopID else {
                 DispatchQueue.main.async { completion(nil) }; return
             }
-            windows = byID; draggable = Set(rows.filter(\.canDrag).map(\.id))
+            // Report a partial empty query to the caller, so one transient
+            // AX timeout does not permanently pin the app-name fallback.
+            windows = byID; nativeMenuRows = nativeRows; draggable = Set(rows.filter(\.canDrag).map(\.id))
+            DebugLog.info("SpatialDock", "hoverWindowChoices pid=\(group.pid) workMs=\(Int((ProcessInfo.processInfo.systemUptime-listStarted)*1000)) rows=\(rows.count) nativeMenu=\(nativeRows.count) unmappedMenu=\(nativeRows.values.filter { $0.nativeMenuReference != nil }.count) partial=\(list.partial)")
             app = target; snapshotGeneration = token; spatialIdentity = expected
             spatialDisplay = allowsScopedDrag ? display : nil
             spatialDesktopID = desktopID; spatialDisplays = displays; spatialParkedIDs = parked
@@ -296,7 +334,7 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
     }
 
     private func clearSnapshot() {
-        windows.removeAll(); draggable.removeAll(); app = nil; snapshotGeneration = nil
+        windows.removeAll(); nativeMenuRows.removeAll(); draggable.removeAll(); app = nil; snapshotGeneration = nil
         spatialIdentity = nil; spatialDisplay = nil; spatialDesktopID = nil; spatialDisplays = []; spatialParkedIDs.removeAll()
     }
 
@@ -380,10 +418,15 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
     }
 
     private func activateRow(_ id: UUID, token: UInt64) -> Bool {
-        guard current(token), snapshotGeneration == token, let window = windows[id], let target = app,
+        guard current(token), snapshotGeneration == token, let target = app,
               let running = NSRunningApplication(processIdentifier: target.processIdentifier), !running.isTerminated,
               target.isSameProcess(as: Self.snapshot(running)),
               spatialIdentity == nil || SpatialDockProcessIdentity.read(running) == spatialIdentity else { return false }
+        if let choice = nativeMenuRows[id], let identity = spatialIdentity {
+            return SpatialDockNativeWindowMenu.activate(window: choice.window, title: choice.title, expected: identity,
+                                                         reference: choice.nativeMenuReference, shouldProceed: { self.current(token) })
+        }
+        guard let window = windows[id] else { return false }
         var pid: pid_t = 0
         AXUIElementSetMessagingTimeout(window, 0.15)
         guard AXUIElementGetPid(window, &pid) == .success, pid == target.processIdentifier,
@@ -553,41 +596,62 @@ private final class DockHoverRowButton: NSButton {
     private var cardSelected = false
     private var cardHovered = false
 
-    func configureCard(rowTitle: String, appIcon: NSImage?, focused: Bool, minimized: Bool) {
+    func configureCard(rowTitle: String, focused: Bool, minimized: Bool, profileName: String? = nil) {
         cardStyle = true; cardSelected = focused
         wantsLayer = true
-        layer?.cornerRadius = 12
-        layer?.borderWidth = 0.5
+        layer?.cornerRadius = 9
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel(rowTitle)
+        let accessibleTitle = profileName.map { rowTitle + ", " + L("个人资料", "Profile") + ": " + $0 } ?? rowTitle
+        setAccessibilityLabel(accessibleTitle)
         let status = minimized ? L("已最小化", "Minimized") : focused ? L("当前窗口", "Current window") : L("打开的窗口", "Open window")
         setAccessibilityHelp(status)
-        cell?.setAccessibilityLabel(rowTitle)
+        cell?.setAccessibilityLabel(accessibleTitle)
         cell?.setAccessibilityHelp(status)
-        let icon = NSImageView(frame: CGRect(x: 12, y: 10, width: 25, height: 25))
-        icon.image = appIcon ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        addSubview(icon)
-        if focused || minimized {
-            let mark = NSImageView(frame: CGRect(x: bounds.width - 28, y: 13, width: 16, height: 16))
-            mark.image = NSImage(systemSymbolName: focused ? "checkmark.circle.fill" : "minus.rectangle", accessibilityDescription: nil)
-            mark.contentTintColor = focused ? .controlAccentColor : .secondaryLabelColor
-            addSubview(mark)
-        }
+        // The app icon belongs in the panel header once; there is no window
+        // screenshot here. Preserve a compact two-line window title and a
+        // single clear status glyph rather than repeating the same app icon.
+        let inset: CGFloat = 10
+        let hasStatus = focused || minimized
+        let statusWidth: CGFloat = hasStatus ? 20 : 0
+        let textWidth = bounds.width - inset * 2 - statusWidth
+        let font = NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
         let text = NSTextField(wrappingLabelWithString: rowTitle)
-        text.frame = CGRect(x: 12, y: 42, width: bounds.width - 24, height: 34)
-        text.font = .systemFont(ofSize: 13, weight: .medium)
-        text.textColor = .labelColor
+        text.font = font; text.textColor = .labelColor
         text.maximumNumberOfLines = 2; text.lineBreakMode = .byTruncatingTail
+        text.cell?.wraps = true
+        text.cell?.truncatesLastVisibleLine = true
+        let measured = (rowTitle as NSString).boundingRect(with: CGSize(width: max(1, textWidth-4), height: 1000),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height
+        let textHeight = min(34, max(17, ceil(measured)+2))
+        let profileHeight: CGFloat = profileName == nil ? 0 : 14
+        let profileGap: CGFloat = profileName == nil ? 0 : 3
+        let groupStart = (bounds.height - textHeight - profileHeight - profileGap) / 2
+        // NSButton's flipped coordinate system places lower visual content
+        // at larger y. Keep title above secondary profile in either system.
+        let titleY = isFlipped ? groupStart : groupStart + profileHeight + profileGap
+        let profileY = isFlipped ? groupStart + textHeight + profileGap : groupStart
+        text.frame = CGRect(x: inset, y: titleY, width: textWidth, height: textHeight)
         text.toolTip = rowTitle
+        text.setAccessibilityElement(false)
         addSubview(text)
-        if focused || minimized {
-            let subtitle = NSTextField(labelWithString: status)
-            subtitle.frame = CGRect(x: 12, y: 76, width: bounds.width - 24, height: 14)
-            subtitle.font = .systemFont(ofSize: 10, weight: .medium)
-            subtitle.textColor = .labelColor.withAlphaComponent(0.76); subtitle.lineBreakMode = .byTruncatingTail
-            addSubview(subtitle)
+        if let profileName {
+            let profile = NSTextField(labelWithString: profileName)
+            profile.identifier = .init("dockHover.profileName")
+            profile.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+            profile.textColor = LiquidGlassTokens.readableSecondaryText
+            profile.lineBreakMode = .byTruncatingTail
+            profile.frame = CGRect(x: inset, y: profileY, width: textWidth, height: profileHeight)
+            profile.toolTip = profileName
+            profile.setAccessibilityElement(false)
+            addSubview(profile)
+        }
+        if hasStatus {
+            let mark = NSImageView(frame: CGRect(x: bounds.width - inset - 13, y: (bounds.height-13)/2, width: 13, height: 13))
+            mark.image = NSImage(systemSymbolName: focused ? "checkmark.circle.fill" : "minus.rectangle", accessibilityDescription: nil)
+            mark.contentTintColor = focused ? .controlAccentColor : LiquidGlassTokens.readableSecondaryText
+            mark.setAccessibilityElement(false)
+            addSubview(mark)
         }
         applyCardAppearance()
     }
@@ -605,9 +669,18 @@ private final class DockHoverRowButton: NSButton {
     }
     private func applyCardAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let base = NSColor.controlBackgroundColor.withAlphaComponent(cardHovered ? 0.85 : 0.42)
-            layer?.backgroundColor = base.cgColor
-            layer?.borderColor = (cardSelected || cardHovered ? NSColor.controlAccentColor.withAlphaComponent(cardSelected ? 0.65 : 0.48) : NSColor.separatorColor.withAlphaComponent(0.28)).cgColor
+            let highContrast = effectiveAppearance.bestMatch(from: [.accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua, .aqua, .darkAqua]).map {
+                $0 == .accessibilityHighContrastAqua || $0 == .accessibilityHighContrastDarkAqua
+            } ?? false
+            // One real glass plane; cards only add restrained semantic ink.
+            // No nested opaque white backgrounds or harsh blue outline.
+            let fill = cardSelected
+                ? NSColor.controlAccentColor.withAlphaComponent(cardHovered ? 0.21 : 0.11)
+                : NSColor.labelColor.withAlphaComponent(cardHovered ? 0.12 : 0.055)
+            layer?.backgroundColor = fill.cgColor
+            layer?.borderWidth = highContrast ? 0.75 : (cardSelected ? 0.5 : 0)
+            layer?.borderColor = (cardSelected ? NSColor.controlAccentColor.withAlphaComponent(highContrast ? 0.85 : 0.28)
+                                               : NSColor.separatorColor).cgColor
         }
     }
 
@@ -716,8 +789,15 @@ private final class DockHoverPanel: NSPanel {
         }
         let gap: CGFloat = spatial ? 8 : 30
         let available = DockHoverLayout.availablePanelFrame(anchor: anchor, screenFrame: screen.frame, visible: screen.visibleFrame, forceBottom: spatial, gap: gap)
-        if spatial, let metrics = DockHoverLayout.cardMetrics(rowCount: result.rows.count, available: available.size) {
-            return renderCards(result, metrics: metrics, anchor: anchor, screen: screen, gap: gap)
+        if spatial {
+            let font = NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
+            let preferred = result.rows.map { row in
+                ceil((row.title as NSString).size(withAttributes: [.font: font]).width) + (row.focused || row.minimized ? 44 : 24)
+            }.max() ?? 128
+            if let metrics = DockHoverLayout.cardMetrics(rowCount: result.rows.count, available: available.size, preferredCardWidth: preferred,
+                                                         showsProfiles: result.rows.contains { $0.profileName != nil }) {
+                return renderCards(result, metrics: metrics, anchor: anchor, screen: screen, gap: gap)
+            }
         }
         guard available.width >= 160,
               let metrics = DockHoverLayout.listMetrics(rowCount: result.rows.count, hasMore: result.hasMore, maxHeight: available.height) else { return false }
@@ -777,14 +857,50 @@ private final class DockHoverPanel: NSPanel {
         let appName = result.app.localizedName ?? L("窗口", "Windows")
         let count = result.hasMore ? L("已识别 \(result.rows.count) 个窗口", "\(result.rows.count) known windows")
                                    : L("\(result.rows.count) 个窗口", "\(result.rows.count) windows")
-        let caption = NSTextField(labelWithString: appName + "  ·  " + count)
+        let header = NSStackView()
+        header.orientation = .horizontal; header.alignment = .centerY; header.distribution = .fill; header.spacing = 6
+        if let icon = NSRunningApplication(processIdentifier: result.app.processIdentifier)?.icon {
+            let image = NSImageView(image: icon)
+            image.imageScaling = .scaleProportionallyUpOrDown
+            image.setAccessibilityElement(false)
+            header.addArrangedSubview(image)
+            NSLayoutConstraint.activate([image.widthAnchor.constraint(equalToConstant: 16),
+                                         image.heightAnchor.constraint(equalToConstant: 16)])
+        }
+        let caption = NSTextField(labelWithString: appName)
         caption.font = .systemFont(ofSize: 12, weight: .semibold)
         caption.textColor = .labelColor; caption.lineBreakMode = .byTruncatingTail
-        caption.toolTip = caption.stringValue
+        caption.toolTip = appName + " · " + count
+        caption.setAccessibilityIdentifier("dockHover.appName")
+        caption.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         caption.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        stack.addArrangedSubview(caption)
-        NSLayoutConstraint.activate([caption.widthAnchor.constraint(equalTo: stack.widthAnchor),
-                                     caption.heightAnchor.constraint(equalToConstant: 13)])
+        let countLabel = NSTextField(labelWithString: count)
+        countLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+        countLabel.textColor = LiquidGlassTokens.readableSecondaryText
+        countLabel.lineBreakMode = .byTruncatingTail
+        countLabel.toolTip = count
+        countLabel.setAccessibilityIdentifier("dockHover.windowCount")
+        header.addArrangedSubview(caption)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        header.addArrangedSubview(spacer)
+        header.addArrangedSubview(countLabel)
+        if metrics.needsScroll {
+            let scrollHint = NSImageView(image: NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil) ?? NSImage())
+            scrollHint.contentTintColor = LiquidGlassTokens.readableSecondaryText
+            scrollHint.imageScaling = .scaleProportionallyDown
+            scrollHint.toolTip = L("滚动查看更多窗口", "Scroll to see more windows")
+            scrollHint.setAccessibilityElement(false)
+            countLabel.toolTip = count + " · " + L("滚动查看更多窗口", "Scroll to see more windows")
+            header.addArrangedSubview(scrollHint)
+            NSLayoutConstraint.activate([scrollHint.widthAnchor.constraint(equalToConstant: 10),
+                                         scrollHint.heightAnchor.constraint(equalToConstant: 12)])
+        }
+        spacer.widthAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
+        stack.addArrangedSubview(header)
+        NSLayoutConstraint.activate([header.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                                     header.heightAnchor.constraint(equalToConstant: 17)])
         let scroll = NSScrollView()
         scroll.drawsBackground = false; scroll.borderType = .noBorder
         scroll.hasVerticalScroller = metrics.needsScroll; scroll.scrollerStyle = .overlay
@@ -794,7 +910,6 @@ private final class DockHoverPanel: NSPanel {
         stack.addArrangedSubview(scroll)
         NSLayoutConstraint.activate([scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
                                      scroll.heightAnchor.constraint(equalToConstant: metrics.viewportHeight)])
-        let icon = NSRunningApplication(processIdentifier: result.app.processIdentifier)?.icon
         var animated: [DockHoverRowButton] = []
         for (index, row) in result.rows.enumerated() {
             let x = CGFloat(index % metrics.columns) * (metrics.cardWidth + 8)
@@ -803,12 +918,13 @@ private final class DockHoverPanel: NSPanel {
             button.frame = CGRect(x: x, y: y, width: metrics.cardWidth, height: metrics.cardHeight)
             button.bezelStyle = .inline; button.isBordered = false
             button.rowID = row.id; button.rowTitle = row.title; button.windowSize = row.size; button.canDragWindow = row.canDrag
-            button.configureCard(rowTitle: row.title, appIcon: icon, focused: row.focused, minimized: row.minimized)
+            button.configureCard(rowTitle: row.title, focused: row.focused, minimized: row.minimized, profileName: row.profileName)
             button.onTrackingChange = { [weak self] tracking in self?.onRowTracking?(tracking) }
             button.onDragBegan = { [weak self] id, title, size, pt in self?.onDragBegan?(id, title, size, pt) }
             button.onDragMoved = { [weak self] pt in self?.onDragMoved?(pt) }
             button.onDragEnded = { [weak self] id, pt, cancelled in self?.onDragEnded?(id, pt, cancelled) }
-            button.toolTip = row.title + "\n" + (row.canDrag ? L("点击切换 · 拖拽移动", "Click to switch · Drag to move") : L("点击切换窗口", "Click to switch window"))
+            let status = row.minimized ? L("已最小化", "Minimized") : row.focused ? L("当前窗口", "Current window") : L("打开的窗口", "Open window")
+            button.toolTip = row.title + (row.profileName.map { "\n" + $0 } ?? "") + "\n" + status + " · " + (row.canDrag ? L("点击切换 · 拖拽移动", "Click to switch · Drag to move") : L("点击切换窗口", "Click to switch window"))
             grid.addSubview(button)
             if index < metrics.columns * 2 { animated.append(button) }
         }
@@ -826,8 +942,8 @@ private final class DockHoverPanel: NSPanel {
                 guard let layer = button.layer else { continue }
                 let center = (CGFloat(metrics.columns) - 1) / 2
                 let position = CGFloat(i % metrics.columns) - center
-                var start = CATransform3DMakeTranslation(-position * 22, 12, 0)
-                start = CATransform3DRotate(start, position * 0.045, 0, 0, 1)
+                var start = CATransform3DMakeTranslation(-position * 12, 7, 0)
+                start = CATransform3DRotate(start, position * 0.025, 0, 0, 1)
                 let unfold = CABasicAnimation(keyPath: "transform")
                 unfold.fromValue = NSValue(caTransform3D: start)
                 unfold.toValue = NSValue(caTransform3D: CATransform3DIdentity)
@@ -851,7 +967,7 @@ private final class DockHoverPanel: NSPanel {
 @MainActor
 final class DockHoverWindowListService {
     static let shared = DockHoverWindowListService()
-    private let probe = DockHoverWindowProbe()
+    private let probe: DockHoverWindowProbe
     private let pointerLocation: () -> CGPoint
     private let installEventMonitors: Bool
     private var globalMonitor: Any?
@@ -860,6 +976,7 @@ final class DockHoverWindowListService {
     private var screenObserver: NSObjectProtocol?
     private var excluded: Set<String> = []
     private var enabled = false
+    private var showChromeProfiles = false
     private var paused = false
     private var systemAsleep = false, displayAsleep = false, sessionInactive = false
     private var panel: DockHoverPanel?
@@ -892,28 +1009,36 @@ final class DockHoverWindowListService {
     }
     private var spatial: SpatialIntent?
     private var spatialFallback = false
+    private var spatialRetried = false
     private var localRows: [UUID: Int] = [:]
     var isRunning: Bool { globalMonitor != nil && !paused }
     var spatialHoverPanelFrame: CGRect? { spatial == nil ? nil : panel?.frame }
 
     // Injectable pointer source for deterministic native panel fixtures; the
     // production singleton always uses real NSEvent and one monitor pair.
-    init(pointerLocation: @escaping () -> CGPoint = { NSEvent.mouseLocation }, installEventMonitors: Bool = true) {
+    // Opt-in fixtures can redact CGWindowName to exercise the permission-free
+    // flow through the actual hover panel, not just the inventory helper.
+    init(pointerLocation: @escaping () -> CGPoint = { NSEvent.mouseLocation }, installEventMonitors: Bool = true,
+         redactWindowTitlesForTesting: Bool = false) {
+        self.probe = DockHoverWindowProbe(redactTitles: redactWindowTitlesForTesting)
         self.pointerLocation = pointerLocation
         self.installEventMonitors = installEventMonitors
     }
-    func configure(enabled: Bool, excluded: Set<String>) {
-        let changed = self.excluded != excluded
+    func configure(enabled: Bool, excluded: Set<String>, showChromeProfiles: Bool = false) {
+        let changed = self.excluded != excluded || self.showChromeProfiles != showChromeProfiles
+        let profileChanged = self.showChromeProfiles != showChromeProfiles
         self.excluded = excluded
         self.enabled = enabled
+        self.showChromeProfiles = showChromeProfiles
         if !enabled { stop(); return }
         if changed { dismiss() }
+        if profileChanged { probe.clearProfileMemory() }
         installWorkspaceObservers()
         startMonitorsIfNeeded()
     }
     func stop() {
         enabled = false
-        removeMonitors(); dismiss()
+        removeMonitors(); dismiss(); probe.clearProfileMemory()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         workspaceObservers.removeAll()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver); self.screenObserver = nil }
@@ -1021,7 +1146,7 @@ final class DockHoverWindowListService {
         guard !inFlight else { return } // current completion rearms latest intent
         inFlight = true; inFlightInvalidated = false
         probe.inspectSpatial(group: spatial.group, display: spatial.display, displays: spatial.displays, expected: spatial.identity,
-                             allowsScopedDrag: spatial.allowsScopedDrag) { [weak self] result in
+                             allowsScopedDrag: spatial.allowsScopedDrag, showChromeProfiles: showChromeProfiles) { [weak self] result in
             guard let self else { return }
             self.inFlight = false; self.inFlightInvalidated = false
             guard self.enabled, !self.paused else { return }
@@ -1032,6 +1157,17 @@ final class DockHoverWindowListService {
             guard let intent = self.spatial, intent.owner != nil, let anchor = intent.anchor(),
                   anchor.insetBy(dx: -7, dy: -7).contains(self.pointerLocation()),
                   let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: anchor.midX, y: anchor.midY)) }) else { self.dismiss(); return }
+            if let result, DockHoverLayout.shouldRetryPartial(rows: result.rows.count, partial: result.hasMore, retried: self.spatialRetried) {
+                self.spatialRetried = true
+                let retry = DispatchWorkItem { [weak self] in
+                    guard let self, self.token == requested else { return }
+                    self.pending = nil
+                    self.beginSpatialProbe(token: requested)
+                }
+                self.pending = retry
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: retry)
+                return
+            }
             if let result, self.present(result, anchor: anchor, screen: screen, spatial: true) { return }
             // No matching window/permission/space: show only the app name. The
             // failed hover is remembered until leaving, not reprobed every frame.
@@ -1069,13 +1205,9 @@ final class DockHoverWindowListService {
 
     @discardableResult
     private func present(_ unresolved: DockHoverResult, anchor: CGRect, screen: NSScreen, spatial: Bool) -> Bool {
-        guard let result = localResult(unresolved) else { return false }
-        // Unified and full-screen launchers with just one window still have the
-        // original lightweight app-name bubble. Keep the prior scoped single
-        // row available for an explicit local window drag.
-        if spatial, result.rows.count == 1, !result.hasMore, self.spatial?.allowsScopedDrag == false {
-            localRows.removeAll(); return false
-        }
+        guard let result = localResult(unresolved), !result.rows.isEmpty else { return false }
+        // A single resolved window is not a windowless running app. Present
+        // the same compact card, with exact selection/drag capabilities.
         let panel = DockHoverPanel(); panel.onChoose = { [weak self] id in self?.choose(id) }
         panel.onRowTracking = { [weak self] active in self?.setRowTracking(active) }
         panel.onDragBegan = { [weak self] id, title, size, pt in self?.beginWindowDrag(id: id, title: title, size: size, at: pt) }
@@ -1310,7 +1442,7 @@ final class DockHoverWindowListService {
         }
     }
     private func dismiss() {
-        spatial = nil; spatialFallback = false; localRows.removeAll()
+        spatial = nil; spatialFallback = false; spatialRetried = false; localRows.removeAll()
         cancelDwell(); cancelLeave(); rowTracking = false
         dropPreview?.dismiss(); dropPreview = nil; currentAppIcon = nil
         panel?.orderOut(nil); panel?.clearRows(); panel = nil; anchor = nil; targetPID = nil
@@ -1319,15 +1451,21 @@ final class DockHoverWindowListService {
     #if DEBUG
     /// Isolated real preview, no AX lookup or workspace notification posted.
     func renderCancellationFixture(anchor: CGRect, screen: NSScreen, count: Int, spatialCards: Bool = false,
+                                   titles: [String]? = nil, appName: String = "Fixture App",
+                                   minimizedIndices: Set<Int>? = nil, appPID: pid_t = getpid(),
+                                   profileNames: [String?]? = nil,
                                    onChooseTitle: ((String) -> Void)? = nil) -> NSPanel? {
         precondition(!installEventMonitors)
         dismiss()
         let rows = (0..<count).map {
-            DockHoverRow(id: UUID(), title: "Fixture window \($0)", minimized: $0 % 2 == 1,
-                         size: CGSize(width: 300, height: 200), focused: $0 == 0)
+            let index = $0
+            return DockHoverRow(id: UUID(), title: titles.flatMap { values in values.indices.contains(index) ? values[index] : nil } ?? "Fixture window \(index)",
+                         minimized: minimizedIndices?.contains(index) ?? (index % 2 == 1),
+                         size: CGSize(width: 300, height: 200), focused: index == 0,
+                         profileName: profileNames.flatMap { $0.indices.contains(index) ? $0[index] : nil })
         }
-        let result = DockHoverResult(app: .init(processIdentifier: getpid(), bundleIdentifier: nil,
-            bundleURL: nil, localizedName: "Fixture App", isHidden: false), anchor: anchor, rows: rows, hasMore: false)
+        let result = DockHoverResult(app: .init(processIdentifier: appPID, bundleIdentifier: nil,
+            bundleURL: nil, localizedName: appName, isHidden: false), anchor: anchor, rows: rows, hasMore: false)
         let native = DockHoverPanel()
         native.onChoose = { id in
             if let title = rows.first(where: { $0.id == id })?.title { onChooseTitle?(title) }
@@ -1378,12 +1516,15 @@ final class DockHoverWindowListService {
             dismiss()
             return
         case NSWorkspace.didTerminateApplicationNotification:
-            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, app.processIdentifier == targetPID { dismiss() }
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                if app.bundleIdentifier == SpatialDockChromeProfile.bundleID { probe.clearProfileMemory() }
+                if app.processIdentifier == targetPID { dismiss() }
+            }
             return
         default: return
         }
         paused = systemAsleep || displayAsleep || sessionInactive
-        if paused { removeMonitors(); dismiss() }
+        if paused { removeMonitors(); dismiss(); probe.clearProfileMemory() }
         else { startMonitorsIfNeeded() }
     }
 }

@@ -37,6 +37,391 @@ final class SpatialDockContextMenuTests: XCTestCase {
         XCTAssertEqual(candidates(Array(1...100), 100, 200).count, 66)
     }
 
+    func testNativeWindowMenuUsesUniqueExactIdentityNotTitleOrderOrAuxiliarySurface() {
+        func record(_ id: CGWindowID, _ title: String) -> SpatialDockNativeWindowMenu.Record {
+            .init(window: .init(id: id, pid: 123, bounds: .zero), title: title)
+        }
+        let records = [record(1, "First profile"), record(2, "Second profile"),
+                       record(3, "Same"), record(4, "Same"), record(5, "Unlisted overlay"),
+                       record(6, "Duplicate menu"), record(7, "Change title"), record(0, "Invalid ID")]
+        XCTAssertEqual(SpatialDockNativeWindowMenu.uniqueMatches(records: records,
+            menuTitles: ["Second profile", "Same", "First profile", "Duplicate menu", "Duplicate menu", "Changed title", "Invalid ID"]),
+            [1: 2, 2: 0])
+        XCTAssertEqual(SpatialDockNativeWindowMenu.uniqueMatches(records: records,
+            menuTitles: ["First profile", "Second profile"]), [1: 0, 2: 1])
+        XCTAssertTrue(SpatialDockNativeWindowMenu.uniqueMatches(records: records, menuTitles: []).isEmpty)
+    }
+
+    func testChromeProfileNamesRequireExactUniqueNativeTitleAndNeverReturnAccountIdentifiers() {
+        let menu = ["Dashboard", "Inbox", "Document", "Duplicate", "Duplicate", "Site - Google Chrome - Spoof"]
+        let ax = ["Dashboard - Google Chrome - Work", "Inbox - Google Chrome - person@example.com",
+                  "Document - Google Chrome - 个人", "Duplicate - Google Chrome - Private",
+                  "Site - Google Chrome - Spoof - Google Chrome - Research"]
+        let matches = SpatialDockChromeProfile.matches(axTitles: ax, menuTitles: menu)
+        XCTAssertEqual(matches[0]?.title, "Dashboard")
+        XCTAssertEqual(matches[0]?.label, "Work")
+        XCTAssertNil(matches[1]?.label)
+        XCTAssertEqual(matches[2]?.label, "个人")
+        XCTAssertNil(matches[3])
+        XCTAssertEqual(matches[4]?.label, "Research")
+        XCTAssertTrue(SpatialDockChromeProfile.matches(axTitles:["Document - Google Chrome - One","Document - Google Chrome - Two"],
+            menuTitles:["Document"]).isEmpty)
+        XCTAssertTrue(SpatialDockChromeProfile.matches(axTitles:["Other - Google Chrome - Work"],menuTitles:["Document"]).isEmpty)
+        XCTAssertNil(SpatialDockChromeProfile.safeLabel("https://example.com"))
+        XCTAssertNil(SpatialDockChromeProfile.safeLabel("a＠example.com"))
+        XCTAssertNil(SpatialDockChromeProfile.safeLabel("work/email"))
+        XCTAssertNil(SpatialDockChromeProfile.safeLabel("A\nB"))
+        XCTAssertNil(SpatialDockChromeProfile.safeLabel(String(repeating:"A",count:49)))
+        XCTAssertEqual(SpatialDockChromeProfile.privacyTitle("Inbox - Google Chrome - person@example.com"),"Inbox")
+        let disabled = SpatialDockChromeProfile.matches(axTitles:ax,menuTitles:menu,includeLabel:false)
+        XCTAssertTrue(disabled.values.allSatisfy { $0.label == nil })
+    }
+
+    func testChromeProfileMemoryRequiresSameNativeReferenceAndCohortAndClearsOnOptOut() throws {
+        let pid = getpid()
+        let identity = SpatialDockProcessIdentity.kernelStart(seconds:10,microseconds:1)
+        let different = SpatialDockProcessIdentity.kernelStart(seconds:11,microseconds:1)
+        let proof = SpatialDockNativeWindowMenu.profileEvidenceFixture(pid:pid,title:"Fixture",ids:[1,2,3])
+        let fresh = SpatialDockNativeWindowMenu.profileEvidenceFixture(pid:pid,title:"Fixture",ids:[1,2,3])
+        let changedTitle = SpatialDockNativeWindowMenu.profileEvidenceFixture(pid:pid,title:"Renamed",ids:[1,2,3])
+        let changedCohort = SpatialDockNativeWindowMenu.profileEvidenceFixture(pid:pid,title:"Fixture",ids:[1,2,4])
+        func row(_ reference: SpatialDockNativeWindowMenu.Reference?, _ label:String? = nil, native:Bool=true) -> SpatialDockWindowChoice {
+            .init(window:.init(id:0,pid:pid,bounds:.zero),title:"Fixture",nativeMenuOnly:native,
+                  profileName:label,profileReference:reference)
+        }
+        var memory = SpatialDockChromeProfileMemory()
+        XCTAssertEqual(memory.labels(for:[row(proof,"Work")],identity:identity,now:10,enabled:true),["Work"])
+        XCTAssertEqual(memory.labels(for:[row(fresh)],identity:identity,now:20,enabled:true),["Work"])
+        XCTAssertEqual(memory.labels(for:[row(fresh)],identity:identity,now:21,enabled:false),[nil])
+        XCTAssertEqual(memory.labels(for:[row(fresh)],identity:identity,now:22,enabled:true),[nil])
+        _ = memory.labels(for:[row(proof,"Work")],identity:identity,now:30,enabled:true)
+        XCTAssertEqual(memory.labels(for:[row(changedTitle)],identity:identity,now:31,enabled:true),[nil])
+        _ = memory.labels(for:[row(proof,"Work")],identity:identity,now:32,enabled:true)
+        XCTAssertEqual(memory.labels(for:[row(changedCohort)],identity:identity,now:33,enabled:true),[nil])
+        _ = memory.labels(for:[row(proof,"Work")],identity:identity,now:34,enabled:true)
+        XCTAssertEqual(memory.labels(for:[row(fresh)],identity:different,now:35,enabled:true),[nil])
+        _ = memory.labels(for:[row(proof,"Work")],identity:identity,now:40,enabled:true)
+        XCTAssertEqual(memory.labels(for:[row(fresh)],identity:identity,now:341,enabled:true),[nil])
+        _ = memory.labels(for:[row(proof,"Work")],identity:identity,now:350,enabled:true)
+        XCTAssertEqual(memory.labels(for:[row(fresh,nil,native:false)],identity:identity,now:351,enabled:true),[nil])
+    }
+
+    func testRedactedNativeWindowTitlesSupplementOnlyDistinctUnrepresentedActions() {
+        let titles = ["Current", "Remote profile", "Same", "Same", "Ambiguous CG", "Mapped", ""]
+        XCTAssertEqual(SpatialDockNativeWindowMenu.unmappedIndices(menuTitles: titles,
+            axTitles: ["Current"], knownCGTitles: ["Ambiguous CG", "Mapped"], matchedMenuIndices: [5]), [1])
+        XCTAssertEqual(SpatialDockNativeWindowMenu.unmappedIndices(menuTitles: ["One", "Two"],
+            axTitles: [], knownCGTitles: [], matchedMenuIndices: []), [0, 1])
+        XCTAssertTrue(SpatialDockNativeWindowMenu.unmappedIndices(menuTitles: ["Same", "Same"],
+            axTitles: [], knownCGTitles: [], matchedMenuIndices: []).isEmpty)
+        XCTAssertEqual(SpatialDockNativeWindowMenu.retainedAXIndices(menuTitles: ["Profile One", "Profile Two", "Profile Three"],
+            axTitles: ["Profile One", "Different AX title"], namedCGCount: 0, exactMappedAXIndices: []), [0])
+        XCTAssertEqual(SpatialDockNativeWindowMenu.retainedAXIndices(menuTitles: ["Profile One", "Profile Two"],
+            axTitles: ["Different AX title"], namedCGCount: 0, exactMappedAXIndices: []), [])
+        XCTAssertNil(SpatialDockNativeWindowMenu.retainedAXIndices(menuTitles: ["Same", "Same"],
+            axTitles: ["Same"], namedCGCount: 0, exactMappedAXIndices: []))
+        XCTAssertNil(SpatialDockNativeWindowMenu.retainedAXIndices(menuTitles: ["One"], axTitles: ["One","Two"],
+            namedCGCount: 0, exactMappedAXIndices: []))
+    }
+
+    func testHoverPartialWindowQueryRetriesOnlyOnceAndNeverRetriesCompleteResult() {
+        XCTAssertTrue(DockHoverLayout.shouldRetryPartial(rows: 0, partial: true, retried: false))
+        XCTAssertTrue(DockHoverLayout.shouldRetryPartial(rows: 1, partial: true, retried: false))
+        XCTAssertFalse(DockHoverLayout.shouldRetryPartial(rows: 0, partial: true, retried: true))
+        XCTAssertFalse(DockHoverLayout.shouldRetryPartial(rows: 1, partial: false, retried: false))
+        XCTAssertFalse(DockHoverLayout.shouldRetryPartial(rows: 4, partial: true, retried: false))
+    }
+
+    /// Read-only actual Chrome across desktops/profiles. No page titles or
+    /// account names are printed, and no Chrome window is activated.
+    @MainActor
+    func testLiveChromeWindowMenuCompletesMultiSpaceInventoryAndHover() async throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_DOCK_WINDOW_MENU_LIVE"] == "1",
+              AXIsProcessTrusted() else { throw XCTSkip("Opt-in real Chrome menu read; Accessibility required") }
+        guard let chrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first,
+              let identity = SpatialDockProcessIdentity.read(chrome) else { throw XCTSkip("Chrome not running") }
+        let pid = chrome.processIdentifier
+        let records = try XCTUnwrap(SpatialDockNativeWindowMenu.inventory(pid: pid))
+        let entries = try XCTUnwrap(SpatialDockNativeWindowMenu.entries(pid: pid, titles: Set(records.map(\.title)),
+            deadline: ProcessInfo.processInfo.systemUptime + 1.5, shouldProceed: { true }))
+        let expected = Set(SpatialDockNativeWindowMenu.uniqueMatches(records: records, menuTitles: entries.map(\.title)).keys.filter {
+            !(SpatialDockSpaceScope.spaces(for: [$0]) ?? []).isEmpty
+        })
+        print("CHROME_PROBE nativeNamedCG=\(records.count) entries=\(entries.count) matched=\(expected.count) capturePermission=\(CGPreflightScreenCaptureAccess())")
+        guard expected.count >= 2 else { throw XCTSkip("Need two distinct native Chrome windows with accessible WindowServer metadata") }
+        let spaces = Set(expected.flatMap { SpatialDockSpaceScope.spaces(for: [$0]) ?? [] })
+        _ = NSApplication.shared
+        let displays = NSScreen.screens.compactMap { SpatialDockController.displayGeometry($0) }
+        let index = SpatialDockWindowIndex()
+        defer { index.invalidate() }
+        var times: [Double] = []
+        var observed: [SpatialDockWindowChoice] = []
+        for _ in 0..<6 {
+            let token = index.beginInteraction()
+            let start = ProcessInfo.processInfo.systemUptime
+            observed = await withCheckedContinuation { continuation in
+                index.allWindowChoices(pid: pid, displays: displays, expectedLaunch: identity, token: token) { continuation.resume(returning: $0) }
+            }
+            times.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            let actual = Set(observed.map(\.window.id))
+            XCTAssertTrue(expected.isSubset(of: actual), "Native remote window IDs must not be dropped")
+            XCTAssertEqual(actual.count, observed.count)
+        }
+        // Actual native Window menu, with CG names deliberately discarded:
+        // this is the permission-free branch used by the signed app.
+        let expectedTitles = Set(entries.map(\.title))
+        let redacted = SpatialDockWindowIndex.readMenuWindowCandidates(pid: pid, deadline: ProcessInfo.processInfo.systemUptime + 0.7,
+            shouldProceed: { true }, redactTitles: true)
+        XCTAssertEqual(expectedTitles, Set(redacted.rows.map(\.displayTitle)))
+        XCTAssertEqual(redacted.rows.count, expectedTitles.count)
+        XCTAssertLessThanOrEqual(redacted.rows.filter(\.isFocused).count, 1)
+        XCTAssertTrue(redacted.rows.filter { $0.nativeMenuReference != nil }.allSatisfy { $0.window.id == 0 })
+        XCTAssertEqual(redacted.rows.filter { $0.nativeMenuReference != nil }.count + redacted.handles.compactMap { $0 }.count,
+                       redacted.rows.count)
+        print("CHROME_REDACTED_LIVE expected=\(expectedTitles.count) actual=\(redacted.rows.count) unmapped=\(redacted.rows.filter { $0.nativeMenuReference != nil }.count)")
+        XCTAssertTrue(redacted.rows.allSatisfy { $0.profileName == nil && $0.profileReference == nil })
+        let withProfiles = SpatialDockWindowIndex.readMenuWindowCandidates(pid:pid,deadline:ProcessInfo.processInfo.systemUptime+0.7,
+            shouldProceed:{ true },redactTitles:true,chromeProfilesEnabled:true)
+        XCTAssertEqual(withProfiles.rows.count,expectedTitles.count)
+        XCTAssertTrue(Set(withProfiles.rows.map(\.displayTitle)) == expectedTitles, "Native titles must stay independent of profile labels")
+        let directProfileCount = withProfiles.rows.compactMap(\.profileName).count
+        XCTAssertTrue(withProfiles.rows.compactMap(\.profileName).allSatisfy { SpatialDockChromeProfile.safeLabel($0) != nil })
+        // Counts only; never print the user’s actual profile names.
+        print("CHROME_PROFILE_AX_LIVE rows=\(withProfiles.rows.count) verifiedLabels=\(directProfileCount)")
+        let start = ProcessInfo.processInfo.systemUptime
+        let cancelled = SpatialDockWindowIndex.readMenuWindowCandidates(pid: pid, deadline: start + 0.5, shouldProceed: { false })
+        XCTAssertTrue(cancelled.rows.isEmpty)
+        XCTAssertTrue(cancelled.partial)
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let display = try XCTUnwrap(SpatialDockController.displayID(screen))
+        let point = CGPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.minY + 80)
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName: domain)
+        var override = original
+        override[AppSettingsKey.dockHoverWindowListEnabled.storageKey] = true
+        defaults.removeVolatileDomain(forName: domain); defaults.setVolatileDomain(override, forName: domain)
+        let service = DockHoverWindowListService(pointerLocation: { point }, installEventMonitors: false, redactWindowTitlesForTesting: true)
+        defer {
+            service.stop()
+            defaults.removeVolatileDomain(forName: domain); defaults.setVolatileDomain(original, forName: domain)
+        }
+        var entry = SpatialDockRailItem.dynamic(.init(pid: pid, windows: []), name: "Chrome")
+        entry.group = nil; entry.isUnifiedApplication = true; entry.unifiedPIDs = [pid]; entry.unifiedIdentity = identity
+        service.configure(enabled: true, excluded: [], showChromeProfiles: true)
+        let anchor = CGRect(x: point.x - 24, y: point.y - 24, width: 48, height: 48)
+        let owner = NSObject()
+        var fallback = false
+        var hoverTimes: [Int] = []
+        for _ in 0..<4 {
+            fallback = false
+            let hoverStart = ProcessInfo.processInfo.systemUptime
+            XCTAssertTrue(service.offerSpatialHover(owner: owner, entry: entry, displayID: display, anchor: { anchor }, fallbackName: { fallback = true }))
+            let until = hoverStart + 2
+            while service.spatialHoverPanelFrame == nil && !fallback && ProcessInfo.processInfo.systemUptime < until {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertFalse(fallback)
+            let panel = try XCTUnwrap(service.spatialHoverPanelForTesting)
+            XCTAssertFalse(panel.isKeyWindow)
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            let buttons = descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSButton }
+            XCTAssertEqual(buttons.count, expectedTitles.count)
+            XCTAssertEqual(Set(buttons.map(\.title)), expectedTitles)
+            let labels = descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTextField }
+                .filter { $0.identifier?.rawValue == "dockHover.profileName" }
+            XCTAssertTrue(labels.allSatisfy { SpatialDockChromeProfile.safeLabel($0.stringValue) != nil })
+            if directProfileCount > 0 { XCTAssertFalse(labels.isEmpty, "A confirmed accessible profile must appear on the card") }
+            hoverTimes.append(Int((ProcessInfo.processInfo.systemUptime - hoverStart) * 1000))
+            if hoverTimes.count == 4 {
+                service.configure(enabled:true,excluded:[],showChromeProfiles:false)
+                XCTAssertFalse(panel.isVisible, "Opting out must immediately hide the existing labels")
+            } else { service.endSpatialHover(owner: owner, immediately: true) }
+            XCTAssertFalse(panel.isVisible)
+        }
+        let axCount = DockWindowActionExecutor.windows(of: DockWindowActionExecutor.makeAXApp(pid))?.count ?? 0
+        print("CHROME_MULTI_SPACE_LIVE expected=\(expected.count) spaces=\(spaces.count) AX=\(axCount) actual=\(observed.count) nativeSupplement=\(observed.filter(\.nativeMenuOnly).count) menuMs=\(times.map(Int.init)) redactedHoverMs=\(hoverTimes)")
+    }
+
+    /// Real Chrome, but exclusively an owned disposable two-profile instance
+    /// with synthetic local pages. No real user account, profile directory
+    /// access, screen capture, automation or app activation.
+    @MainActor
+    func testLiveDisposableChromeProfileLabelsWithoutWindowServerTitles() async throws {
+        guard let value = ProcessInfo.processInfo.environment["FINDERX_CHROME_PROFILE_FIXTURE_PID"],
+              let pid = pid_t(value), AXIsProcessTrusted(),
+              let app = NSRunningApplication(processIdentifier:pid),
+              app.bundleIdentifier == SpatialDockChromeProfile.bundleID,
+              let identity = SpatialDockProcessIdentity.read(app) else { throw XCTSkip("Opt-in disposable Chrome profile fixture") }
+        let titles = Set(["FinderX Fixture Work","FinderX Fixture Personal"])
+        // Browser launch has asynchronous NSWindow menu registration.
+        // Fixture readiness is not a production retry or a fake success.
+        var native: [SpatialDockNativeWindowMenu.Entry] = []
+        let readyUntil = ProcessInfo.processInfo.systemUptime + 5
+        repeat {
+            native = SpatialDockNativeWindowMenu.entries(pid:pid,deadline:ProcessInfo.processInfo.systemUptime+0.8,shouldProceed:{ true }) ?? []
+            if Set(native.map(\.title)) == titles { break }
+            try await Task.sleep(nanoseconds:150_000_000)
+        } while ProcessInfo.processInfo.systemUptime < readyUntil
+        guard Set(native.map(\.title)) == titles else { throw XCTSkip("Need two exact synthetic Chrome fixture windows") }
+        let off = SpatialDockWindowIndex.readMenuWindowCandidates(pid:pid,deadline:ProcessInfo.processInfo.systemUptime+0.7,
+            shouldProceed:{ true },redactTitles:true,chromeProfilesEnabled:false)
+        XCTAssertEqual(off.rows.count,2)
+        XCTAssertTrue(off.rows.allSatisfy{ $0.profileName == nil && $0.profileReference == nil })
+        let on = SpatialDockWindowIndex.readMenuWindowCandidates(pid:pid,deadline:ProcessInfo.processInfo.systemUptime+0.7,
+            shouldProceed:{ true },redactTitles:true,chromeProfilesEnabled:true)
+        XCTAssertEqual(on.rows.count,2)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues:on.rows.compactMap{ row in
+            row.profileName.map{(row.displayTitle,$0)} }),["FinderX Fixture Work":"Work Fixture","FinderX Fixture Personal":"Personal Fixture"])
+        let screen=try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let display=try XCTUnwrap(SpatialDockController.displayID(screen))
+        let point=CGPoint(x:screen.visibleFrame.midX,y:screen.visibleFrame.minY+80)
+        let defaults=UserDefaults.standard,domain=UserDefaults.argumentDomain
+        let original=defaults.volatileDomain(forName:domain)
+        var override=original;override[AppSettingsKey.dockHoverWindowListEnabled.storageKey]=true
+        defaults.removeVolatileDomain(forName:domain);defaults.setVolatileDomain(override,forName:domain)
+        let service=DockHoverWindowListService(pointerLocation:{point},installEventMonitors:false,redactWindowTitlesForTesting:true)
+        defer{service.stop();defaults.removeVolatileDomain(forName:domain);defaults.setVolatileDomain(original,forName:domain)}
+        var entry=SpatialDockRailItem.dynamic(.init(pid:pid,windows:[]),name:"Google Chrome")
+        entry.group=nil;entry.isUnifiedApplication=true;entry.unifiedPIDs=[pid];entry.unifiedIdentity=identity
+        service.configure(enabled:true,excluded:[],showChromeProfiles:true)
+        let owner=NSObject(),anchor=CGRect(x:point.x-24,y:point.y-24,width:48,height:48)
+        var fallback=false
+        XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:entry,displayID:display,anchor:{anchor},fallbackName:{fallback=true}))
+        let end=ProcessInfo.processInfo.systemUptime+2
+        while service.spatialHoverPanelFrame == nil && !fallback && ProcessInfo.processInfo.systemUptime<end {
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        XCTAssertFalse(fallback)
+        let panel=try XCTUnwrap(service.spatialHoverPanelForTesting)
+        func descendants(_ root:NSView)->[NSView]{[root]+root.subviews.flatMap(descendants)}
+        let labels=descendants(try XCTUnwrap(panel.contentView)).compactMap{$0 as? NSTextField}.filter{$0.identifier?.rawValue=="dockHover.profileName"}
+        XCTAssertEqual(Set(labels.map(\.stringValue)),["Work Fixture","Personal Fixture"])
+        service.configure(enabled:true,excluded:[],showChromeProfiles:false)
+        XCTAssertFalse(panel.isVisible)
+        print("CHROME_SYNTHETIC_PROFILES cards=2 verifiedLabels=2 optOutDismissed=true captureNamesRedacted=true")
+    }
+
+    @MainActor
+    func testLiveSingleWindowAppShowsTitleInsteadOfRunningFallback() async throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_DOCK_WINDOW_MENU_LIVE"] == "1",
+              AXIsProcessTrusted() else { throw XCTSkip("Opt-in real single-window hover read") }
+        _ = NSApplication.shared
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.tencent.codebuddycn" }),
+              let identity = SpatialDockProcessIdentity.read(app) else { throw XCTSkip("WorkBuddy not running") }
+        let pid = app.processIdentifier
+        let list = SpatialDockWindowIndex.readMenuWindowCandidates(pid:pid,deadline:ProcessInfo.processInfo.systemUptime+0.7,
+            shouldProceed:{ true },redactTitles:true)
+        guard list.rows.count == 1 else { throw XCTSkip("Need actual single-window WorkBuddy state") }
+        let title = list.rows[0].displayTitle
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let display = try XCTUnwrap(SpatialDockController.displayID(screen))
+        let point = CGPoint(x:screen.visibleFrame.midX,y:screen.visibleFrame.minY+80)
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
+        let original = defaults.volatileDomain(forName:domain)
+        var override = original; override[AppSettingsKey.dockHoverWindowListEnabled.storageKey] = true
+        defaults.removeVolatileDomain(forName:domain); defaults.setVolatileDomain(override,forName:domain)
+        let service = DockHoverWindowListService(pointerLocation:{ point },installEventMonitors:false,redactWindowTitlesForTesting:true)
+        defer { service.stop(); defaults.removeVolatileDomain(forName:domain); defaults.setVolatileDomain(original,forName:domain) }
+        service.configure(enabled:true,excluded:[])
+        var entry = SpatialDockRailItem.dynamic(.init(pid:pid,windows:[]),name:"WorkBuddy")
+        entry.group=nil; entry.isUnifiedApplication=true; entry.unifiedPIDs=[pid]; entry.unifiedIdentity=identity
+        let owner=NSObject(), anchor=CGRect(x:point.x-24,y:point.y-24,width:48,height:48)
+        var fallback=false
+        XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:entry,displayID:display,anchor:{ anchor },fallbackName:{ fallback=true }))
+        let end=ProcessInfo.processInfo.systemUptime+2
+        while service.spatialHoverPanelFrame == nil && !fallback && ProcessInfo.processInfo.systemUptime<end {
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        XCTAssertFalse(fallback)
+        let panel=try XCTUnwrap(service.spatialHoverPanelForTesting)
+        func descendants(_ root:NSView)->[NSView]{[root]+root.subviews.flatMap(descendants)}
+        let buttons=descendants(try XCTUnwrap(panel.contentView)).compactMap{$0 as? NSButton}
+        XCTAssertEqual(buttons.count,1)
+        XCTAssertTrue(buttons.first?.title == String(title.prefix(240)))
+        service.endSpatialHover(owner:owner,immediately:true)
+        XCTAssertFalse(panel.isVisible)
+        print("SINGLE_WINDOW_LIVE cards=1 fallback=false")
+    }
+
+    /// An owned disposable native application only. Test the exact underlying
+    /// window-menu action, not a global reopen or a real user app.
+    @MainActor
+    func testLiveNativeMenuSelectsExactOwnedWindowAndRejectsStaleTarget() async throws {
+        guard let raw = ProcessInfo.processInfo.environment["FINDERX_SPATIAL_DOCK_ACTION_FIXTURE_PID"],
+              let pid = pid_t(raw), AXIsProcessTrusted(),
+              let app = NSRunningApplication(processIdentifier: pid),
+              app.bundleIdentifier?.hasPrefix("local.finderx.dockfixture.") == true,
+              let identity = SpatialDockProcessIdentity.read(app) else { throw XCTSkip("Opt-in owned external fixture") }
+        let records = try XCTUnwrap(SpatialDockNativeWindowMenu.inventory(pid: pid))
+        let menuEntries = SpatialDockNativeWindowMenu.entries(pid: pid, titles: Set(records.map(\.title)), deadline: ProcessInfo.processInfo.systemUptime + 1.5, shouldProceed: { true })
+        print("NATIVE_MENU_FIXTURE_PROBE records=\(records.count) menu=\(menuEntries?.count ?? -1)")
+        let supplement = SpatialDockNativeWindowMenu.supplement(pid: pid, existing: [], deadline: ProcessInfo.processInfo.systemUptime + 1.5,
+            shouldProceed: { true })
+        XCTAssertEqual(supplement.rows.count, 2)
+        let target = try XCTUnwrap(supplement.rows.last)
+        let index = SpatialDockWindowIndex()
+        defer { index.invalidate() }
+        func select(_ window: SpatialDockWindow, title: String) async -> Bool {
+            let token = index.beginInteraction()
+            return await withCheckedContinuation { continuation in
+                index.activateAnyWindow(window, expectedTitle: title, nativeMenuOnly: true, expectedLaunch: identity, token: token) {
+                    continuation.resume(returning: $0)
+                }
+            }
+        }
+        let invalid = await select(target.window, title: "Stale fixture title")
+        XCTAssertFalse(invalid)
+        XCTAssertNotEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, pid,
+                          "The redacted path must exercise selecting a background app")
+        let ax = DockWindowActionExecutor.makeAXApp(pid)
+        XCTAssertEqual(Set(records.map(\.window.id)), Set(supplement.rows.map(\.window.id)))
+        // Equivalent of an actual app without Screen Recording permission.
+        let redacted = SpatialDockNativeWindowMenu.supplement(pid: pid, existing: [], deadline: ProcessInfo.processInfo.systemUptime + 1.5,
+            shouldProceed: { true }, redactTitles: true)
+        XCTAssertEqual(redacted.rows.count, 2)
+        XCTAssertTrue(redacted.rows.allSatisfy { $0.window.id == 0 && $0.nativeMenuReference != nil })
+        let other = try XCTUnwrap(redacted.rows.first(where: { $0.title != target.title }))
+        func selectRedacted(_ choice: SpatialDockWindowChoice, title: String) async -> Bool {
+            let token = index.beginInteraction()
+            return await withCheckedContinuation { continuation in
+                index.activateAnyWindow(choice.window, expectedTitle: title, nativeMenuOnly: true,
+                    nativeMenuReference: choice.nativeMenuReference, expectedLaunch: identity, token: token) {
+                    continuation.resume(returning: $0)
+                }
+            }
+        }
+        let cancelled = SpatialDockNativeWindowMenu.activate(window: other.window, title: other.title,
+            expected: identity, reference: other.nativeMenuReference, shouldProceed: { false })
+        XCTAssertFalse(cancelled)
+        let wrongTitle = await selectRedacted(other, title: "Changed title")
+        XCTAssertFalse(wrongTitle)
+        let redactedSelected = await selectRedacted(other, title: other.title)
+        XCTAssertTrue(redactedSelected)
+        XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, pid)
+        let otherID = try XCTUnwrap(records.first(where: { $0.title == other.title })?.window.id)
+        var current: CFTypeRef?
+        XCTAssertEqual(AXUIElementCopyAttributeValue(ax,kAXFocusedWindowAttribute as CFString,&current), .success)
+        let focusedHandle = try XCTUnwrap(current) as! AXUIElement
+        XCTAssertEqual(SpatialDockAXWindowID.read(focusedHandle), otherID)
+        // The selected native action must fail when its exact window closes,
+        // even though another window remains open in the same process.
+        var close: CFTypeRef?
+        XCTAssertEqual(AXUIElementCopyAttributeValue(focusedHandle,kAXCloseButtonAttribute as CFString,&close), .success)
+        let closeButton = try XCTUnwrap(close) as! AXUIElement
+        XCTAssertEqual(AXUIElementPerformAction(closeButton,kAXPressAction as CFString), .success)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let stale = await selectRedacted(other, title: other.title)
+        XCTAssertFalse(stale)
+        let accepted = await select(target.window, title: target.title)
+        XCTAssertTrue(accepted)
+        var focused: CFTypeRef?
+        XCTAssertEqual(AXUIElementCopyAttributeValue(ax, kAXFocusedWindowAttribute as CFString, &focused), .success)
+        if let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+            XCTAssertEqual(SpatialDockAXWindowID.read(focused as! AXUIElement), target.window.id)
+        } else { XCTFail("No exact focused window") }
+        print("NATIVE_MENU_OWNED rows=\(supplement.rows.count) exactSelection=\(accepted) staleRejected=\(!invalid) redactedSelection=\(redactedSelected) closedRejected=\(!stale)")
+    }
+
     /// Read-only real application enumeration. Never activate an app or inspect
     /// document contents. Compare stable, positive window IDs from AX before
     /// and after the context-menu entry point so user focus changes don't

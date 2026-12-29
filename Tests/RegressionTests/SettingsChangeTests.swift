@@ -3,6 +3,25 @@ import XCTest
 @testable import FinderX
 
 final class SettingsChangeTests: XCTestCase {
+    func testChromeProfileLabelsAreExplicitOptInAndDockScoped() throws {
+        let name = "FinderX.SettingsFixture.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = NotificationCenter()
+        let settings = AppSettings(defaults: defaults, notificationCenter: center)
+        XCTAssertFalse(settings.dockHoverChromeProfileLabelsEnabled)
+        final class Events: @unchecked Sendable { var values: [Notification] = [] }
+        let events = Events()
+        let token = center.addObserver(forName:.appSettingsDidChange,object:nil,queue:nil) { events.values.append($0) }
+        defer { center.removeObserver(token) }
+        settings.dockHoverChromeProfileLabelsEnabled = true
+        XCTAssertTrue(settings.dockHoverChromeProfileLabelsEnabled)
+        XCTAssertEqual(events.values.last?.changedSettingsKeys,[.dockHoverChromeProfileLabelsEnabled])
+        XCTAssertTrue(events.values.last?.affectsSettingsDomain(.dock) == true)
+        settings.dockHoverChromeProfileLabelsEnabled = false
+        XCTAssertFalse(settings.dockHoverChromeProfileLabelsEnabled)
+    }
+
     func testExactKeysNoOpAndDomainIsolation() throws {
         let name = "FinderX.SettingsFixture.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))

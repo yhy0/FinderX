@@ -30,7 +30,7 @@ if [[ "$NATIVE_ACTIVITYKIT" == "1" ]]; then
 fi
 EXACT_TAG="$(git -C "$PROJECT_DIR" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
 APP_VERSION="${APP_VERSION:-${EXACT_TAG#v}}"
-APP_VERSION="${APP_VERSION:-0.7.1}"
+APP_VERSION="${APP_VERSION:-0.7.2}"
 UNIVERSAL="${UNIVERSAL:-0}"
 FAST="${FAST:-0}"
 for arg in "$@"; do

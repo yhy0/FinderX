@@ -190,6 +190,7 @@ enum AppSettingsKey: String, CaseIterable {
     case clipboardIgnoredApps
     case dockClickMinimizeEnabled
     case dockHoverWindowListEnabled
+    case dockHoverChromeProfileLabelsEnabled
     case spatialDockEnabled // legacy Boolean; used only to migrate old prototypes
     case spatialDockMode
     case spatialDockAppMoveMode
@@ -250,7 +251,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .dynamicIslandHUDEnabled, .systemMediaVolumeHUDEnabled: return .hud
         case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
         case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
-        case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .spatialDockEnabled, .spatialDockMode, .spatialDockAppMoveMode, .spatialDockHidesNativeDock, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
+        case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .dockHoverChromeProfileLabelsEnabled, .spatialDockEnabled, .spatialDockMode, .spatialDockAppMoveMode, .spatialDockHidesNativeDock, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
         case .appInputSourceAutoSwitchEnabled, .appInputSourceShowIndicator, .appInputSourceIndicatorPosition, .appInputSourceRules, .hasSeededDefaultInputSourceRules: return .inputSource
         case .batteryKeepAwakeEnabled, .batteryLowProtectionEnabled, .batteryLowProtectionThreshold, .batteryPowerAlertsEnabled, .batteryChargeLimitEnabled, .batteryChargeLimitPercent: return .battery
         case .fileShelfTTLSeconds, .fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles, .fileShelfRemoveAfterDragOut: return .shelf
@@ -416,6 +417,7 @@ final class AppSettings {
             Keys.clipboardQuickPasteModifier.storageKey: 0,
             Keys.dockClickMinimizeEnabled.storageKey: true,
             Keys.dockHoverWindowListEnabled.storageKey: false,
+            Keys.dockHoverChromeProfileLabelsEnabled.storageKey: false,
             Keys.spatialDockEnabled.storageKey: false,
             Keys.dockClickBehavior.storageKey: DockClickBehavior.minimizeWindows.rawValue,
             Keys.dockClickFallbackToHide.storageKey: false,
@@ -1040,6 +1042,11 @@ final class AppSettings {
     var dockHoverWindowListEnabled: Bool {
         get { defaults.bool(forKey: Keys.dockHoverWindowListEnabled.storageKey) }
         set { setAndNotify(newValue, key: .dockHoverWindowListEnabled) }
+    }
+
+    var dockHoverChromeProfileLabelsEnabled: Bool {
+        get { defaults.bool(forKey: Keys.dockHoverChromeProfileLabelsEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .dockHoverChromeProfileLabelsEnabled) }
     }
 
     var dockClickBehavior: DockClickBehavior {

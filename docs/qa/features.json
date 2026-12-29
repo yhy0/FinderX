@@ -4278,9 +4278,24 @@
               "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
               "layer": "U",
               "execution": "default"
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testDetachedNativeRailRequiresBothMissingVisibilityAndMissingDestination",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockUnifiedModeTests.testNativeRailReattachmentPreservesTileAndProvesWindowServerMembership",
+              "file": "Tests/RegressionTests/SpatialDockUnifiedModeTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_UNIFIED_DOCK_NATIVE": "1"
+              }
             }
           ],
-          "gap": "真实双屏原生读取与隔离控制器列表/活动/点击路由/取消/模式恢复；仍需签名应用实机通过统一入口搬移外部临时应用及全屏边缘恢复，不以只读或注入点击冒充。 新增真实拓扑投影→全屏边缘资格判断的红绿回归，明确不提升窗口归属权限；签名运行版的真实底边悬停仍待验收。"
+          "gap": "真实双屏原生读取与隔离控制器列表/活动/点击路由/取消/模式恢复；仍需签名应用实机通过统一入口搬移外部临时应用及全屏边缘恢复，不以只读或注入点击冒充。 新增真实拓扑投影→全屏边缘资格判断的红绿回归，明确不提升窗口归属权限；签名运行版的真实底边悬停仍待验收。 另有两台真实普通屏幕的 WindowServer 窗口归属及重新附着验收；原生全屏切换的安装版复验待执行。"
         },
         "pinned_click_coalescence": {
           "target": "同一应用、同一桌面、同一进程身份的连续点击合并为一次搬移和聚焦；不同应用/桌面/进程复用立即取消旧操作；AX 窗口 ID 暂时不可读时仅在全部所属窗口明确本地的证据下激活应用",
@@ -4602,7 +4617,7 @@
           "gap": "现有系统最近项目真实文件只读验证；应用自定义原生 Dock 菜单及跨桌面窗口完整入口待验收。"
         },
         "native_context_menu_window_selection": {
-          "target": "不同应用的 AX 全窗口列表与主窗口/焦点窗口证据自动适配；右键显示窗口数量及每个窗口，悬停多窗口玻璃卡片展开；无证据和歧义状态不猜测",
+          "target": "不同应用的 AX 全窗口列表与主窗口/焦点窗口证据自动适配；右键显示窗口数量及每个窗口，悬停多窗口玻璃卡片展开；无证据和歧义状态不猜测；原生 Window 菜单和 WindowServer 唯一 ID 联合补齐 AX 遗漏（Chrome 多 Profile / 跨 Space）；一次有界失败恢复。；WindowServer 标题被权限隐藏时，直接保留原生菜单动作引用且不可拖拽。；单窗口也显示准确标题，四窗口 2×2、最多三列、两行视口滚动；Chrome 资料名用户显式开启，仅凭本地 AX 原生窗口标题匹配，临时内存证据和关闭即清除。",
           "status": "partial",
           "evidence": [
             {
@@ -4646,9 +4661,87 @@
               "env": {
                 "FINDERX_SHARED_HOVER_LIVE": "1"
               }
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testNativeWindowMenuUsesUniqueExactIdentityNotTitleOrderOrAuxiliarySurface",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testHoverPartialWindowQueryRetriesOnlyOnceAndNeverRetriesCompleteResult",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testLiveChromeWindowMenuCompletesMultiSpaceInventoryAndHover",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_DOCK_WINDOW_MENU_LIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testLiveNativeMenuSelectsExactOwnedWindowAndRejectsStaleTarget",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_SPATIAL_DOCK_ACTION_FIXTURE_PID": "<owned fixture pid>"
+              }
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testRedactedNativeWindowTitlesSupplementOnlyDistinctUnrepresentedActions",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testChromeProfileNamesRequireExactUniqueNativeTitleAndNeverReturnAccountIdentifiers",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testChromeProfileMemoryRequiresSameNativeReferenceAndCohortAndClearsOnOptOut",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SettingsChangeTests.testChromeProfileLabelsAreExplicitOptInAndDockScoped",
+              "file": "Tests/RegressionTests/SettingsChangeTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "MissingWindowMotionAcceptanceTests.testSpatialProfileCardsSingleWindowAndTwoRowOverflow",
+              "file": "Tests/RegressionTests/MissingWindowMotionAcceptanceTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testLiveSingleWindowAppShowsTitleInsteadOfRunningFallback",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_DOCK_WINDOW_MENU_LIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testLiveDisposableChromeProfileLabelsWithoutWindowServerTitles",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_CHROME_PROFILE_FIXTURE_PID": "<owned disposable Chrome pid>"
+              }
             }
           ],
-          "gap": "真实第三方应用窗口索引只读验收；隔离的原生多卡宽度、滚动到最后一项、准确命中、深浅色及统一模式 hover 入口已验证；完整签名 Dock 菜单点击跨桌面与实际原生全屏仍需验收。"
+          "gap": "真实 Chrome 四个 Space 只读索引及悬停、无标题签名诊断；已验证单窗口 WorkBuddy、资料标签结构与缓存边界；未触达的资料不猜测不主动换桌面，完整签名应用实际跨桌面选择待验收。"
         },
         "native_dock_restore_menu": {
           "target": "恢复原生 Dock 仅在 Dock 空白区右键且原生 Dock 被替代时显示；App/活动菜单不得出现全局恢复",

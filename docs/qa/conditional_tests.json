@@ -301,6 +301,11 @@
         {
           "test": "SharedDockHoverTests/testLiveOwnedSpatialHoverUsesSharedPanelAndReleases",
           "reason": "Opt-in native owned-window hover fixture"
+        },
+        {
+          "test": "SharedDockHoverTests/testLiveOwnedUnifiedHoverExpandsAllWindowCards",
+          "reason": "Opt-in native owned unified-window hover fixture",
+          "not_in_historical_skip_count": true
         }
       ]
     },
@@ -721,6 +726,11 @@
         {
           "test": "SpatialDockTests/testLiveStageManagerFixtureActivation",
           "reason": "Opt-in owned external fixture"
+        },
+        {
+          "test": "SpatialDockContextMenuTests/testLiveNativeMenuSelectsExactOwnedWindowAndRejectsStaleTarget",
+          "reason": "Opt-in owned external fixture",
+          "not_in_historical_skip_count": true
         }
       ]
     },
@@ -847,6 +857,26 @@
           "test": "SpatialDockUnifiedModeTests/testIsolatedNativeUnifiedRailsRemainStableAndRetainActivityThroughSwitch",
           "reason": "Opt-in isolated native Dock panel",
           "not_in_historical_skip_count": true
+        },
+        {
+          "test": "SpatialDockUnifiedInventoryTests/testLiveIdentityWaveDoesNotWaitForUnifiedGeometryQueue",
+          "reason": "Opt-in read-only native identity probe",
+          "not_in_historical_skip_count": true
+        },
+        {
+          "test": "SpatialDockUnifiedModeTests/testIsolatedNativeUnifiedIdentityAndPanelReuse",
+          "reason": "Opt-in isolated native Dock panel",
+          "not_in_historical_skip_count": true
+        },
+        {
+          "test": "SpatialDockUnifiedModeTests/testNativeFullscreenPanelReuseCancelsRetreatAnimation",
+          "reason": "Opt-in isolated native Dock panel",
+          "not_in_historical_skip_count": true
+        },
+        {
+          "test": "SpatialDockUnifiedModeTests/testNativeRailReattachmentPreservesTileAndProvesWindowServerMembership",
+          "reason": "Opt-in isolated native Dock panel",
+          "not_in_historical_skip_count": true
         }
       ]
     },
@@ -905,6 +935,46 @@
         {
           "test": "FeaturePerformanceBoundaryTests/testSafetyPoliciesAndStartupCommandBoundaryPerformance",
           "reason": "Opt-in isolated feature-boundary performance"
+        }
+      ]
+    },
+    "FINDERX_DOCK_WINDOW_MENU_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockContextMenuTests/testLiveWindowChoicesForRunningAppsWithoutActivatingThem",
+          "reason": "Opt-in real application AX window list; read-only",
+          "not_in_historical_skip_count": true
+        },
+        {
+          "test": "SpatialDockContextMenuTests/testLiveChromeWindowMenuCompletesMultiSpaceInventoryAndHover",
+          "reason": "Opt-in real Chrome menu read; Accessibility required",
+          "not_in_historical_skip_count": true
+        },
+        {
+          "test": "SpatialDockContextMenuTests/testLiveSingleWindowAppShowsTitleInsteadOfRunningFallback",
+          "reason": "Opt-in real single-window hover read",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
+    "FINDERX_PIN_OWN_PANEL_LIVE": {
+      "tier": "interactive_windowserver",
+      "cases": [
+        {
+          "test": "SpatialDockPinnedClickTests/testLiveOwnedPanelDoesNotBlockWindowlessClick",
+          "reason": "Opt-in nonactivating owned native panel; never activates a real user app",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
+    "FINDERX_CHROME_PROFILE_FIXTURE_PID": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockContextMenuTests/testLiveDisposableChromeProfileLabelsWithoutWindowServerTitles",
+          "reason": "Opt-in disposable Chrome profile fixture",
+          "not_in_historical_skip_count": true
         }
       ]
     }
@@ -1009,7 +1079,14 @@
     ],
     "SpatialDockContextMenuTests": [
       "No VS Code .sfl4 on this system",
-      "Recent items disabled by system settings"
+      "Recent items disabled by system settings",
+      "Chrome not running",
+      "Need two distinct native Chrome windows with accessible WindowServer metadata",
+      "Accessibility permission unavailable",
+      "Fewer than two apps exposed stable standard window IDs",
+      "WorkBuddy not running",
+      "Need actual single-window WorkBuddy state",
+      "Need two exact synthetic Chrome fixture windows"
     ],
     "SpatialDockDesktopMotionTests": [
       "Opt-in desktop transition fixture using a nonactivating panel",
@@ -1136,7 +1213,8 @@
       "No display",
       "Opt-in isolated native Dock panel",
       "Opt-in read-only real unified topology",
-      "Topology changed during every sample"
+      "Topology changed during every sample",
+      "No active ordinary Space"
     ],
     "SpatialDockWorkAreaTests": [
       "Native environment cannot hold the two disposable fixture windows at the requested frames",

@@ -33,6 +33,23 @@ final class SpatialDockUnifiedModeTests: XCTestCase {
         XCTAssertTrue(auxiliary.fullscreenDisplays.isEmpty)
     }
 
+    func testDetachedNativeRailRequiresBothMissingVisibilityAndMissingDestination() {
+        var queried: [CGWindowID] = []
+        let detached = SpatialDockWindowIndex.detachedRailWindows(
+            expected: [100:1, 101:1, 102:1, 103:1, 104:2, 105:9],
+            visible: [100], topology: [scope(1,11), scope(2,23,type:4)]) { id in
+                queried.append(id)
+                switch id {
+                case 101: return []
+                case 102: return [11]
+                case 103: return nil
+                default: XCTFail("Unexpected reverse query"); return nil
+                }
+            }
+        XCTAssertEqual(detached, [101])
+        XCTAssertEqual(Set(queried), [101,102,103])
+    }
+
     func testUnifiedFullscreenEdgeRevealUsesVerifiedTopologyWithoutExactWindowMembership() throws {
         let sample = try XCTUnwrap(SpatialDockWindowIndex.unifiedTopologyProjection(
             [scope(1,11),scope(2,23,type:4)],displays:displays,visibleWindows:[]))
@@ -234,6 +251,71 @@ final class SpatialDockUnifiedModeTests: XCTestCase {
         XCTAssertTrue(panel.panel.isVisible, "The previous retreat completion must not hide a reused surface")
         XCTAssertFalse(panel.panel.ignoresMouseEvents)
         XCTAssertEqual(panel.bar.membershipObjectID(for: 2_000_005), tile)
+    }
+
+    @MainActor
+    func testNativeRailReattachmentPreservesTileAndProvesWindowServerMembership() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_UNIFIED_DOCK_NATIVE"] == "1"
+            else { throw XCTSkip("Opt-in isolated native Dock panel") }
+        _ = NSApplication.shared
+        let screens = NSScreen.screens
+        let geometry = screens.compactMap { SpatialDockController.displayGeometry($0) }
+        let native = try XCTUnwrap(SpatialDockSpaceScope.topology(displays: geometry))
+        let ordinary = native.filter(\.isOrdinary)
+        guard !ordinary.isEmpty else { throw XCTSkip("No active ordinary Space") }
+        let entry = SpatialDockRailItem.dynamic(.init(pid: 2_000_007, windows: []), name: "Fixture")
+        var rails: [SpatialDockPanel] = []
+        defer { rails.forEach { $0.close() } }
+        func verify(_ rail: SpatialDockPanel, display: SpatialDockDesktopScope) throws {
+            let id = try XCTUnwrap(rail.ordinaryNativeWindowID)
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String:Any]] ?? []
+                let visible = onScreen.contains { $0[kCGWindowNumber as String] as? CGWindowID == id }
+                let spaces = SpatialDockSpaceScope.spaces(for: [id])
+                if visible && spaces?.contains(display.currentID) == true,
+                   let spaces, Set(display.ordinaryIDs).isSubset(of: spaces) {
+                    print("DOCK_NATIVE_MEMBERSHIP display=\(rail.displayID) id=\(id) ordinarySpaces=\(display.ordinaryIDs.count) attached=true")
+                    return
+                }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTFail("WindowServer does not present ordinary rail on its current Space: \(rail.displayID)")
+        }
+        for display in ordinary {
+            let screen = try XCTUnwrap(screens.first { SpatialDockController.displayID($0) == display.display })
+            let rail = SpatialDockPanel(displayID: display.display)
+            rails.append(rail)
+            rail.renderRail([entry], media: nil, on: screen, availableFrame: screen.frame, icon: { _ in nil })
+            try verify(rail, display: display)
+            let tile = try XCTUnwrap(rail.bar.membershipObjectID(for: 2_000_007))
+            let old = try XCTUnwrap(rail.ordinaryNativeWindowID)
+            rail.parkForReuse(animated: false)
+            rail.renewNativeSurface()
+            rail.renderRail([entry], media: nil, on: screen, availableFrame: screen.frame, icon: { _ in nil })
+            rail.setScopeInteractionEnabled(true)
+            let renewed = try XCTUnwrap(rail.ordinaryNativeWindowID)
+            XCTAssertNotEqual(renewed, old)
+            XCTAssertEqual(rail.bar.membershipObjectID(for: 2_000_007), tile)
+            try verify(rail, display: display)
+            XCTAssertFalse(rail.repairDetachedOrdinaryRail([old], now: 100))
+            XCTAssertTrue(rail.repairDetachedOrdinaryRail([renewed], now: 100))
+            let repaired = try XCTUnwrap(rail.ordinaryNativeWindowID)
+            XCTAssertNotEqual(repaired, renewed)
+            XCTAssertFalse(rail.repairDetachedOrdinaryRail([repaired], now: 101))
+            XCTAssertEqual(rail.bar.membershipObjectID(for: 2_000_007), tile)
+            XCTAssertFalse(rail.panel.ignoresMouseEvents)
+            try verify(rail, display: display)
+            rail.setFullscreenReveal(true)
+            rail.renderRail([entry], media: nil, on: screen, availableFrame: screen.frame, icon: { _ in nil }, present: false)
+            rail.setFullscreenReveal(false)
+            rail.renderRail([entry], media: nil, on: screen, availableFrame: screen.frame, icon: { _ in nil })
+            try verify(rail, display: display)
+            XCTAssertEqual(rail.bar.membershipObjectID(for: 2_000_007), tile)
+        }
+        for rail in rails {
+            try verify(rail, display: try XCTUnwrap(ordinary.first { $0.display == rail.displayID }))
+        }
     }
 
     @MainActor

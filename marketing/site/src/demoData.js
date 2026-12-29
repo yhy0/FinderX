@@ -23,7 +23,7 @@ export const initialFiles = [
   {id:'references',parent:'studio',name:'References',type:'folder'},
   {id:'drafts',parent:'delivery',name:'Drafts',type:'folder'},
   {id:'trash',parent:'home',name:'Trash',type:'folder'},
-  {id:'readme',parent:'studio',name:'README.md',type:'md',bytes:2480,modified:'Today 09:41',content:'# Finder X\n\n> 当前版本：**v0.7.1** · GPL-3.0 开源 · macOS 13+\n> 纯原生 macOS 多分区文件管理器、系统状态与空间清理、AI Agent 管理、剪贴板历史及桌面小组件工具（Swift + AppKit + QuickLookUI + SQLite3 + libarchive + IOKit），支持液态玻璃与深浅色主题切换。\n\n## 安装与使用\n\n- 前往 GitHub Releases 下载最新版 DMG（Apple Silicon / Intel），将 `Finder X.app` 放入「应用程序」。\n- 支持在预览窗口左上角一键切换 **预览 / 源码**，按 `←` `→` 连续切换同目录文件。\n\n```bash\nbrew tap yhy0/finderx https://github.com/yhy0/FinderX\nbrew install --cask yhy0/finderx/finder-x\n```'},
+  {id:'readme',parent:'studio',name:'README.md',type:'md',bytes:2480,modified:'Today 09:41',content:'# Finder X\n\n> 当前版本：**v0.7.2** · GPL-3.0 开源 · macOS 13+\n> 纯原生 macOS 多分区文件管理器、系统状态与空间清理、AI Agent 管理、剪贴板历史及桌面小组件工具（Swift + AppKit + QuickLookUI + SQLite3 + libarchive + IOKit），支持液态玻璃与深浅色主题切换。\n\n## 安装与使用\n\n- 前往 GitHub Releases 下载最新版 DMG（Apple Silicon / Intel），将 `Finder X.app` 放入「应用程序」。\n- 支持在预览窗口左上角一键切换 **预览 / 源码**，按 `←` `→` 连续切换同目录文件。\n\n```bash\nbrew tap yhy0/finderx https://github.com/yhy0/FinderX\nbrew install --cask yhy0/finderx/finder-x\n```'},
   {id:'roadmap',parent:'studio',name:'Project roadmap.md',type:'md',bytes:8310,modified:'Today 09:22',content:'# Project roadmap\n\nDecember · Review the desktop experience.\n\n1. File workspace\n2. Quick Look and search\n3. Ship a clean release.'},
   {id:'brand',parent:'studio',name:'Brand guidelines.pdf',type:'pdf',bytes:2410000,modified:'Yesterday',content:'Finder X · Design system\n\nBlue is used for active selection. Secondary text is quiet, and controls follow the native Mac hierarchy.'},
   {id:'hero',parent:'studio',name:'Hero concept.png',type:'image',bytes:4800000,modified:'Yesterday',visual:'mountain'},
@@ -33,8 +33,8 @@ export const initialFiles = [
   {id:'preview-html',parent:'design',name:'Landing.html',type:'html',bytes:4820,modified:'Today 10:15',content:'<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n  <meta charset="utf-8" />\n  <title>Finder X Preview</title>\n</head>\n<body>\n  <article class="card">\n    <span class="badge">Safe Preview · Scripts Blocked</span>\n    <h1>Finder X Liquid Glass</h1>\n    <p>离线安全渲染 HTML，支持一键切换源码视图。</p>\n  </article>\n</body>\n</html>'},
   {id:'poster',parent:'design',name:'Poster.png',type:'image',bytes:1200000,visual:'ocean',modified:'Today'},
   {id:'wall',parent:'references',name:'Alpine reference.jpg',type:'image',bytes:6800000,visual:'mountain',modified:'Dec 20'},
-  {id:'delivery-note',parent:'delivery',name:'Release notes.md',type:'md',bytes:4200,modified:'Today 10:03',content:'# Release notes · v0.7.1\n\n- 新增 Markdown / HTML / 脚本空格增强预览\n- 支持 `←` / `→` 同目录连续切换预览\n- 支持 `libarchive` 免解压查看压缩包目录'},
-  {id:'release-script',parent:'delivery',name:'release.sh',type:'script',bytes:1940,modified:'Today 09:58',content:'#!/usr/bin/env bash\nset -euo pipefail\n\n# Build Universal macOS binary\nAPP_VERSION="0.7.1"\necho "Building Finder X ${APP_VERSION}..."\nswift build -c release --arch arm64 --arch x86_64\ncodesign --deep --force --options runtime "Finder X.app"'},
+  {id:'delivery-note',parent:'delivery',name:'Release notes.md',type:'md',bytes:4200,modified:'Today 10:03',content:'# Release notes · v0.7.2\n\n- 优化 Dock 跨桌面切换和窗口选择\n- 改进路径栏导航、分区调整与液态玻璃布局\n- 强化文件操作、离席保护和性能回归'},
+  {id:'release-script',parent:'delivery',name:'release.sh',type:'script',bytes:1940,modified:'Today 09:58',content:'#!/usr/bin/env bash\nset -euo pipefail\n\n# Build Universal macOS binary\nAPP_VERSION="0.7.2"\necho "Building Finder X ${APP_VERSION}..."\nswift build -c release --arch arm64 --arch x86_64\ncodesign --deep --force --options runtime "Finder X.app"'},
   {id:'mock',parent:'delivery',name:'Preview.png',type:'image',bytes:3410000,modified:'Yesterday',visual:'ocean'},
   {id:'zip',parent:'delivery',name:'Review package.zip',type:'archive',bytes:18200000,modified:'Dec 24',entries:[
     {name:'Finder X.app/',size:'14.8 MB',kind:'dir'},
@@ -64,7 +64,7 @@ export const diffInitial = [
   {id:'a',name:'Assets.json',left:'21 B',right:'43 B',state:'changed',leftText:'{"version":1}',rightText:'{"version":2}'},
   {id:'b',name:'README.md',left:'2.2 KB',right:'2.4 KB',state:'changed',leftText:'# Finder X\nOld description',rightText:'# Finder X\nNew description'},
   {id:'c',name:'Theme.swift',left:'12.5 KB',right:'12.5 KB',state:'same'},
-  {id:'d',name:'Release notes.md',left:'4.2 KB',right:'4.8 KB',state:'changed',leftText:'0.7.0',rightText:'0.7.1'},
+  {id:'d',name:'Release notes.md',left:'4.2 KB',right:'4.8 KB',state:'changed',leftText:'0.7.1',rightText:'0.7.2'},
   {id:'e',name:'App.swift',left:'8.5 KB',right:null,state:'left'},
   {id:'f',name:'Launch manifest.md',left:null,right:'3.2 KB',state:'right'}
 ];

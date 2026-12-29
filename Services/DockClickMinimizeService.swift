@@ -954,7 +954,8 @@ final class DockClickMinimizeService {
         let s = AppSettings.shared
         let permitted = PermissionManager.isGranted(.accessibility)
         let excluded = Set(s.dockClickExcludedApps.compactMap { $0.bundleIdentifier?.lowercased() })
-        DockHoverWindowListService.shared.configure(enabled: permitted && s.dockHoverWindowListEnabled, excluded: excluded)
+        DockHoverWindowListService.shared.configure(enabled: permitted && s.dockHoverWindowListEnabled, excluded: excluded,
+            showChromeProfiles: s.dockHoverChromeProfileLabelsEnabled)
         guard s.dockClickMinimizeEnabled, permitted else { stopClick(); return }
         worker.configure(DockClickPolicyConfig(isEnabled: true, behavior: s.dockClickBehavior,
             fallbackToHideWhenUnminimizable: s.dockClickFallbackToHide,

@@ -65,7 +65,7 @@ function Pane({pane,index,active,files,fileTags,t,selected,onActivate,onSelect,o
     <div className={'pane-scroll '+(pane.view==='grid'?'grid-mode':'')}>
       {pane.view==='list'&&<div className="file-columns"><button onClick={()=>sortBy('name')}>{t('名称','Name')}{sort.k==='name'&&<ChevronDown size={11} style={{transform:sort.asc?'rotate(180deg)':''}}/>}</button><button onClick={()=>sortBy('modified')}>{t('修改日期','Date modified')}</button><button onClick={()=>sortBy('size')}>{t('大小','Size')}</button><button onClick={()=>sortBy('type')}>{t('种类','Kind')}</button></div>}
       <div className={pane.view==='grid'?'file-grid':'file-list'} role="listbox" aria-label={parents.at(-1)?.name}>
-      {rows.map(f=><div key={f.id} role="option" tabIndex={0} aria-selected={selected===f.id&&active} aria-label={f.name} data-file-row={f.id} draggable onDragStart={e=>{e.dataTransfer.setData(dragType,f.id);e.dataTransfer.effectAllowed='move';onSelect(index,f.id)}} className={'file-row '+(selected===f.id&&active?'selected':'')} onClick={()=>onSelect(index,f.id)} onDoubleClick={()=>onOpen(index,f)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();onOpen(index,f)}}} onContextMenu={e=>{e.preventDefault();onSelect(index,f.id);onContext(f,e)}} onDragOver={f.type==='folder'?e=>{e.preventDefault();e.stopPropagation();e.currentTarget.classList.add('folder-drop')}:undefined} onDragLeave={e=>e.currentTarget.classList.remove('folder-drop')} onDrop={f.type==='folder'?e=>{e.preventDefault();e.stopPropagation();e.currentTarget.classList.remove('folder-drop');const id=e.dataTransfer.getData(dragType);if(id)onMove(id,f.id)}:undefined}>
+      {rows.map(f=><div key={f.id} role="option" tabIndex={0} aria-selected={selected===f.id&&active} aria-label={f.name} data-file-row={f.id} draggable onPointerDown={e=>{if(e.button===0&&e.isPrimary!==false)pointerFileDrag={id:f.id,x:e.clientX,y:e.clientY}}} onDragStart={e=>{e.dataTransfer.setData(dragType,f.id);e.dataTransfer.effectAllowed='move';onSelect(index,f.id)}} className={'file-row '+(selected===f.id&&active?'selected':'')} onClick={()=>onSelect(index,f.id)} onDoubleClick={()=>onOpen(index,f)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();onOpen(index,f)}}} onContextMenu={e=>{e.preventDefault();onSelect(index,f.id);onContext(f,e)}} onDragOver={f.type==='folder'?e=>{e.preventDefault();e.stopPropagation();e.currentTarget.classList.add('folder-drop')}:undefined} onDragLeave={e=>e.currentTarget.classList.remove('folder-drop')} onDrop={f.type==='folder'?e=>{e.preventDefault();e.stopPropagation();e.currentTarget.classList.remove('folder-drop');const id=e.dataTransfer.getData(dragType);if(id)onMove(id,f.id)}:undefined}>
         <span className="file-name">
           {pane.view==='list'&&f.type==='folder'&&<button className="folder-disclosure" aria-label={t('打开 ','Open ')+f.name} onClick={e=>{e.stopPropagation();onOpen(index,f)}}><ChevronRight size={12}/></button>}
           {pane.view==='list'&&f.type!=='folder'&&<span className="file-disclosure-spacer" aria-hidden="true"/>}
@@ -227,10 +227,13 @@ function QuickLook({file,files,t,onClose,onLocate,onSelectFile,onNotify}){
   const primaryLabel=file.type==='html'?t('网页','Web'):t('预览','Preview')
   const formatText=file.type==='md'?'Markdown':file.type==='html'?'HTML':setType(file,t)
   useEffect(()=>{
+    // React runs this effect while the Space keydown that opened the preview is
+    // still travelling up to window, so ignore any keydown older than the mount.
+    const mountedAt=performance.now()
     const onKey=e=>{
       if(e.key==='ArrowLeft'){e.preventDefault();step(-1)}
       else if(e.key==='ArrowRight'){e.preventDefault();step(1)}
-      else if(e.code==='Space'){e.preventDefault();onClose()}
+      else if(e.code==='Space'){if(e.timeStamp<=mountedAt||e.repeat)return;e.preventDefault();onClose()}
     }
     window.addEventListener('keydown',onKey)
     return()=>window.removeEventListener('keydown',onKey)
@@ -257,6 +260,9 @@ function QuickLook({file,files,t,onClose,onLocate,onSelectFile,onNotify}){
     <div className="quicklook-footer"><span>{formatSize(treeSize(files,file.id))} · {file.modified||'—'}</span><span>{canStep?t('← → 切换同目录文件 · Space / Esc 关闭','← → Switch sibling · Space / Esc close'):t('Space / Esc 关闭','Space / Esc close')}</span></div>
   </section></div>
 }
+// Fallback for drops where the browser never starts a native HTML5 drag
+// (for example when the page scrolls while the button is held).
+let pointerFileDrag=null
 function Shelf({items,files,t,onDropFile,onPin,onRemove,onClear,onClose,paused,setPaused}){
  const [remaining,setRemaining]=useState(300)
  useEffect(()=>{if(paused||!items.some(i=>!i.pinned))return;const timer=setInterval(()=>setRemaining(x=>Math.max(0,x-1)),1000);return()=>clearInterval(timer)},[paused,items])
@@ -264,7 +270,7 @@ function Shelf({items,files,t,onDropFile,onPin,onRemove,onClear,onClose,paused,s
  const drop=e=>{e.preventDefault();const id=e.dataTransfer.getData(dragType);if(id){onDropFile(id);setRemaining(300)}}
  return <GlassCard surface="liquid" tint={.37} blur={9} optics={glassRim} className="rounded-xl shelf-panel glass-dialog" data-testid="shelf" aria-label={t('暂存架','File Shelf')} onDragOver={e=>e.preventDefault()} onDrop={drop}>
  <div className="dialog-head"><Archive size={17}/><strong>{t('暂存架','File Shelf')}</strong><span className="grow"/><button className="native-btn tiny" onClick={()=>setPaused(x=>!x)}>{paused?<Play size={13}/>:<Pause size={13}/>} {paused?t('继续','Resume'):Math.floor(remaining/60)+':'+String(remaining%60).padStart(2,'0')}</button><IconButton icon={X} label={t('关闭暂存架','Close shelf')} onClick={onClose}/></div>
- <div className="shelf-grid">{items.map(it=>{const f=files.find(x=>x.id===it.id);if(!f)return null;return <div className="shelf-item" key={it.id} draggable onDragStart={e=>e.dataTransfer.setData(dragType,it.id)}><div className="shelf-thumb">{f.visual?<Artwork variant={f.visual}/>:<FileGlyph file={f} large/>}<IconButton icon={Pin} active={it.pinned} label={it.pinned?t('取消固定','Unpin'):t('固定','Pin')} onClick={()=>onPin(it.id)}/></div><span>{f.name}</span><button className="text-btn" onClick={()=>onRemove(it.id)}>{t('移出','Remove')}</button></div>})}<div className="shelf-drop"><Plus size={22}/><span>{t('拖入文件','Drop files here')}</span></div></div>
+ <div className="shelf-grid">{items.map(it=>{const f=files.find(x=>x.id===it.id);if(!f)return null;return <div className="shelf-item" key={it.id} draggable onDragStart={e=>e.dataTransfer.setData(dragType,it.id)}><div className="shelf-thumb">{f.visual?<Artwork variant={f.visual}/>:<FileGlyph file={f} large/>}<IconButton icon={Pin} active={it.pinned} label={it.pinned?t('取消固定','Unpin'):t('固定','Pin')} onClick={()=>onPin(it.id)}/></div><span>{f.name}</span><button className="text-btn" onClick={()=>onRemove(it.id)}>{t('移出','Remove')}</button></div>})}<div className="shelf-drop" onPointerUp={e=>{const d=pointerFileDrag;pointerFileDrag=null;if(d&&Math.hypot(e.clientX-d.x,e.clientY-d.y)>6){onDropFile(d.id);setRemaining(300)}}}><Plus size={22}/><span>{t('拖入文件','Drop files here')}</span></div></div>
  <div className="shelf-footer"><span>{items.length} {t('项 · 原文件保留','items · originals kept')}</span><button className="native-btn" onClick={onClear}>{t('清空未固定','Clear unpinned')}</button></div></GlassCard>
 }
 function ClipboardDrawer({t,items,onClose,onReuse,onStar,stars}){
@@ -586,7 +592,7 @@ export default function Demo({language,feature,setFeature,theme,setTheme}){
   if(e.altKey&&e.code==='Space'){e.preventDefault();setFeature('spotlight');return}
   if(e.altKey&&e.shiftKey&&e.code==='KeyS'){e.preventDefault();setFeature('shelf');return}
   if((e.metaKey||e.ctrlKey)&&e.shiftKey&&e.code==='KeyV'){e.preventDefault();setFeature('clipboard');return}
-  if(e.target instanceof HTMLElement&&['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))return
+  if(e.target instanceof HTMLElement&&(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||e.target.isContentEditable))return
   if((e.metaKey||e.ctrlKey)&&e.code==='KeyZ'){e.preventDefault();undo()}
   if((e.metaKey||e.ctrlKey)&&e.altKey&&e.code==='KeyC'&&selectedFile){e.preventDefault();copyPath(selectedFile);return}
   if((e.metaKey||e.ctrlKey)&&e.code==='KeyC'){e.preventDefault();copyFile()}

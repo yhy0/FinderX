@@ -193,12 +193,36 @@ final class MissingWindowMotionAcceptanceTests: XCTestCase {
         let preferred = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: 3, available: CGSize(width: 800, height: 600)))
         XCTAssertEqual(preferred.columns, 3)
         XCTAssertFalse(preferred.needsScroll)
+        let narrowPair = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: 2, available: CGSize(width: 300, height: 150), preferredCardWidth: 164))
+        XCTAssertEqual(narrowPair.columns, 2)
+        XCTAssertFalse(narrowPair.needsScroll)
         let dense = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: 22, available: CGSize(width: 370, height: 300)))
         XCTAssertEqual(dense.columns, 2)
         XCTAssertTrue(dense.needsScroll)
         XCTAssertLessThanOrEqual(dense.width, 370)
         XCTAssertLessThanOrEqual(dense.height, 300)
-        XCTAssertNil(DockHoverLayout.cardMetrics(rowCount: 1, available: CGSize(width: 800, height: 600)))
+        let single = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: 1, available: CGSize(width: 800, height: 600)))
+        XCTAssertEqual(single.columns, 1)
+        XCTAssertFalse(single.needsScroll)
+        XCTAssertNil(DockHoverLayout.cardMetrics(rowCount: 0, available: CGSize(width: 800, height: 600)))
+        let four = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: 4, available: CGSize(width: 800, height: 600)))
+        XCTAssertEqual(four.columns, 2, "Prefer a balanced 2×2 grid")
+        let five = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: 5, available: CGSize(width: 800, height: 600)))
+        XCTAssertEqual(five.columns, 3)
+        XCTAssertFalse(five.needsScroll)
+        for width: CGFloat in [150, 176, 286, 300, 370, 430, 800] {
+            for height: CGFloat in [96, 110, 158, 300] {
+                for count in [2,3,4,20,64] {
+                    let layout = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: count,
+                        available: CGSize(width: width, height: height), preferredCardWidth: 164))
+                    XCTAssertLessThanOrEqual(layout.width, width)
+                    XCTAssertLessThanOrEqual(layout.height, height)
+                    XCTAssertGreaterThanOrEqual(layout.cardWidth, 128)
+                    XCTAssertGreaterThanOrEqual(layout.viewportHeight, layout.cardHeight)
+                    XCTAssertLessThanOrEqual(layout.columns, min(count,3))
+                }
+            }
+        }
         var selected: [String] = []
         let panel = try XCTUnwrap(hover.renderCancellationFixture(anchor: target, screen: screen, count: 20,
             spatialCards: true, onChooseTitle: { selected.append($0) }))
@@ -214,8 +238,19 @@ final class MissingWindowMotionAcceptanceTests: XCTestCase {
             let accessible = try XCTUnwrap(NSAccessibility.unignoredDescendant(of: row) as? NSAccessibilityProtocol)
             XCTAssertEqual(accessible.accessibilityRole(), .button)
             XCTAssertTrue((accessible.accessibilityLabel() ?? "").contains("Fixture window \(index)"))
-            XCTAssertGreaterThanOrEqual(row.frame.width, 136)
-            XCTAssertEqual(row.frame.height, 96)
+            XCTAssertGreaterThanOrEqual(row.frame.width, 128)
+            XCTAssertLessThanOrEqual(row.frame.width, 164)
+            XCTAssertEqual(row.frame.height, 54)
+            let titleLabels = row.subviews.compactMap { $0 as? NSTextField }
+            XCTAssertEqual(titleLabels.count, 1, "No repeated status subtitle or placeholder")
+            for label in titleLabels {
+                XCTAssertTrue(row.bounds.contains(label.frame))
+                XCTAssertGreaterThanOrEqual(label.frame.minX, 10)
+                XCTAssertEqual(label.font?.pointSize, LiquidGlassTokens.FontSize.body)
+                let marks = row.subviews.compactMap { $0 as? NSImageView }
+                XCTAssertLessThanOrEqual(marks.count, 1)
+                XCTAssertTrue(marks.allSatisfy { row.bounds.contains($0.frame) && !$0.frame.intersects(label.frame) })
+            }
             XCTAssertTrue(row.hitTest(CGPoint(x: row.frame.midX, y: row.frame.midY)) === row)
         }
         let scroll = try XCTUnwrap(descendants(content).compactMap { $0 as? NSScrollView }.first)
@@ -233,24 +268,144 @@ final class MissingWindowMotionAcceptanceTests: XCTestCase {
     }
 
     @MainActor
+    func testSpatialProfileCardsSingleWindowAndTwoRowOverflow() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let hover = DockHoverWindowListService(pointerLocation: { .zero }, installEventMonitors: false)
+        defer { hover.stop() }
+        let target = anchor(on: screen)
+        func descendants(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(descendants) }
+        var selected: [String] = []
+        let single = try XCTUnwrap(hover.renderCancellationFixture(anchor: target, screen: screen, count: 1,
+            spatialCards: true, titles: ["WorkBuddy fixture"], onChooseTitle: { selected.append($0) }))
+        let singleButtons = descendants(try XCTUnwrap(single.contentView)).compactMap { $0 as? NSButton }
+        XCTAssertEqual(singleButtons.count, 1)
+        XCTAssertEqual(singleButtons[0].title, "WorkBuddy fixture")
+        singleButtons[0].performClick(nil)
+        XCTAssertEqual(selected, ["WorkBuddy fixture"])
+
+        for width: CGFloat in [150, 176, 286, 300, 370, 430, 800] {
+            for height: CGFloat in [110, 158, 186, 300] {
+                for count in [1, 2, 4, 5, 7, 64] {
+                    let m = try XCTUnwrap(DockHoverLayout.cardMetrics(rowCount: count,
+                        available: CGSize(width:width,height:height), preferredCardWidth:164, showsProfiles:true))
+                    XCTAssertLessThanOrEqual(m.columns, 3)
+                    XCTAssertLessThanOrEqual(m.width, width)
+                    XCTAssertLessThanOrEqual(m.height, height)
+                    XCTAssertEqual(m.cardHeight, 68)
+                    XCTAssertLessThanOrEqual(m.viewportHeight, 144)
+                }
+            }
+        }
+        let names: [String?] = ["工作","个人",nil,"一个很长的资料名称用于窄屏省略测试",nil,"研究","个人","工作"]
+        let titles = (0..<names.count).map { "Fixture window \($0) with a longer document name" }
+        let panel = try XCTUnwrap(hover.renderCancellationFixture(anchor: target, screen: screen, count:names.count,
+            spatialCards:true,titles:titles,appName:"Google Chrome",profileNames:names,onChooseTitle:{ selected.append($0) }))
+        let root = try XCTUnwrap(panel.contentView)
+        root.layoutSubtreeIfNeeded()
+        let buttons = descendants(root).compactMap { $0 as? NSButton }
+        XCTAssertEqual(buttons.count,names.count)
+        let xPositions = Set(buttons.map { $0.frame.minX })
+        XCTAssertLessThanOrEqual(xPositions.count,3)
+        let scroll = try XCTUnwrap(descendants(root).compactMap { $0 as? NSScrollView }.first)
+        XCTAssertTrue(scroll.hasVerticalScroller)
+        for (button,name) in zip(buttons,names) {
+            let labels = button.subviews.compactMap { $0 as? NSTextField }
+            let profile = labels.first { $0.identifier?.rawValue == "dockHover.profileName" }
+            XCTAssertEqual(profile?.stringValue,name)
+            XCTAssertEqual(button.frame.height,68)
+            XCTAssertTrue(labels.allSatisfy { button.bounds.contains($0.frame) })
+            if let profile, let title = labels.first(where: { $0 !== profile }) {
+                let gap = button.isFlipped ? profile.frame.minY-title.frame.maxY : title.frame.minY-profile.frame.maxY
+                XCTAssertGreaterThanOrEqual(gap,3)
+                XCTAssertEqual(profile.font?.pointSize,LiquidGlassTokens.FontSize.secondary)
+                XCTAssertTrue((button.accessibilityLabel() ?? "").contains(profile.stringValue))
+            }
+        }
+        let last = try XCTUnwrap(buttons.last)
+        scroll.contentView.scroll(to:CGPoint(x:0,y:last.frame.maxY-scroll.contentView.bounds.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        XCTAssertTrue(scroll.contentView.bounds.intersects(last.frame))
+        last.performClick(nil)
+        XCTAssertEqual(selected.last,titles.last)
+    }
+
+    @MainActor
     func testSpatialMultiWindowCardAppearanceFixture() throws {
         _ = NSApplication.shared
         let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
         let hover = DockHoverWindowListService(pointerLocation: { .zero }, installEventMonitors: false)
         defer { hover.stop() }
-        let panel = try XCTUnwrap(hover.renderCancellationFixture(anchor: anchor(on: screen), screen: screen, count: 3, spatialCards: true))
-        let root = try XCTUnwrap(panel.contentView)
-        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-            panel.appearance = NSAppearance(named: appearance)
-            root.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.24))
-            let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
-            root.cacheDisplay(in: root.bounds, to: rep)
-            if let directory = ProcessInfo.processInfo.environment["FINDERX_WINDOW_CARD_FIXTURE_OUTPUT"] {
-                try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-                    .write(to: URL(fileURLWithPath: directory).appendingPathComponent("window-cards-\(name).png"))
+        let captureDirectory = ProcessInfo.processInfo.environment["FINDERX_WINDOW_CARD_FIXTURE_OUTPUT"]
+        // Only the named application icon is borrowed for the optional
+        // visual fixture; titles and selection are synthetic, and no AX
+        // lookup/activation is performed.
+        let iconPID = captureDirectory == nil ? getpid() :
+            NSWorkspace.shared.runningApplications.first { $0.localizedName == "Winc" }?.processIdentifier ?? getpid()
+        for (caseName, titles, minimized) in [
+            ("pair", ["FinderX", "WeDetect-AI"], Set<Int>()),
+            ("long", ["一个很长的 FinderX 工作区名称与中英文混合标题", "Window with a much longer project title", "Downloads"], Set([1])),
+            ("profiles", ["产品设计工作台", "Google Calendar", "API 文档 · 版本更新", "个人阅读列表"], Set<Int>())
+        ] {
+            let profiles: [String?]? = caseName == "profiles" ? ["工作","个人","工作","个人"] : nil
+            let casePID = caseName == "profiles" && captureDirectory != nil
+                ? NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first?.processIdentifier ?? iconPID : iconPID
+            let panel = try XCTUnwrap(hover.renderCancellationFixture(anchor: anchor(on: screen), screen: screen,
+                count: titles.count, spatialCards: true, titles: titles, appName: profiles == nil ? "Winc" : "Google Chrome",
+                minimizedIndices: minimized, appPID: casePID, profileNames: profiles))
+            let root = try XCTUnwrap(panel.contentView)
+            for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua),
+                                      ("high-light", .accessibilityHighContrastAqua), ("high-dark", .accessibilityHighContrastDarkAqua)] {
+                panel.appearance = NSAppearance(named: appearance)
+                root.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.24))
+                let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+                root.cacheDisplay(in: root.bounds, to: rep)
+                if let directory = captureDirectory {
+                    try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                        .write(to: URL(fileURLWithPath: directory).appendingPathComponent("window-cards-\(caseName)-\(name).png"))
+                    if caseName == "pair" || caseName == "profiles", name == "light" || name == "dark" {
+                        // Controlled backdrop covers only the fixture bounds.
+                        // Capture only our fixture window, not user content.
+                        let underlay = NSPanel(contentRect: panel.frame.insetBy(dx: -12, dy: -12),
+                            styleMask: [.borderless,.nonactivatingPanel], backing: .buffered, defer: false)
+                        underlay.isReleasedWhenClosed = false
+                        underlay.ignoresMouseEvents = true
+                        underlay.collectionBehavior = [.canJoinAllSpaces,.stationary]
+                        underlay.level = NSWindow.Level(rawValue: panel.level.rawValue - 1)
+                        underlay.backgroundColor = NSColor(srgbRed: 0.25, green: 0.36, blue: 0.49, alpha: 1)
+                        let art = NSView(frame: underlay.contentView?.bounds ?? .zero)
+                        art.wantsLayer = true
+                        let gradient = CAGradientLayer()
+                        gradient.frame = art.bounds
+                        gradient.colors = [NSColor(srgbRed: 0.42, green: 0.56, blue: 0.66, alpha: 1).cgColor,
+                                           NSColor(srgbRed: 0.12, green: 0.22, blue: 0.38, alpha: 1).cgColor]
+                        gradient.startPoint = CGPoint(x: 0, y: 0.5); gradient.endPoint = CGPoint(x: 1, y: 0.5)
+                        art.layer?.addSublayer(gradient); underlay.contentView = art
+                        underlay.orderFrontRegardless(); panel.orderFrontRegardless()
+                        defer { underlay.orderOut(nil); underlay.close() }
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+                        let capture = Process()
+                        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                        let crop = caseName == "profiles" ? panel.frame : panel.frame.insetBy(dx: -6, dy: -6)
+                        let primaryTop = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
+                        let region = "\(Int(crop.minX)),\(Int(primaryTop-crop.maxY)),\(Int(crop.width)),\(Int(crop.height))"
+                        // The exact crop lies inside the opaque controlled
+                        // underlay, so the real optical material is captured
+                        // without exposing other desktop content.
+                        capture.arguments = ["-x","-R",region,
+                            URL(fileURLWithPath: directory).appendingPathComponent("window-cards-\(caseName)-\(name)-native.png").path]
+                        try capture.run(); capture.waitUntilExit()
+                        print("WINDOW_CARD_NATIVE_CAPTURE \(name) status=\(capture.terminationStatus)")
+                    }
+                }
+                XCTAssertEqual(root.bounds.height, profiles == nil ? 96 : 186, accuracy: 1)
+                if caseName == "pair" {
+                    XCTAssertLessThanOrEqual(root.bounds.width, 318)
+                    XCTAssertGreaterThanOrEqual(root.bounds.width, 286)
+                } else { XCTAssertLessThanOrEqual(root.bounds.width, 530) }
+                print("WINDOW_CARD_LAYOUT \(caseName) \(name) \(root.bounds.size)")
             }
-            XCTAssertGreaterThan(root.bounds.width, 400)
         }
     }
 

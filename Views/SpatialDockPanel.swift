@@ -1742,7 +1742,7 @@ private final class SpatialDockPanelHost:NSView {
 @MainActor
 final class SpatialDockPanel {
     let displayID: CGDirectDisplayID
-    let panel: NSPanel
+    private(set) var panel: NSPanel
     let bar: SpatialDockBarView
     static let shadowPadding:CGFloat=12
     private var lastFrame: CGRect = .zero
@@ -1764,9 +1764,10 @@ final class SpatialDockPanel {
     private var edgeMotionGeneration = 0
     private var edgeMotionActive = false
 
-    init(displayID: CGDirectDisplayID) {
-        self.displayID = displayID
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 180, height: SpatialDockMagnification.baseHeight),
+    private var lastNativeRepairAt: TimeInterval = -.infinity
+
+    private static func makeNativePanel(frame: CGRect, fullscreen: Bool) -> NSPanel {
+        let panel = NSPanel(contentRect: frame,
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -1774,15 +1775,25 @@ final class SpatialDockPanel {
         // producing the hard jagged outline. Keep it disabled permanently;
         // a path-based shadow on just the glass pill supplies the elevation.
         panel.hasShadow = false
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        panel.level = fullscreen ? .statusBar : .floating
+        panel.collectionBehavior = fullscreen
+            ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            : [.canJoinAllSpaces, .stationary, .ignoresCycle]
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         panel.isReleasedWhenClosed = false
         panel.acceptsMouseMovedEvents = true
         panel.animationBehavior = .none
+        return panel
+    }
+
+    init(displayID: CGDirectDisplayID, fullscreen: Bool = false) {
+        self.displayID = displayID
+        isFullscreenReveal = fullscreen
+        panel = Self.makeNativePanel(frame: NSRect(x: 0, y: 0, width: 180, height: SpatialDockMagnification.baseHeight), fullscreen: fullscreen)
         bar = SpatialDockBarView(frame: panel.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 180, height: SpatialDockMagnification.baseHeight))
         panel.contentView = SpatialDockPanelHost(bar:bar,padding:Self.shadowPadding)
+        bar.setFullscreenLayout(fullscreen)
         bar.magnificationChanged = { [weak self] in self?.updateFrame() }
     }
 
@@ -1998,11 +2009,50 @@ final class SpatialDockPanel {
         if panel.isVisible { hideForEdgeRetreat(animated: false) }
         isFullscreenReveal = enabled
         bar.setFullscreenLayout(enabled)
-        panel.level = enabled ? .statusBar : .floating
-        panel.collectionBehavior = enabled
-            ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            : [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        // Changing the collection behavior of an already-used native
+        // window is not equivalent to a fresh All-Spaces attachment.
+        renewNativeSurface()
+    }
+
+    /// Retain the expensive glass/bar/tile hierarchy, but not a WindowServer
+    /// surface that was parked during a native Space transition. AppKit can
+    /// report isVisible even when that window belongs to no Space at all.
+    func renewNativeSurface() {
+        edgeMotionGeneration &+= 1; edgeMotionActive = false
+        nativeDockMotionGeneration &+= 1; nativeDockMotionActive = false
+        membershipMotionWork?.cancel(); membershipMotionWork = nil; membershipMotionActive = false
+        shrinkWork?.cancel(); shrinkWork = nil
+        let old = panel
+        let host = old.contentView
+        old.orderOut(nil)
+        old.contentView = nil
+        old.close()
+        panel = Self.makeNativePanel(frame: lastFrame.width > 0 ? lastFrame : old.frame, fullscreen: isFullscreenReveal)
+        panel.contentView = host
+        panel.alphaValue = 1
+        edgeHidden = true
         lastRenderAvailableFrame = nil
+        syncInputPolicy()
+    }
+
+    var ordinaryNativeWindowID: CGWindowID? {
+        // edgeHidden tracks intentional retreat; isVisible is only AppKit
+        // bookkeeping and can be false even for an intended ordinary rail.
+        guard !edgeHidden, !isFullscreenReveal, panel.windowNumber > 0,
+              let id = CGWindowID(exactly: panel.windowNumber) else { return nil }
+        return id
+    }
+
+    /// Repair only a current, expected ordinary rail with independently
+    /// confirmed missing native membership. Ignore superseded window IDs and
+    /// bound repeated attempts if WindowServer is temporarily unhealthy.
+    @discardableResult
+    func repairDetachedOrdinaryRail(_ detached: Set<CGWindowID>, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let id = ordinaryNativeWindowID, detached.contains(id), now-lastNativeRepairAt >= 10 else { return false }
+        lastNativeRepairAt = now
+        renewNativeSurface()
+        showNormally()
+        return true
     }
 
     func showNormally() {

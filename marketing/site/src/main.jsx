@@ -114,7 +114,7 @@ function App() {
 
   const openInHero = (id) => {
     setFeature(id)
-    document.getElementById('experience')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    document.getElementById('experience')?.scrollIntoView({ behavior: 'instant', block: 'start' })
   }
 
   const copyBrew = async () => {
@@ -199,7 +199,7 @@ function App() {
             type="button"
             className="header-lang-btn"
             onClick={() => setLanguage((x) => (x === 'zh' ? 'en' : 'zh'))}
-            aria-label={t('切换到英文', 'Switch to Chinese')}
+            aria-label={t('English', '中文')}
             title={t('切换语言 (中文 / English)', 'Switch language (EN / 中文)')}
           >
             <Globe size={13} />
@@ -236,7 +236,7 @@ function App() {
                 <span>{t('下载 Finder X', 'Download Finder X')}</span>
               </EngravedEyeButton>
               <span className="orbit-wing right" aria-hidden="true" />
-              <span className="orbit-meta">v0.7.1 · macOS 13+</span>
+              <span className="orbit-meta">v0.7.2 · macOS 13+</span>
             </div>
           </div>
 

@@ -53,8 +53,16 @@ final class SpatialDockEdgeRevealTests: XCTestCase {
         XCTAssertEqual(panel.panel.level, .statusBar)
         XCTAssertFalse(panel.panel.isVisible)
         XCTAssertTrue(panel.panel.ignoresMouseEvents)
+        let dwellStart = ProcessInfo.processInfo.systemUptime
         panel.showForEdgeDwell()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.24))
+        // Wait for the actual input gate, not a fixed sleep slightly longer
+        // than the nominal 180ms animation. WindowServer/CoreAnimation can
+        // deliver the completion after the next run-loop turn under load.
+        while panel.panel.ignoresMouseEvents,
+              ProcessInfo.processInfo.systemUptime - dwellStart < 0.8 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        print("DOCK_FULLSCREEN_INPUT_READY ms=\(Int((ProcessInfo.processInfo.systemUptime-dwellStart)*1000))")
         XCTAssertTrue(panel.panel.isVisible)
         XCTAssertFalse(panel.panel.ignoresMouseEvents)
         XCTAssertFalse(panel.panel.isKeyWindow)

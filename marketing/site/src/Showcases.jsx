@@ -610,7 +610,7 @@ const ARCHIVE_SAMPLES = [
   },
   {
     id: 'zst',
-    name: 'Release-v0.7.1.tar.zst',
+    name: 'Release-v0.7.2.tar.zst',
     format: 'TAR.ZST · libarchive',
     encrypted: false,
     size: '16.4 MB',
@@ -1651,7 +1651,7 @@ export function DesktopChapter({ language, theme, onOpenInHero }) {
             <div className="dock-space-bar">
               <div className="dock-space-pills">
                 {[1, 2].map((n) => (
-                  <button key={n} type="button" className={desk === n ? 'chosen' : ''} onClick={() => setDesk(n)}>
+                  <button key={n} type="button" className={desk === n ? 'chosen' : ''} onClick={() => setDesk(n)} aria-label={t(`切换展示到桌面 ${n}`, `Switch showcase to Desktop ${n}`)} aria-pressed={desk === n}>
                     {t(`桌面 ${n}`, `Desktop ${n}`)}
                   </button>
                 ))}
@@ -2003,7 +2003,7 @@ export function DownloadChapter({
       <div className="get-center">
         <h2 className="get-title">Finder X</h2>
         <p className="get-facts">
-          v0.7.1 &nbsp;·&nbsp; macOS 13+ &nbsp;·&nbsp; Apple Silicon &amp; Intel &nbsp;·&nbsp; {t('开源免费', 'Free & Open Source')}
+          v0.7.2 &nbsp;·&nbsp; macOS 13+ &nbsp;·&nbsp; Apple Silicon &amp; Intel &nbsp;·&nbsp; {t('开源免费', 'Free & Open Source')}
         </p>
 
         <div className="get-cta-wrap">

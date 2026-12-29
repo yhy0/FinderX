@@ -74,6 +74,10 @@ struct SpatialDockSnapshot: Sendable {
     /// rail before Quartz geometry arrives. Never use this model for work-area,
     /// reveal/lease decisions, or a render that could imply window ownership.
     var unifiedGeometryPending = false
+    /// Exact own rail window IDs missing from both the visible Quartz list
+    /// and their expected native Space. Only the full unified probe sets it.
+    /// An absent/failed reverse query is not evidence of a detached surface.
+    var detachedRailWindowIDs: Set<CGWindowID> = []
     var desktopOrder: [CGDirectDisplayID: [UInt64]] = [:]
     var fullscreenGroups: [SpatialDockAppGroup] = []
     /// Current native type-4 Spaces only. Unknown/auxiliary system Spaces
