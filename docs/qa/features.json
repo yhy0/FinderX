@@ -3592,6 +3592,92 @@
             }
           ],
           "gap": "当前系统原生窗口 SDK13 vs 27.3 A/B 及强制毛玻璃真实窗口；未在实际 macOS13–25 设备和发布签名版验收。"
+        },
+        "menu_bar_notch_control_center": {
+          "target": "菜单栏完整控制中心独立；实体刘海悬停复用单一 HUD 岛体，音乐/进度/会议优先；紧凑空闲状态、真实形变与切换",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "ControlCenterTests.testPhysicalNotchAndExternalPlacementRespectDisplayBounds",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testHoverDwellLeaveAndDragCancellationPolicy",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testControlCenterNativeContentLayoutAndRecovery",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testManyDisplaysAndMediaExpandWithoutClipping",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testControlCenterDoesNotDiscardOngoingHUDProgress",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testControlCenterMediaUsesSharedVinylAndRightAlignedControls",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testNotchPeekUsesActivityOnlyBodyAndSinglePhysicalSilhouette",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "真实 WindowServer 控制面板与合成数据已测；仍需签名应用的真实菜单栏/实体刘海入口与跨屏用户操作验收。"
+        },
+        "display_hardware_brightness": {
+          "target": "独立显示器硬件亮度、DDC/CI 校验、无能力降级、取消与拓扑变化拒绝陈旧写入；可选深度调光分段映射、最低光输出保护、无输入拦截、断连与锁屏恢复",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "ControlCenterTests.testDDCLuminanceRequestEncodingAndMalformedResponse",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testDistinctDDCPortsAndNoWritesForStaleUnsupportedOrInvalidDisplay",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testControlCenterNativeContentLayoutAndRecovery",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testDeepDimmingMappingIsContinuousAndRequiresHardwareMinimum",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testDeepDimmingPanelNeverReceivesInputOrCoversRecoveryUI",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "N",
+              "execution": "default"
+            }
+          ],
+          "gap": "实机内外屏只读确认；无真实亮度写入、Intel DDC 与不同外屏/连接方式硬件验收。"
         }
       }
     },

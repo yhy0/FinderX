@@ -12,6 +12,8 @@ final class SystemEnhancementsSettingsView: NSObject {
 
     // MARK: - Dynamic Island & System HUD Controls
     private let dynamicIslandHUDSwitch = NSSwitch()
+    private let notchControlCenterHoverSwitch = NSSwitch()
+    private let deepDimmingSwitch = NSSwitch()
     private let systemMediaVolumeHUDSwitch = NSSwitch()
 
     // MARK: - File Shelf Lifecycle & Auto-Capture Controls
@@ -98,6 +100,10 @@ final class SystemEnhancementsSettingsView: NSObject {
         mainControls.alignment = .centerY
         mainControls.spacing = 10
 
+        notchControlCenterHoverSwitch.target = self
+        notchControlCenterHoverSwitch.action = #selector(notchControlCenterHoverChanged)
+        deepDimmingSwitch.target = self
+        deepDimmingSwitch.action = #selector(deepDimmingChanged)
         systemMediaVolumeHUDSwitch.target = self
         systemMediaVolumeHUDSwitch.action = #selector(systemMediaVolumeHUDChanged)
 
@@ -106,6 +112,16 @@ final class SystemEnhancementsSettingsView: NSObject {
                 title: L("启用顶部悬浮玻璃状态 HUD", "Enable Floating Glass Status HUD"),
                 subtitle: L("在风扇切档、撤销/重做文件移动、复制成功、切换隐藏文件时，以原生通透液态玻璃胶囊贴顶展示", "Shows a top-docked clear Liquid Glass pill for fan mode switches, file undo/redo, copy confirmations, and hidden file toggles"),
                 control: mainControls
+            ),
+            SettingsUI.makeRow(
+                title: L("悬停刘海打开控制中心", "Hover Notch to Open Control Center"),
+                subtitle: L("仅在具备实体刘海且不由系统灵动岛接管的内屏启用。菜单栏图标始终可手动打开控制中心。", "Only on a physical built-in notch not owned by the system Dynamic Island. The menu bar icon can still open Control Center."),
+                control: notchControlCenterHoverSwitch
+            ),
+            SettingsUI.makeRow(
+                title: L("外接显示器深度调光", "External Display Deep Dimming"),
+                subtitle: L("适用于支持 DDC/CI 的外接屏。硬件背光到底后逐步降低画面亮度；关闭、锁屏、断连或退出即取消软件调光。", "For DDC/CI external screens: software dimming below hardware minimum. Clears when disabled, locked, disconnected or Finder X quits."),
+                control: deepDimmingSwitch
             ),
             SettingsUI.makeRow(
                 title: L("系统音量、亮度与媒体播放灵动岛", "System Volume, Brightness & Now Playing Island"),
@@ -337,6 +353,9 @@ final class SystemEnhancementsSettingsView: NSObject {
         fileShelfRemoveAfterDragOutSwitch.state = s.fileShelfRemoveAfterDragOut ? .on : .off
 
         dynamicIslandHUDSwitch.state = s.dynamicIslandHUDEnabled ? .on : .off
+        notchControlCenterHoverSwitch.state = s.notchControlCenterHoverEnabled ? .on : .off
+        notchControlCenterHoverSwitch.isEnabled = s.dynamicIslandHUDEnabled
+        deepDimmingSwitch.state = s.externalDisplayDeepDimmingEnabled ? .on : .off
         systemMediaVolumeHUDSwitch.state = s.systemMediaVolumeHUDEnabled ? .on : .off
         systemMediaVolumeHUDSwitch.isEnabled = s.dynamicIslandHUDEnabled
 
@@ -472,6 +491,14 @@ final class SystemEnhancementsSettingsView: NSObject {
         let on = (dynamicIslandHUDSwitch.state == .on)
         AppSettings.shared.dynamicIslandHUDEnabled = on
         systemMediaVolumeHUDSwitch.isEnabled = on
+    }
+
+    @objc private func notchControlCenterHoverChanged() {
+        AppSettings.shared.notchControlCenterHoverEnabled = notchControlCenterHoverSwitch.state == .on
+    }
+
+    @objc private func deepDimmingChanged() {
+        AppSettings.shared.externalDisplayDeepDimmingEnabled = deepDimmingSwitch.state == .on
     }
 
     @objc private func systemMediaVolumeHUDChanged() {

@@ -255,6 +255,11 @@ final class SpatialDockMediaService {
     private lazy var qqAudio = SpatialQQMusicAudioMonitor(queue:qqQueue)
     private init() {}
 
+    /// Cached event-backed snapshot: the idle notch never starts its own poll.
+    func currentTrack(keepsPaused:Bool = false)->SpatialMediaTrack? {
+        state.active(now:ProcessInfo.processInfo.systemUptime,keepsPaused:keepsPaused)
+    }
+
     @discardableResult
     func subscribe(keepsPaused: Bool = false, _ callback: @escaping (SpatialMediaTrack?, SpatialMediaSource?) -> Void) -> UUID {
         let token = UUID(); subscribers[token] = Subscriber(keepsPaused: keepsPaused, callback: callback)

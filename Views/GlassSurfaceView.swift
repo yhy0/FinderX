@@ -539,6 +539,13 @@ final class GlassSurfaceView: NSView {
         didSet { if oldValue != usesPhysicalPixelOutline { updateBorderAppearance() } }
     }
 
+    /// Dense native controls use the same glass surface, in regular rather
+    /// than clear optical style. Clear is intended for sparse Dock/HUD glyphs;
+    /// regular keeps text legible over both light and dark content.
+    var prefersReadableRegularStyle = false {
+        didSet { if oldValue != prefersReadableRegularStyle { updateBackdrop() } }
+    }
+
     private var fullScreen = false
     private var appliedMaterial: AppBackgroundMaterial?
     private var appliedClarity: CGFloat?
@@ -1028,7 +1035,7 @@ final class GlassSurfaceView: NSView {
             if glass.responds(to: NSSelectorFromString("setStyle:")) {
                 let useClearStyle: Bool
                 if systemDockMaterial {
-                    useClearStyle = !reduceTransparency
+                    useClearStyle = !reduceTransparency && !prefersReadableRegularStyle
                 } else if isDark {
                     let clearThreshold: CGFloat
                     switch role {
@@ -1055,6 +1062,12 @@ final class GlassSurfaceView: NSView {
                     if reduceTransparency || fullScreen {
                         let baseColor: NSColor = isDark ? resolvedDarkTint : .white
                         glass.setValue(baseColor.withAlphaComponent(fullScreen ? 0.88 : 0.94), forKey: "tintColor")
+                    } else if systemDockMaterial && prefersReadableRegularStyle {
+                        // Native optical tint, not an opaque overlay. Dense
+                        // controls must remain readable over inverse wallpaper
+                        // luminance while retaining refraction at the edges.
+                        let inkBase = isDark ? NSColor(white:0.08,alpha:0.58) : NSColor(white:0.98,alpha:0.58)
+                        glass.setValue(inkBase, forKey: "tintColor")
                     } else if systemDockMaterial {
                         // The OS Dock is independent from app-wide appearance: no extra veil or white tint.
                         glass.setValue(nil, forKey: "tintColor")

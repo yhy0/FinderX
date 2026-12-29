@@ -214,9 +214,9 @@ final class IslandPresentationTests: XCTestCase {
         capture("media-compact")
         fixture.motionFixtureHover(true)
         let expandDeadline = Date().addingTimeInterval(1.0)
-        while panel.frame.height <= geometry.height+80 && Date() < expandDeadline { wait(0.03) }
+        while panel.frame.height <= geometry.height+50 && Date() < expandDeadline { wait(0.03) }
         wait(0.24)
-        XCTAssertGreaterThan(panel.frame.height, geometry.height+80)
+        XCTAssertEqual(panel.frame.height, geometry.height+58,accuracy:1)
         XCTAssertEqual(header.fixtureVisibleShoulderSymbols, 0)
         XCTAssertFalse(fixture.motionFixtureUsesDockGlass)
         if let bitmap = capture("media-light") { try assertMatteContinuousSeam(bitmap) }

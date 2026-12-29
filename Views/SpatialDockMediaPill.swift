@@ -5,6 +5,12 @@ import QuartzCore
 /// while the timeline exclusively uses timestamps supplied by the player.
 @MainActor
 final class SpatialDockMediaPill: NSView {
+    enum Presentation { case dock, controlCenter, island }
+    private final class TransportButton: NSButton {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    }
+    private let presentation: Presentation
+    private var bodyPressed = false
     private let wash = CAGradientLayer()
     private let cover = NSImageView()
     private let record = CAGradientLayer()
@@ -14,9 +20,9 @@ final class SpatialDockMediaPill: NSView {
     private let openGlyph = NSImageView()
     private let title = NSTextField(labelWithString: "")
     private let artist = NSTextField(labelWithString: "")
-    private let previous = NSButton()
-    private let toggle = NSButton()
-    private let next = NSButton()
+    private let previous = TransportButton()
+    private let toggle = TransportButton()
+    private let next = TransportButton()
     private let progress = CALayer()
     private let fill = CALayer()
     private let bars = (0..<5).map { _ in CALayer() }
@@ -38,10 +44,14 @@ final class SpatialDockMediaPill: NSView {
     var onCommand: ((SpatialMediaTrack, SpatialMediaCommand) -> Void)?
     var onOpen: (() -> Bool)?
 
-    override init(frame frameRect: NSRect) {
+    override convenience init(frame frameRect: NSRect) {
+        self.init(frame:frameRect,presentation:.dock)
+    }
+    init(frame frameRect:NSRect, presentation:Presentation) {
+        self.presentation = presentation
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 16
+        layer?.cornerRadius = presentation != .dock ? 12 : 16
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = 0.5
@@ -93,7 +103,7 @@ final class SpatialDockMediaPill: NSView {
         openGlyph.contentTintColor = NSColor.white.withAlphaComponent(0.8)
         openGlyph.setAccessibilityElement(false)
         addSubview(openGlyph)
-        title.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        title.font = .systemFont(ofSize: presentation != .dock ? 13 : 11.5, weight: .semibold)
         artist.font = .systemFont(ofSize: 11, weight: .medium)
         for field in [title, artist] {
             field.wantsLayer = true
@@ -113,7 +123,7 @@ final class SpatialDockMediaPill: NSView {
             button.imagePosition = .imageOnly
             button.target = self
             button.action = action
-            button.layer?.cornerRadius = button === toggle ? 13 : 11
+            button.layer?.cornerRadius = presentation != .dock ? (button === toggle ? 16 : 13) : (button === toggle ? 13 : 11)
             setSymbol(symbol, name: name, on: button)
             addSubview(button)
         }
@@ -141,7 +151,7 @@ final class SpatialDockMediaPill: NSView {
     required init?(coder: NSCoder) { nil }
 
     private func setSymbol(_ symbol: String, name: String, on button: NSButton) {
-        let config = NSImage.SymbolConfiguration(pointSize: button === toggle ? 12 : 10, weight: .semibold)
+        let config = NSImage.SymbolConfiguration(pointSize: presentation != .dock ? (button === toggle ? 14 : 12) : (button === toggle ? 12 : 10), weight: .semibold)
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)?.withSymbolConfiguration(config)
         button.setAccessibilityLabel(name)
     }
@@ -174,9 +184,9 @@ final class SpatialDockMediaPill: NSView {
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.055, alpha: solid ? 1 : (dark ? 0.66 : 0.74)).cgColor
-        layer?.borderColor = NSColor.white.withAlphaComponent(solid ? 0.52 : 0.17).cgColor
-        wash.colors = [accent.withAlphaComponent(track == nil ? 0.06 : 0.16).cgColor, accent.withAlphaComponent(0).cgColor]
+        layer?.backgroundColor = presentation == .island ? NSColor.clear.cgColor : NSColor(calibratedWhite: 0.055, alpha: solid ? 1 : (dark ? 0.66 : 0.74)).cgColor
+        layer?.borderColor = presentation == .island ? NSColor.clear.cgColor : NSColor.white.withAlphaComponent(solid ? 0.52 : 0.17).cgColor
+        wash.colors = [accent.withAlphaComponent(presentation == .island ? 0 : (track == nil ? 0.06 : 0.16)).cgColor, accent.withAlphaComponent(0).cgColor]
         label.backgroundColor = accent.cgColor
         title.textColor = .white
         artist.textColor = NSColor.white.withAlphaComponent(solid ? 0.98 : 0.86)
@@ -335,6 +345,10 @@ final class SpatialDockMediaPill: NSView {
         super.layout()
         let w = bounds.width
         let center = bounds.midY
+        if presentation != .dock {
+            layoutControlCenter(width:w, center:center)
+            return
+        }
         let art = CGRect(x: 5, y: center - 17, width: 34, height: 34)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -374,13 +388,68 @@ final class SpatialDockMediaPill: NSView {
         CATransaction.commit()
     }
 
+    /// Full-width control-center treatment of the same vinyl and transport.
+    /// Real cover art and progress share the Dock renderer; the Dock layout
+    /// remains untouched. Spacing follows the card's actual width.
+    private func layoutControlCenter(width w:CGFloat, center:CGFloat) {
+        let oldProgressWidth = progress.bounds.width
+        let x: CGFloat = 54
+        let art = CGRect(x:10,y:center-17,width:34,height:34)
+        let controlsWidth:CGFloat = 98
+        let textWidth = max(1,w-x-controlsWidth-12)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        wash.frame = CGRect(x:0,y:0,width:min(160,w),height:bounds.height)
+        record.bounds = CGRect(origin:.zero,size:art.size)
+        record.position = CGPoint(x:art.midX,y:art.midY)
+        cover.frame = art
+        metadata.frame = CGRect(x:x,y:0,width:textWidth,height:bounds.height)
+        title.frame = CGRect(x:0,y:center+1,width:textWidth,height:17)
+        artist.frame = CGRect(x:19,y:center-15,width:max(1,textWidth-19),height:14)
+        let right:CGFloat = w-10
+        next.frame = CGRect(x:right-26,y:center-13,width:26,height:26)
+        toggle.frame = CGRect(x:next.frame.minX-36,y:center-16,width:32,height:32)
+        previous.frame = CGRect(x:toggle.frame.minX-30,y:center-13,width:26,height:26)
+        openGlyph.frame = CGRect(x:w-23,y:center-9,width:18,height:18)
+        progress.frame = CGRect(x:x,y:5,width:max(0,w-x-10),height:2)
+        for (i,bar) in bars.enumerated() {
+            bar.position = CGPoint(x:x+7+CGFloat(i-2)*3.2,y:center-8)
+            bar.bounds = CGRect(x:0,y:0,width:2,height:bar.bounds.height)
+        }
+        CATransaction.commit()
+        if abs(progress.bounds.width-oldProgressWidth)>0.5 { refreshProgress() }
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        guard presentation != .dock, let hit else { return hit }
+        return hit is NSButton ? hit : self
+    }
+    override func acceptsFirstMouse(for event:NSEvent?) -> Bool { presentation != .dock || super.acceptsFirstMouse(for:event) }
+    override func mouseDown(with event:NSEvent) {
+        guard presentation != .dock else { super.mouseDown(with:event); return }
+        let point = convert(event.locationInWindow,from:nil)
+        bodyPressed = progress.isHidden || !progress.frame.insetBy(dx:0,dy:-4).contains(point)
+        if !bodyPressed { beginPress(at:convert(point,to:superview)) }
+    }
+    override func mouseDragged(with event:NSEvent) {
+        guard presentation != .dock else { super.mouseDragged(with:event); return }
+        let point = convert(event.locationInWindow,from:nil)
+        if isScrubbing { updateScrub(at:convert(point,to:superview)) }
+        if !bounds.contains(point) { bodyPressed = false }
+    }
+    override func mouseUp(with event:NSEvent) {
+        guard presentation != .dock else { super.mouseUp(with:event); return }
+        let point = convert(event.locationInWindow,from:nil)
+        if !endPress(at:convert(point,to:superview)),bodyPressed,bounds.contains(point) { _ = onOpen?() }
+        bodyPressed = false
+    }
+
     /// A single unhurried reveal for a long title in detailed (pinned or
     /// hovered) mode. The clip protects controls during the reveal and resize.
     private func refreshTitleMotion() {
         guard let layer = title.layer else { return }
         layer.removeAnimation(forKey: "dock.titleReveal")
         let distance = title.bounds.width - metadata.bounds.width
-        guard detailed, track?.playing == true, distance > 3, !FinderMotion.shouldReduceMotion else { return }
+        guard presentation == .dock, detailed, track?.playing == true, distance > 3, !FinderMotion.shouldReduceMotion else { return }
         let motion = CAKeyframeAnimation(keyPath: "transform.translation.x")
         motion.values = [0, 0, -distance, -distance, 0]
         motion.keyTimes = [0, 0.13, 0.5, 0.63, 1]
@@ -610,6 +679,7 @@ final class SpatialDockMediaPill: NSView {
     }
 
     func cancelInteraction() {
+        bodyPressed = false
         if let pressed { FinderMotion.animatePressUp(pressed); self.pressed = nil }
         if isScrubbing { scrubFraction = nil; refreshProgress() }
         hover(at: nil)

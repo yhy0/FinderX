@@ -42,7 +42,7 @@ struct IslandNotchGeometry: Equatable {
         // Keep the top attachment as small as its measured camera + wings.
         // Expanded content grows smoothly outward *below* that attachment,
         // rather than covering neighbouring menu-bar items at the top.
-        let topWidth = min(bounds.width, max(headerWidth + 2*flare, bounds.width-32))
+        let topWidth = min(bounds.width, headerWidth + 2*flare)
         let topLeft = bounds.midX-topWidth/2
         let topRight = bounds.midX+topWidth/2
         let neckLeft = topLeft+flare

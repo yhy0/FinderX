@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var mainWindowController: MainWindowController?
     private var singlePaneWindows: [SinglePaneWindowController] = []
     private var statusItem: NSStatusItem?
+    private let controlCenter = FinderXControlCenter()
     private var appliedMenuLanguage: AppLanguage = AppSettings.shared.language
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var effectiveAppearanceObservation: NSKeyValueObservation?
@@ -291,6 +292,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if note.affectsSettings(.clipboardEnabled, .clipboardHotKey) { syncClipboardRuntime() }
         if note.affectsSettingsDomain(.spotlight) { syncSpotlightAndWindowRuntime() }
         if note.affectsSettings(.developerIndexGuardEnabled, .developerIndexGuardRoots) { DeveloperIndexGuardService.shared.syncRunningState() }
+        if note.affectsSettings(.dynamicIslandHUDEnabled, .notchControlCenterHoverEnabled) { controlCenter.sync() }
+        if note.affectsSettings(.externalDisplayDeepDimmingEnabled) { controlCenter.syncDeepDimming() }
         if note.affectsSettings(.dynamicIslandHUDEnabled), !AppSettings.shared.dynamicIslandHUDEnabled {
             DynamicIslandHUD.shared.dismissImmediately()
         }
@@ -422,6 +425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private func refreshAllWindowsAppearance() {
+        controlCenter.updateIcon(force: true)
         for window in NSApp.windows {
             if window.appearance != nil {
                 window.appearance = nil
@@ -469,6 +473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func applicationWillTerminate(_ notification: Notification) {
         DebugLog.info("Lifecycle", "Finder X terminating")
         DebugLog.stopRuntimeMonitoring()
+        controlCenter.stop()
         mainWindowController?.tabHostVC.persistSession()
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
@@ -573,35 +578,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func updateStatusItemVisibility() {
         let shouldShow = AppSettings.shared.showMenuBarIcon
-        if shouldShow {
-            guard statusItem == nil else { return }
+        if shouldShow, statusItem == nil {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             if let button = item.button {
-                let image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: "Finder X")
-                image?.isTemplate = true
-                button.image = image
-                button.toolTip = "Finder X"
                 button.identifier = NSUserInterfaceItemIdentifier("FinderXMainStatusItem")
                 button.setAccessibilityIdentifier("FinderXMainStatusItem")
-                button.setAccessibilityTitle("Finder X")
+                button.target = self
+                button.action = #selector(statusItemClicked)
+                button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             }
-            let menu = NSMenu()
-            menu.delegate = self
-            item.menu = menu
             statusItem = item
-        } else if let existing = statusItem {
+        } else if !shouldShow, let existing = statusItem {
             NSStatusBar.system.removeStatusItem(existing)
             statusItem = nil
         }
+        controlCenter.configure(button: statusItem?.button, actions: .init(
+            main: { [weak self] in self?.menuShowMainWorkspace() },
+            search: { [weak self] in self?.menuGlobalSpotlightSearch() },
+            clipboard: { [weak self] in self?.menuToggleClipboardDrawer() },
+            settings: { [weak self] in self?.menuOpenSettings() },
+            menu: { [weak self] in self?.buildQuickAccessMenu(includeQuit: true) ?? NSMenu() }))
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === statusItem?.menu else { return }
-        menu.removeAllItems()
-        for item in buildQuickAccessMenu(includeQuit: true).items {
-            item.menu?.removeItem(item)
-            menu.addItem(item)
-        }
+    @objc private func statusItemClicked() {
+        if NSApp.currentEvent?.type == .rightMouseUp { controlCenter.showLegacyMenu() }
+        else { controlCenter.toggleFromStatus() }
     }
 
     private func buildQuickAccessMenu(includeQuit: Bool) -> NSMenu {

@@ -224,6 +224,8 @@ enum AppSettingsKey: String, CaseIterable {
     case fileShelfAutoCaptureCopiedFiles
     case fileShelfRemoveAfterDragOut
     case dynamicIslandHUDEnabled
+    case notchControlCenterHoverEnabled
+    case externalDisplayDeepDimmingEnabled
     case systemMediaVolumeHUDEnabled
     case presenceEnabled
     case presenceTrustedDevices
@@ -248,7 +250,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .debugLoggingEnabled: return .debug
         case .developerIndexGuardEnabled, .developerIndexGuardNotificationsEnabled, .developerIndexGuardReminderHistory, .developerIndexGuardRoots, .developerIndexGuardCustomDirectories: return .indexGuard
         case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .windowManagementEnabled, .windowManagementShortcuts: return .spotlight
-        case .dynamicIslandHUDEnabled, .systemMediaVolumeHUDEnabled: return .hud
+        case .dynamicIslandHUDEnabled, .notchControlCenterHoverEnabled, .externalDisplayDeepDimmingEnabled, .systemMediaVolumeHUDEnabled: return .hud
         case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
         case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
         case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .dockHoverChromeProfileLabelsEnabled, .spatialDockEnabled, .spatialDockMode, .spatialDockAppMoveMode, .spatialDockHidesNativeDock, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
@@ -436,6 +438,8 @@ final class AppSettings {
             Keys.fileShelfAutoCaptureCopiedFiles.storageKey: true,
             Keys.fileShelfRemoveAfterDragOut.storageKey: false,
             Keys.dynamicIslandHUDEnabled.storageKey: true,
+            Keys.notchControlCenterHoverEnabled.storageKey: true,
+            Keys.externalDisplayDeepDimmingEnabled.storageKey: false,
             Keys.systemMediaVolumeHUDEnabled.storageKey: true,
             Keys.presenceEnabled.storageKey: false,
             Keys.presenceLockOnAwayEnabled.storageKey: true,
@@ -1368,6 +1372,16 @@ final class AppSettings {
         set {
             setAndNotify(newValue, key: .dynamicIslandHUDEnabled)
         }
+    }
+
+    var notchControlCenterHoverEnabled: Bool {
+        get { defaults.bool(forKey: Keys.notchControlCenterHoverEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .notchControlCenterHoverEnabled) }
+    }
+
+    var externalDisplayDeepDimmingEnabled: Bool {
+        get { defaults.bool(forKey: Keys.externalDisplayDeepDimmingEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .externalDisplayDeepDimmingEnabled) }
     }
 
     var systemMediaVolumeHUDEnabled: Bool {
