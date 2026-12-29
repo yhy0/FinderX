@@ -50,6 +50,33 @@ final class SpatialDockAttentionTests: XCTestCase {
 
     #if DEBUG
     @MainActor
+    func testAttentionBounceKeyframesLiftAndHitAreaUseOppositeAxes() throws {
+        _ = NSApplication.shared
+        let bar = SpatialDockBarView(frame:CGRect(x:0,y:0,width:300,height:140))
+        defer { bar.releaseResources() }
+        let group = SpatialDockAppGroup(pid:a.pid,windows:[])
+        let rail = [SpatialDockRailItem.dynamic(group,name:a.title)]
+        let attention = SpatialDockAttentionPolicy.project(rail,apps:[a],requested:[a.pid:identity])
+        bar.renderRail(attention,media:nil,availableWidth:300,icon:{_ in nil})
+        bar.layoutSubtreeIfNeeded()
+        let geometry = try XCTUnwrap(bar.attentionGeometryForTesting(.process(a.pid)))
+        if FinderMotion.shouldReduceMotion {
+            XCTAssertTrue(geometry.keyframes.isEmpty)
+            XCTAssertEqual(geometry.peakHit,geometry.base)
+        } else {
+            // Manually added artwork layers are top-down; AppKit rail hit
+            // coordinates are bottom-up. Never bounce towards the bezel.
+            XCTAssertEqual(geometry.keyframes,[0,-18,0,-6,0,0])
+            XCTAssertEqual(geometry.peakHit.minY,geometry.base.minY,accuracy:0.1)
+            XCTAssertEqual(geometry.peakHit.maxY-geometry.base.maxY,18,accuracy:0.1)
+        }
+        bar.renderRail(rail,media:nil,availableWidth:300,icon:{_ in nil})
+        let cancelled=try XCTUnwrap(bar.attentionGeometryForTesting(.process(a.pid)))
+        XCTAssertTrue(cancelled.keyframes.isEmpty)
+        XCTAssertEqual(cancelled.peakHit,cancelled.base)
+    }
+
+    @MainActor
     func testNativeTileBouncePreservesTileAndGlassThenCancels() throws {
         guard ProcessInfo.processInfo.environment["FINDERX_ATTENTION_NATIVE"]=="1" else{throw XCTSkip("Opt-in native nonactivating panel")}
         _=NSApplication.shared
@@ -72,12 +99,88 @@ final class SpatialDockAttentionTests: XCTestCase {
         XCTAssertTrue(active.2?.contains(L("需要注意","Needs attention")) == true)
         XCTAssertEqual(panel.restingDockContentFrame,resting,"Attention extends only transparent backing space")
         XCTAssertEqual(panel.bar.desiredHeight,SpatialDockMagnification.baseHeight+(FinderMotion.shouldReduceMotion ? 0:24))
+        if !FinderMotion.shouldReduceMotion {
+            // Observe live CA presentation, not merely whether an animation
+            // exists. Its click target must extend above, never below.
+            let deadline=Date().addingTimeInterval(1.9)
+            var sample=try XCTUnwrap(panel.bar.attentionGeometryForTesting(.process(a.pid)))
+            while sample.currentArtworkY > -12 && Date()<deadline {
+                RunLoop.main.run(until:Date().addingTimeInterval(0.01))
+                sample=try XCTUnwrap(panel.bar.attentionGeometryForTesting(.process(a.pid)))
+            }
+            XCTAssertLessThan(sample.currentArtworkY,-12)
+            XCTAssertEqual(sample.currentHit.minY,sample.base.minY,accuracy:0.1)
+            XCTAssertGreaterThan(sample.currentHit.maxY-sample.base.maxY,12)
+        }
         panel.renderRail(rail,media:nil,on:screen,availableFrame:screen.frame,icon:{_ in nil})
         let canceled=try XCTUnwrap(panel.bar.attentionTileForTesting(.process(a.pid)))
         XCTAssertEqual(canceled.0,before.0)
         XCTAssertFalse(canceled.1)
         XCTAssertEqual(panel.bar.desiredHeight,SpatialDockMagnification.baseHeight)
         print("ATTENTION_NATIVE tileReused=true animation=\(active.1) cancel=true glassRestingUnchanged=true")
+        // Window-ID capture of an opaque, disposable fixture only: avoids
+        // transparent glass wallpaper sampling and any user's desktop content.
+        if ProcessInfo.processInfo.environment["FINDERX_ATTENTION_CAPTURE"]=="1",
+           CGPreflightScreenCaptureAccess(), !FinderMotion.shouldReduceMotion {
+            let bar=SpatialDockBarView(frame:CGRect(x:0,y:0,width:300,height:140))
+            defer { bar.releaseResources() }
+            let fixture=NSPanel(contentRect:CGRect(x:screen.frame.midX-150,y:screen.frame.midY-70,width:300,height:140),
+                                styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+            fixture.isReleasedWhenClosed=false; fixture.isOpaque=true
+            fixture.backgroundColor=NSColor(srgbRed:0.22,green:0.22,blue:0.22,alpha:1)
+            fixture.hasShadow=false; fixture.ignoresMouseEvents=true
+            fixture.level = .floating
+            fixture.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary,.stationary,.ignoresCycle]
+            fixture.contentView=bar
+            defer { fixture.orderOut(nil);fixture.close() }
+            let cg=try XCTUnwrap(CGContext(data:nil,width:80,height:80,bitsPerComponent:8,bytesPerRow:0,
+                                          space:CGColorSpace(name:CGColorSpace.sRGB)!,
+                                          bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue))
+            cg.setFillColor(red:0.03,green:0.94,blue:0.10,alpha:1)
+            cg.fill(CGRect(x:0,y:0,width:80,height:80))
+            let icon=try XCTUnwrap(cg.makeImage())
+            bar.renderRail(rail,media:nil,availableWidth:300,icon:{_ in icon})
+            bar.settle(immediate:true)
+            fixture.orderFrontRegardless()
+            func captureArtworkScreenY() throws -> CGFloat {
+                let file=FileManager.default.temporaryDirectory.appendingPathComponent("FinderX-Attention-"+UUID().uuidString+".png")
+                defer { try? FileManager.default.removeItem(at:file) }
+                let capture=Process()
+                capture.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
+                capture.arguments=["-x","-o","-l","\(fixture.windowNumber)",file.path]
+                try capture.run(); capture.waitUntilExit()
+                XCTAssertEqual(capture.terminationStatus,0)
+                let bitmap=try XCTUnwrap(NSBitmapImageRep(data:Data(contentsOf:file)))
+                var minY=bitmap.pixelsHigh,maxY=0,count=0
+                for y in 0..<bitmap.pixelsHigh {
+                    for x in 0..<bitmap.pixelsWide {
+                        guard let c=bitmap.colorAt(x:x,y:y)?.usingColorSpace(.sRGB),
+                              c.greenComponent>0.70,c.greenComponent-c.redComponent>0.30,c.greenComponent-c.blueComponent>0.30 else {continue}
+                        minY=min(minY,y);maxY=max(maxY,y);count+=1
+                    }
+                }
+                guard count>100 else {throw NSError(domain:"FinderX.AttentionFixture",code:1,userInfo:[NSLocalizedDescriptionKey:"Synthetic artwork missing: \(count) green pixels"])}
+                let scale=CGFloat(bitmap.pixelsHigh)/fixture.frame.height
+                return fixture.frame.maxY-CGFloat(minY+maxY)/2/scale
+            }
+            RunLoop.main.run(until:Date().addingTimeInterval(0.15))
+            let restY=try captureArtworkScreenY()
+            bar.renderRail(attention,media:nil,availableWidth:300,icon:{_ in icon})
+            bar.settle(immediate:true)
+            let deadline=Date().addingTimeInterval(1.9)
+            var sample=try XCTUnwrap(bar.attentionGeometryForTesting(.process(a.pid)))
+            while sample.currentArtworkY > -15 && Date()<deadline {
+                RunLoop.main.run(until:Date().addingTimeInterval(0.01))
+                sample=try XCTUnwrap(bar.attentionGeometryForTesting(.process(a.pid)))
+            }
+            XCTAssertLessThan(sample.currentArtworkY,-15)
+            bar.freezeAttentionArtworkForTesting(.process(a.pid))
+            RunLoop.main.run(until:Date().addingTimeInterval(0.10))
+            let peakY=try captureArtworkScreenY()
+            XCTAssertGreaterThan(peakY-restY,10,"Actual native artwork must move UP")
+            XCTAssertFalse(fixture.isKeyWindow)
+            print("ATTENTION_NATIVE_SCREEN_LIFT_PT \(peakY-restY)")
+        }
     }
     #endif
 }

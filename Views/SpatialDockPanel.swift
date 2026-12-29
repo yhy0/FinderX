@@ -68,7 +68,10 @@ private final class SpatialDockTile: NSButton {
         // desktop morph, running indicator and hit target. Native CA drives
         // the bounce without per-frame Swift work or a second animation timer.
         let bounce=CAKeyframeAnimation(keyPath:"transform.translation.y")
-        bounce.values=[0,18,0,6,0,0]
+        // The artwork is a manually added AppKit backing-layer sublayer
+        // (top-down, like the native badge). Negative Y lifts it towards
+        // the screen interior, not towards the bottom bezel.
+        bounce.values=[0,-18,0,-6,0,0]
         bounce.keyTimes=[0,0.16,0.36,0.48,0.60,1]
         bounce.timingFunctions=Array(repeating:CAMediaTimingFunction(name:.easeInEaseOut),count:5)
         bounce.duration=1.45
@@ -79,6 +82,20 @@ private final class SpatialDockTile: NSButton {
         picture.add(bounce,forKey:Self.attentionMotionKey)
     }
     var attentionMotionRunning:Bool {attentionAnimationActive}
+    #if DEBUG
+    func freezeAttentionArtworkForTesting() {
+        let time=picture.convertTime(CACurrentMediaTime(),from:nil)
+        picture.speed=0
+        picture.timeOffset=time
+    }
+    func attentionGeometryForTesting() -> (keyframes:[CGFloat], base:CGRect, peakHit:CGRect, currentArtworkY:CGFloat, currentHit:CGRect) {
+        let keyframes = (picture.animation(forKey:Self.attentionMotionKey) as? CAKeyframeAnimation)?
+            .values?.compactMap { ($0 as? NSNumber).map { CGFloat($0.doubleValue) } } ?? []
+        let peak = keyframes.max(by:{abs($0)<abs($1)}) ?? 0
+        return (keyframes,visibleFrame,hitFrame(artworkTranslationY:peak),
+                picture.presentation()?.transform.m42 ?? 0,hitFrame)
+    }
+    #endif
     func updateBadge(_ value: String?) {
         let next = value.flatMap(SpatialDockBadgePolicy.normalized)
         guard nativeBadge != next else { return }
@@ -128,9 +145,15 @@ private final class SpatialDockTile: NSButton {
     var nativeBadgeIsArtworkChildForTesting: Bool { nativeBadgeLayer.superlayer === picture }
     #endif
     var hitFrame:CGRect {
+        hitFrame(artworkTranslationY: picture.presentation()?.transform.m42 ?? 0)
+    }
+
+    private func hitFrame(artworkTranslationY: CGFloat) -> CGRect {
         let base=visibleFrame
         guard bounds.width > 0, bounds.height > 0 else { return base }
-        let lift = attentionRequested ? max(0,picture.presentation()?.transform.m42 ?? 0) : 0
+        // Convert artwork-local top-down motion to the rail's bottom-up
+        // AppKit hit-test coordinates before extending the click target.
+        let lift = attentionRequested ? max(0,-artworkTranslationY) : 0
         let sx = base.width/bounds.width, sy = base.height/bounds.height
         var hit = base.union(base.offsetBy(dx: 0, dy: lift*sy))
         if !nativeBadgeLayer.isHidden {
@@ -790,6 +813,10 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     func attentionTileForTesting(_ id:SpatialDockRailID)->(ObjectIdentifier,Bool,String?,Int)? {
         guard let tile=tiles[id] else{return nil}
         return (ObjectIdentifier(tile),tile.attentionMotionRunning,tile.accessibilityLabel(),tile.attentionAnimationStarts)
+    }
+    func freezeAttentionArtworkForTesting(_ id:SpatialDockRailID) { tiles[id]?.freezeAttentionArtworkForTesting() }
+    func attentionGeometryForTesting(_ id:SpatialDockRailID) -> (keyframes:[CGFloat], base:CGRect, peakHit:CGRect, currentArtworkY:CGFloat, currentHit:CGRect)? {
+        tiles[id]?.attentionGeometryForTesting()
     }
     var trashTileIdentityForTesting: ObjectIdentifier? { tiles[.trash].map(ObjectIdentifier.init) }
     var trashPictureForTesting: CGImage? { tiles[.trash]?.currentPicture }

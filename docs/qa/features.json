@@ -4528,7 +4528,7 @@
           "regression_reason": "用户明确选择无 More 按钮，旧 testOnlyRealOverflowUsesCompactStableButtonAndPreservesEveryEntry 与 testActualBarFullscreenWidthRecoveryOverflowClickAndOrdinaryRestoration 被边缘自动悬浮滚动、全量图标、实际点击取消及宽度恢复测试替代，而非隐去未测功能。"
         },
         "application_attention": {
-          "target": "真实普通/持续注意力请求：当前普通桌面复用图标或临时呈现未固定远端应用；结束、取消、退出、身份变化后停止；不自动激活/搬窗/切Space，不改变固定项和工作区，Reduce Motion 保留可访问反馈。",
+          "target": "真实普通/持续注意力请求：当前普通桌面复用图标或临时呈现未固定远端应用；朝屏幕内侧向上跳动，角标和点击区域同步；结束、取消、退出、身份变化后停止；不自动激活/搬窗/切Space，不改变固定项和工作区，Reduce Motion 保留可访问反馈。",
           "status": "partial",
           "evidence": [
             {
@@ -4550,6 +4550,12 @@
               "execution": "default"
             },
             {
+              "test": "SpatialDockAttentionTests.testAttentionBounceKeyframesLiftAndHitAreaUseOppositeAxes",
+              "file": "Tests/RegressionTests/SpatialDockAttentionTests.swift",
+              "layer": "N",
+              "execution": "default"
+            },
+            {
               "test": "SpatialDockAttentionTests.testNativeTileBouncePreservesTileAndGlassThenCancels",
               "file": "Tests/RegressionTests/SpatialDockAttentionTests.swift",
               "layer": "N",
@@ -4568,7 +4574,7 @@
               }
             }
           ],
-          "gap": "实机隔离进程真实 LS 请求与非激活原生 Dock controller 已验证；签名版多显示器、全屏边缘、超宽滚动和长时功耗仍待验收，不覆盖真实用户 App。"
+          "gap": "实机隔离进程真实 LS 请求、非激活原生 Dock controller 与隔离窗口实际像素向上位移已验证（FINDERX_ATTENTION_CAPTURE=1）；签名版多显示器、全屏边缘、超宽滚动和长时功耗仍待验收，不覆盖真实用户 App。"
         },
         "native_app_badges": {
           "target": "复用系统 Dock 实际 AXStatusLabel，安装路径身份匹配、数字/自定义标签/清除/异常后恢复，缩放跳动时角标同图标且无重新布局",
