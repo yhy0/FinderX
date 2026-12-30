@@ -16,7 +16,7 @@ REPO = "yhy0/FinderX"
 VERSION_LINE = re.compile(r'(?m)^(  version ")[0-9]+\.[0-9]+\.[0-9]+(")$')
 CHECKSUM_LINE = re.compile(r'(?m)^(  sha256 ")[0-9a-f]{64}(")$')
 CHECKSUM_RECORD = re.compile(rb"([0-9a-f]{64}) [ *]([^\r\n]+)")
-URL_LINE = '  url "https://github.com/yhy0/FinderX/releases/download/v#{version}/Finder-X-v#{version}-macOS-universal.dmg"'
+URL_LINE = '  url "https://finderx.fireline.fun/dl/brew/v#{version}/Finder-X-v#{version}-macOS-universal.dmg"'
 
 
 def asset_map(release):

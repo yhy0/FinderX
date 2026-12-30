@@ -959,9 +959,13 @@
 .ctx-inline-menu{position:static!important;max-height:none!important;width:100%!important}
 .sd-icon{position:relative}
 .sd-ring{
-  width:42px;height:42px;border-radius:12px;display:grid;place-items:center;
+  width:50px;height:50px;border-radius:12px;display:grid;place-items:center;
+  align-self:flex-end;margin-bottom:10px;
   background:rgba(24,29,42,.82);border:.5px solid rgba(255,255,255,.16);
   transition:transform .16s;
+}
+@media (max-width:760px){
+  .sd-ring{width:38px;height:38px}
 }
 .sd-ring:hover{transform:translateY(-3px)}
 @media(max-width:760px){

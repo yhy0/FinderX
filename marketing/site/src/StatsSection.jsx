@@ -39,6 +39,7 @@ const FALLBACK = {
     { tag: 'v0.7.2', publishedAt: '2026-12-29T11:04:35Z', downloads: 153, cumulativeDownloads: 641 },
   ],
   visits: { total: 0, today: 0, daily: [], countries: [], countryCount: 0 },
+  brewInstalls: { total: 0, byTag: [] },
 }
 
 const COUNTRY_META = {
@@ -472,10 +473,12 @@ export default function StatsSection({ language, theme }) {
 
   const data = stats || FALLBACK
   const visits = data.visits || FALLBACK.visits
+  const brewInstalls = data.brewInstalls || FALLBACK.brewInstalls
   const loading = status === 'loading'
   const stars = loading ? null : data.stars
   const downloads = loading ? null : data.totalDownloads
   const visitTotal = loading ? null : visits.total
+  const brewTotal = loading ? null : Number(brewInstalls.total || 0)
 
   const liveLabel = useMemo(() => {
     if (status === 'loading') return t('正在同步 GitHub…', 'Syncing GitHub…')
@@ -512,6 +515,7 @@ export default function StatsSection({ language, theme }) {
           <div>
             <p>{t('发行版下载', 'Release Downloads')}</p>
             <strong>{downloads == null ? '··' : formatNumber(downloads)}</strong>
+            <small className="fx-kpi-brew">{brewTotal == null ? '' : t('含 Homebrew 安装 ' + formatNumber(brewTotal) + ' 次', 'incl. ' + formatNumber(brewTotal) + ' via Homebrew')}</small>
           </div>
           <a href={repo + '/releases'} target="_blank" rel="noreferrer">{t('发行版', 'Releases')}</a>
         </div>

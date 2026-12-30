@@ -343,7 +343,11 @@ async function handleStats(request, env, ctx) {
     return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
   }
   const url = new URL(request.url);
-  const [{ data, cache }, visits] = await Promise.all([getGitHubStats(url.origin, ctx), readVisits(env)]);
+  const [{ data, cache }, visits, brewInstalls] = await Promise.all([
+    getGitHubStats(url.origin, ctx),
+    readVisits(env),
+    readBrewInstalls(env),
+  ]);
   const body = {
     ok: true,
     fetchedAt: data.fetchedAt,
@@ -356,6 +360,7 @@ async function handleStats(request, env, ctx) {
     starHistory: data.starHistory,
     releases: data.releases,
     visits,
+    brewInstalls,
     fallback: Boolean(data.fallback),
     starHistorySource: data.starHistorySource || "events",
   };
@@ -475,6 +480,54 @@ function withAssetType(response, pathname) {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
+
+const BREW_TAG = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const BREW_ASSET = /^Finder-X-[0-9A-Za-z._-]+\.(?:dmg|zip)$/;
+
+async function readBrewInstalls(env) {
+  const empty = { total: 0, byTag: [] };
+  if (!env.DB) return empty;
+  try {
+    const totalRow = await env.DB.prepare("SELECT COALESCE(SUM(count), 0) AS total FROM brew_installs").first();
+    const rows = await env.DB.prepare(
+      "SELECT tag, SUM(count) AS count FROM brew_installs GROUP BY tag ORDER BY tag DESC"
+    ).all();
+    return {
+      total: Number(totalRow?.total || 0),
+      byTag: (rows.results || []).map((row) => ({ tag: row.tag, count: Number(row.count || 0) })),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+async function handleBrewDownload(request, env, ctx, tag, asset) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+  if (!BREW_TAG.test(tag) || !BREW_ASSET.test(asset)) {
+    return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store" } });
+  }
+  if (request.method === "GET" && env.DB) {
+    const day = shanghaiDay();
+    ctx.waitUntil(
+      env.DB.prepare(
+        "INSERT INTO brew_installs (day, tag, asset, count) VALUES (?, ?, ?, 1) ON CONFLICT(day, tag, asset) DO UPDATE SET count = count + 1"
+      )
+        .bind(day, tag, asset)
+        .run()
+        .catch(() => {})
+    );
+  }
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: "https://github.com/yhy0/FinderX/releases/download/" + tag + "/" + asset,
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -488,6 +541,13 @@ export default {
     }
     if (url.pathname === "/api/visit") {
       return handleVisit(request, env);
+    }
+    if (url.pathname.startsWith("/dl/brew/")) {
+      const parts = url.pathname.slice("/dl/brew/".length).split("/");
+      if (parts.length !== 2) {
+        return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store" } });
+      }
+      return handleBrewDownload(request, env, ctx, decodeURIComponent(parts[0]), decodeURIComponent(parts[1]));
     }
 
     const trimmed = url.pathname.replace(/(\/index\.html|\.html|\/)$/, "");
