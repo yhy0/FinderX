@@ -4,7 +4,7 @@
 
 **免费开源的 macOS 原生多分区文件管理器，集成常用效率工具。使用 Swift + AppKit 开发，不依赖 Electron。**
 
-[![Version v0.7.3](https://img.shields.io/badge/version-v0.7.3-blue.svg)](https://github.com/yhy0/FinderX/releases/latest) [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-green.svg)](LICENSE) ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-lightgrey.svg) [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B.svg)](https://ko-fi.com/yhy00)
+[![Version v0.7.3](https://img.shields.io/badge/version-v0.7.3-blue.svg)](https://github.com/yhy0/FinderX/releases/latest) [![GitHub Downloads](https://img.shields.io/github/downloads/yhy0/FinderX/total?label=downloads&color=brightgreen)](https://github.com/yhy0/FinderX/releases) [![GitHub Stars](https://img.shields.io/github/stars/yhy0/FinderX?style=flat&label=stars&color=yellow)](https://github.com/yhy0/FinderX/stargazers) [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-green.svg)](LICENSE) ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-lightgrey.svg) [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B.svg)](https://ko-fi.com/yhy00)
 
 ![Finder X 多分区工作区预览](Resources/Preview.png)
 

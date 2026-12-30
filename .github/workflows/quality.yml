@@ -2,7 +2,27 @@ name: Finder X Quality Gate
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'README_CN.md'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'marketing/**'
+      - 'Resources/**'
+      - 'docs/images/**'
+      - 'Casks/**'
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'README_CN.md'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'marketing/**'
+      - 'Resources/**'
+      - 'docs/images/**'
+      - 'Casks/**'
   workflow_dispatch:
 permissions:
   contents: read
