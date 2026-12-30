@@ -221,6 +221,9 @@ final class FeaturePerformanceBoundaryTests: XCTestCase {
         var battery: [Double] = [], presence: [Double] = [], dialog: [Double] = [], startup: [Double] = []
         let config = PresenceConfig(lockOnAwayEnabled: true, wakeOnApproachEnabled: true, pauseMediaOnAway: true,
                                     manualLockGuardEnabled: true, wakeCooldownSeconds: 12)
+        let dev = PresenceTrustedDevice(name: "Watch", peripheralUUID: UUID().uuidString)
+        let nearTel = [PresenceTrustedDeviceTelemetry(device: dev, rawRSSI: -52, smoothedRSSI: -52, state: .near, lastSeen: nil, isTimedOut: false, evidence: .near, ageSeconds: 0.5)]
+        let awayTel = [PresenceTrustedDeviceTelemetry(device: dev, rawRSSI: -88, smoothedRSSI: -88, state: .away, lastSeen: nil, isTimedOut: false, evidence: .weakConfirmed, ageSeconds: 1.0)]
         for i in 0..<1000 {
             let low = i.isMultiple(of: 2)
             var start = CACurrentMediaTime()
@@ -231,11 +234,12 @@ final class FeaturePerformanceBoundaryTests: XCTestCase {
             XCTAssertEqual(decision.isLowBatteryProtectionActive, low)
             XCTAssertEqual(decision.shouldHoldSleepAssertion, !low)
             start = CACurrentMediaTime()
-            let away = PresencePolicyEngine.evaluate(PresencePolicyInput(previousState: .near, currentState: .away,
-                isScreenLocked: false, isDisplayAsleep: false, isSystemAsleep: false, isManualLockGuarded: false,
-                lastWakeTimestamp: nil, now: Double(i), config: config, autoLockAuthorized: low))
+            var sm = AwayLockStateMachine()
+            _ = sm.tick(AwayLockTickInput(now: 1, enabled: true, systemAsleep: false, displayAsleep: false, osScreenLocked: false, scanHealthy: true, physicalHIDIdle: 0, config: config, telemetry: nearTel, lastNearConfirmedAt: [dev.id: 2]))
+            _ = sm.tick(AwayLockTickInput(now: 5, enabled: true, systemAsleep: false, displayAsleep: false, osScreenLocked: false, scanHealthy: true, physicalHIDIdle: 0, config: config, telemetry: awayTel, lastNearConfirmedAt: [dev.id: 2]))
+            let out = sm.tick(AwayLockTickInput(now: 30, enabled: true, systemAsleep: false, displayAsleep: false, osScreenLocked: false, scanHealthy: true, physicalHIDIdle: low ? 30 : 2, config: config, telemetry: awayTel, lastNearConfirmedAt: [dev.id: 2]))
             presence.append((CACurrentMediaTime()-start)*1000)
-            XCTAssertEqual(away.actions, low ? [.lockScreen(pauseMedia: true)] : [])
+            XCTAssertEqual(out.effects, low ? [.lockScreen(pauseMedia: true, isSafetyRelock: false)] : [])
             start = CACurrentMediaTime()
             let path = FileDialogCompanionService.normalizeDialogPath("  \"/tmp/fixture-\(i)\"  ")
             dialog.append((CACurrentMediaTime()-start)*1000)

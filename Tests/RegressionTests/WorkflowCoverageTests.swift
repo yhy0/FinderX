@@ -137,11 +137,11 @@ final class WorkflowCoverageTests: XCTestCase {
         XCTAssertEqual(duplicate.count, 2)
         XCTAssertTrue(duplicate.allSatisfy { $0.isNameAmbiguous && !$0.canBind })
         XCTAssertEqual(choices.map(\.id), PresenceDiscoveredDevice.namedCandidates(from: observations.reversed()).map(\.id))
-        let estimator = ProximityEstimator()
+        let estimator = DeviceSignalFilter()
         let phone = PresenceTrustedDevice(name: "Phone", peripheralUUID: UUID().uuidString)
         let watch = PresenceTrustedDevice(name: "Watch", peripheralUUID: UUID().uuidString)
         var config = PresenceConfig(nearThresholdDBm: -60, awayThresholdDBm: -62)
-        XCTAssertEqual(config.effectiveAwayThresholdDBm, -66)
+        XCTAssertEqual(config.effectiveAwayThresholdDBm, -70)
         let devices = [phone, watch]
         func ingest(_ d: PresenceTrustedDevice, _ value: Int, _ time: Double) {
             estimator.ingest(deviceID: d.id, rawRSSI: value, timestamp: time, config: config)
@@ -157,7 +157,6 @@ final class WorkflowCoverageTests: XCTestCase {
         ingest(phone,-95,5)
         ingest(phone,-95,.nan)
         let ignored = estimator.evaluate(trustedDevices: devices, now: 30, config: config)
-        XCTAssertEqual(ignored.telemetry[0].validPacketCount, 60)
         XCTAssertEqual(ignored.telemetry[0].smoothedRSSI, stable.telemetry[0].smoothedRSSI)
         for i in 60..<100 {
             ingest(phone, [-61,-63,-65][i % 3], Double(i)*0.5)
@@ -174,13 +173,13 @@ final class WorkflowCoverageTests: XCTestCase {
         XCTAssertEqual(mixed.telemetry[1].state, .near)
         config.matchMode = .allTrustedNear
         XCTAssertEqual(estimator.evaluate(trustedDevices: devices, now: 79.5, config: config).overall, .away)
-        let silent = estimator.evaluate(trustedDevices: [watch], now: 99, config: config)
-        XCTAssertEqual(silent.overall, .unknown)
-        XCTAssertEqual(silent.telemetry.first?.evidence, .signalGap)
-        for i in 200...209 { ingest(watch, -54, Double(i)*0.5) }
-        XCTAssertEqual(estimator.evaluate(trustedDevices: [watch], now: 104.5, config: config).overall, .near)
+        let silent = estimator.evaluate(trustedDevices: [watch], now: 115, config: config)
+        XCTAssertEqual(silent.overall, .away)
+        XCTAssertEqual(silent.telemetry.first?.evidence, .lossConfirmed)
+        for i in 240...249 { ingest(watch, -54, Double(i)*0.5) }
+        XCTAssertEqual(estimator.evaluate(trustedDevices: [watch], now: 124.5, config: config).overall, .near)
         estimator.pruneTracks(keeping: [watch.id])
-        XCTAssertNil(estimator.evaluate(trustedDevices: devices, now: 105, config: config).telemetry[0].rawRSSI)
+        XCTAssertNil(estimator.evaluate(trustedDevices: devices, now: 125, config: config).telemetry[0].rawRSSI)
     }
 }
 

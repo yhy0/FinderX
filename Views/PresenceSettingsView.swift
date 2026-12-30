@@ -306,12 +306,12 @@ final class PresenceSettingsView: NSView {
             ),
             SettingsUI.makeRow(
                 title: L("离开自动锁屏", "Auto-Lock on Walk-Away"),
-                subtitle: L("确认离开且 Mac 闲置才锁屏；操作取消本次离开。解锁后重新确认在场设备，避免反复锁屏。", "Lock after confirmed departure and Mac inactivity. Activity cancels that episode. After unlocking, re-confirm nearby devices to prevent repeated locks."),
+                subtitle: L("确认离开且物理键鼠闲置至少 15 秒才锁屏；操作立即取消本次离开。建议在系统“锁定屏幕”设置中将“要求输入密码”设为“立即”，防止锁屏后被意外弹回。", "Locks after confirmed departure and at least 15s of physical input inactivity. Activity cancels immediately. Set macOS “Require password” to “Immediately” so locks stay secure."),
                 control: lockOnAwaySwitch
             ),
             SettingsUI.makeRow(
                 title: L("离开保护时间", "Departure Protection"),
-                subtitle: L("确认离开后按此时间锁屏；严格双设备同时失联可联合确认，单设备失联仍延长保护。期间任何输入均取消。", "Lock after this confirmation delay. In All Devices mode two independent signal gaps may corroborate departure; single-device loss keeps extended protection. Input cancels."),
+                subtitle: L("确认弱信号离开后的最短等待（物理键鼠闲置底线固定 ≥ 15 秒）；纯失联按 30–60 秒自适应保护，期间任何物理输入立即取消。", "Minimum confirmation wait after weak-signal departure (physical inactivity floor ≥ 15s). Pure signal loss uses 30–60s adaptive protection; any physical input cancels."),
                 control: protectionPopup,
                 searchAliases: L("离开延迟 无信号超时 自动锁屏等待 RSSI 阈值", "away delay signal loss timeout auto lock RSSI threshold")
             ),
@@ -402,42 +402,39 @@ final class PresenceSettingsView: NSView {
             let scopeTag = session != nil && scopeCount > 0
                 ? L(" · 本次已布防 \(scopeCount)/\(trusted.count)", " · \(scopeCount)/\(trusted.count) armed this session") : ""
             let displayState = session?.state ?? snap.overallState
-            if snap.lockStatus == .notArmed || (snap.lockStatus == .activityVeto && scopeCount == 0) {
-                // A device's physical "away" label is not a pending lock.
-                // No session baseline means no auto-lock authorization.
+
+            if session?.suspiciousQuickUnlock == true {
+                statusLabel.stringValue = L(
+                    "检测到锁屏后立即被系统弹回 · 请在系统设置将“要求输入密码”设为“立即”（无操作 60s 后将自动补锁）",
+                    "Screen unlocked right after auto-lock · Set macOS “Require password” to “Immediately” (will retry once after 60s idle)"
+                ) + guardTag
+                statusLabel.textColor = .systemOrange
+            } else if snap.lockStatus == .waitingForDevice {
+                let reason = session?.cancelledByActivity == true
+                    ? L("本次离开已被物理操作取消 · 等待重新确认在场", "Departure canceled by physical input · awaiting nearby device")
+                    : snap.lockStatus.title
+                statusLabel.stringValue = reason + guardTag
+                statusLabel.textColor = .secondaryLabelColor
+            } else if snap.lockStatus == .locked || snap.lockStatus == .unavailable || snap.lockStatus == .disabled {
                 statusLabel.stringValue = snap.lockStatus.title + guardTag
                 statusLabel.textColor = .secondaryLabelColor
-            } else if snap.lockStatus == .screenLocked {
-                statusLabel.stringValue = snap.lockStatus.title + guardTag
-                statusLabel.textColor = .secondaryLabelColor
-            } else if snap.lockStatus == .deviceConflict {
-                statusLabel.stringValue = L("设备信号不一致", "Device signals disagree") + guardTag + " · " + snap.lockStatus.title + scopeTag
-                statusLabel.textColor = .secondaryLabelColor
-            } else if snap.lockStatus == .present, session != nil {
+            } else if snap.lockStatus == .armed {
                 statusLabel.stringValue = snap.lockStatus.title + scopeTag +
                     (scopeCount < trusted.count ? L(" · 其余设备暂不参与", " · Other devices not yet participating") : "") + guardTag
                 statusLabel.textColor = .systemGreen
             } else {
-                let eventTag: String
-                if snap.lockStatus != .present && snap.lockStatus != .disabled {
-                    eventTag = " · \(snap.lockStatus.title)"
-                } else {
-                    eventTag = snap.lastEventSummary.map { " · \($0)" } ?? ""
-                }
                 var progressTag = ""
-                if [.confirming,.extendedProtection,.activeUser].contains(snap.lockStatus),
-                   let progress = session?.progress {
+                if snap.lockStatus == .confirming, let progress = session?.progress {
                     var remaining: [String] = []
                     if progress.confirmationRemaining > 0 {
-                        let seconds = progress.confirmationRemaining
-                        remaining.append(L("确认剩余 \(seconds)s", "Confirming: \(seconds)s"))
+                        remaining.append(L("确认剩余 \(progress.confirmationRemaining)s", "Confirming: \(progress.confirmationRemaining)s"))
                     }
                     if let seconds = progress.idleRemaining, seconds > 0 {
-                        remaining.append(L("仍需闲置 \(seconds)s", "Idle needed: \(seconds)s"))
+                        remaining.append(L("物理闲置还需 \(seconds)s", "Physical idle needed: \(seconds)s"))
                     }
                     if !remaining.isEmpty { progressTag = " · " + remaining.joined(separator: " · ") }
                 }
-                statusLabel.stringValue = "\(displayState.title)\(guardTag)\(eventTag)\(progressTag)\(scopeTag)"
+                statusLabel.stringValue = "\(displayState.title)\(guardTag) · \(snap.lockStatus.title)\(progressTag)\(scopeTag)"
                 switch displayState {
                 case .near: statusLabel.textColor = .systemGreen
                 case .away: statusLabel.textColor = .systemOrange
@@ -516,14 +513,11 @@ final class PresenceSettingsView: NSView {
             case .unknown: item.icon.contentTintColor = .secondaryLabelColor
             }
             let rssiText: String
-            if let t, t.evidence == .signalGap || t.evidence == .lossConfirmed {
+            if let t, t.evidence == .lossConfirmed {
                 let age = Int(t.ageSeconds ?? 0)
-                rssiText = t.evidence == .lossConfirmed
-                    ? L("长时间无信号 · \(age)s", "Long signal loss · \(age)s")
-                    : L("信号暂失 · \(age)s · 待确认", "Signal gap · \(age)s · Uncertain")
+                rssiText = L("无信号 · \(age)s", "No signal · \(age)s")
             } else if let t, let smoothed = t.smoothedRSSI {
-                let phase = t.evidence == .weakPending ? L("弱信号确认中", "Confirming weak signal") : t.state.title
-                rssiText = "\(Int(round(smoothed))) dBm · \(phase)"
+                rssiText = "\(Int(round(smoothed))) dBm · \(t.state.title)"
             } else { rssiText = snap.isEnabled ? L("等待信号…", "Waiting…") : L("已暂停", "Paused") }
             let trustedName = PresenceDiscoveryIdentity.readableName(device.name) ?? L("原绑定 · 名称未核实", "Existing binding · name unverified")
             if item.name.stringValue != trustedName { item.name.stringValue = trustedName }

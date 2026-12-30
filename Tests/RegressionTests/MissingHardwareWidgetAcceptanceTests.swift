@@ -194,11 +194,11 @@ final class MissingHardwareWidgetAcceptanceTests: XCTestCase {
         }
         for name: NSAppearance.Name in [.aqua, .darkAqua] {
             view.appearance = NSAppearance(named: name)
-            view.renderLayoutFixture(make(.uncertain, evidence: .signalGap), trusted: [device])
-            XCTAssertTrue(view.layoutFixtureStatus.stringValue.contains(PresenceLockStatus.uncertain.title))
+            view.renderLayoutFixture(make(.confirming, evidence: .lossConfirmed), trusted: [device])
+            XCTAssertTrue(view.layoutFixtureStatus.stringValue.contains(PresenceLockStatus.confirming.title))
             XCTAssertTrue(try XCTUnwrap(view.layoutFixtureDeviceLabels.first).stringValue.contains("21s"))
             XCTAssertFalse(try XCTUnwrap(view.layoutFixtureDeviceLabels.first).stringValue.contains("dBm"))
-            view.renderLayoutFixture(make(.present, guarded: true, evidence: .waiting), trusted: [device])
+            view.renderLayoutFixture(make(.armed, guarded: true, evidence: .waiting), trusted: [device])
             XCTAssertTrue(view.layoutFixtureStatus.stringValue.contains(L("手动锁屏保护中", "Manual Lock Guard")))
             view.renderLayoutFixture(make(.unavailable, authorized: false, powered: false), trusted: [device])
             XCTAssertFalse(view.layoutFixturePermissionButton.isHidden)

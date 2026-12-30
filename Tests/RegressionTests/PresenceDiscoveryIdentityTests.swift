@@ -54,7 +54,7 @@ final class PresenceDiscoveryIdentityTests: XCTestCase {
         let trusted = PresenceTrustedDevice(name: "My Watch", peripheralUUID: "known", bluetoothAddress: "AA:BB:CC:DD:EE:FF")
         let named = observation("known", name: trusted.name, source: .trustedBinding, trusted: true)
         XCTAssertFalse(named.canBind)
-        XCTAssertNil(PresencePolicyEngine.matchTrustedDevice(peripheralUUID: "other", bluetoothAddress: nil, in: [trusted]))
-        XCTAssertEqual(PresencePolicyEngine.matchTrustedDevice(peripheralUUID: "KNOWN", bluetoothAddress: nil, in: [trusted]), 0)
+        XCTAssertNil(DeviceSignalFilter.matchTrustedDevice(peripheralUUID: "other", bluetoothAddress: nil, in: [trusted]))
+        XCTAssertEqual(DeviceSignalFilter.matchTrustedDevice(peripheralUUID: "KNOWN", bluetoothAddress: nil, in: [trusted]), 0)
     }
 }

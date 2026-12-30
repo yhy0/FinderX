@@ -15,10 +15,10 @@ final class ConcurrentWorkflowLoad {
     private let spotlight = SpotlightSearchPanel()
     private let map = SpaceTreemapView(frame: CGRect(x: 0, y: 0, width: 410, height: 250))
     private let mapPanel: NSPanel
-    private let estimator = ProximityEstimator()
+    private let estimator = DeviceSignalFilter()
     private let devices = ["Watch","Phone"].map { PresenceTrustedDevice(name: $0, peripheralUUID: UUID().uuidString) }
     private let observations = WorkflowFixtures.observations(count: 96, now: Date(timeIntervalSince1970: 0))
-    private var gate = PresenceSessionAutoLockGate()
+    private var stateMachine = AwayLockStateMachine()
     private var pendingScans = 0
     private var stopped = false
     private var searchFiles: [FileItem] = []
@@ -122,12 +122,18 @@ final class ConcurrentWorkflowLoad {
             packets += 1
         }
         let reading = estimator.evaluate(trustedDevices: devices, now: now, config: config)
-        let status = gate.evaluate(state: reading.overall, telemetry: reading.telemetry, now: now,
-                                   hidIdle: 0, scanHealthy: true, screenLocked: false, enabled: true)
-        if status == .eligible || reading.overall == .away { issues.insert("false departure") }
+        let output = stateMachine.tick(AwayLockTickInput(
+            now: now, enabled: true, systemAsleep: false, displayAsleep: false,
+            osScreenLocked: false, scanHealthy: true, physicalHIDIdle: 0,
+            config: config, telemetry: reading.telemetry,
+            lastNearConfirmedAt: estimator.lastNearConfirmedTimestamps()
+        ))
+        if output.effects.contains(where: { if case .lockScreen = $0 { return true }; return false }) || reading.overall == .away {
+            issues.insert("false departure")
+        }
         if reading.overall == .near { nearChecks += 1 }
         if reading.telemetry.last?.evidence == .weakConfirmed { weakChecks += 1 }
-        if reading.telemetry.last?.evidence == .signalGap { gapChecks += 1 }
+        if reading.telemetry.last?.evidence == .lossConfirmed || reading.telemetry.last?.evidence == .deadband { gapChecks += 1 }
         if step % 5 == 0 {
             let choices = PresenceDiscoveredDevice.namedCandidates(from: observations)
             if choices.count != 24 || choices.first?.isTrusted != true || choices.contains(where: { !$0.isNamed }) {

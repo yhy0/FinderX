@@ -195,53 +195,39 @@ struct PresenceDiscoveredDevice: Equatable, Identifiable {
     }
 }
 
-/// Why a device is considered near, uncertain or explicitly away. Missing
-/// advertisements are not equivalent to a measurement of distant RSSI.
+/// 单台设备在滤波后的物理信号结论：明确在场、弱信号远离、持续失联或尚不确定。
 enum PresenceSignalEvidence: String, Equatable {
-    case waiting, near, deadband, weakPending, weakConfirmed, signalGap, lossConfirmed
+    case waiting, near, deadband, weakConfirmed, lossConfirmed
 }
 
-/// Why automatic locking is blocked or allowed. A BLE presence label is not
-/// itself authorization to lock an unlocked Mac.
+/// 收敛后的 6 种用户可理解的自动落锁状态，取代原有 14 种晦涩中间状态。
 enum PresenceLockStatus: String, Equatable {
-    case disabled, unavailable, notArmed, present, deviceConflict, uncertain, confirming, extendedProtection, activeUser, activityUnavailable, activityVeto, screenLocked, alreadyAttempted, eligible
+    case disabled
+    case unavailable
+    case waitingForDevice
+    case armed
+    case confirming
+    case locked
 
     var title: String {
         switch self {
-        case .disabled: return L("自动锁屏已关闭", "Auto-lock off")
-        case .unavailable: return L("扫描不可用，暂停自动锁屏", "Scan unavailable · auto-lock paused")
-        case .notArmed: return L("尚无本次会话确认在场设备，自动锁屏暂停", "No confirmed nearby device this session · auto-lock paused")
-        case .present: return L("在场保护中", "Presence confirmed")
-        case .deviceConflict: return L("仍有可信设备在场，暂不锁屏", "A trusted device is still nearby · not locking")
-        case .uncertain: return L("信号不确定，暂不锁屏", "Uncertain signal · not locking")
-        case .confirming: return L("离开确认中，暂不锁屏", "Confirming departure · not locking")
-        case .extendedProtection: return L("设备失联，延长保护中", "Signal loss · extended protection")
-        case .activeUser: return L("Mac 最近有操作，暂不锁屏", "Recent Mac activity · not locking")
-        case .activityUnavailable: return L("无法确认 Mac 闲置，暂不锁屏", "Mac inactivity unavailable · not locking")
-        case .activityVeto: return L("本次离开已被操作取消，等待重新确认在场", "Departure canceled by Mac activity · awaiting confirmed presence")
-        case .screenLocked: return L("屏幕已锁定", "Screen locked")
-        case .alreadyAttempted: return L("本次离开已处理", "Departure already handled")
-        case .eligible: return L("已确认离开与闲置", "Departure and inactivity confirmed")
+        case .disabled:
+            return L("自动锁屏已关闭", "Auto-lock off")
+        case .unavailable:
+            return L("蓝牙扫描不可用，暂停自动锁屏", "Scan unavailable · auto-lock paused")
+        case .waitingForDevice:
+            return L("等待确认可信设备在场", "Waiting for confirmed nearby device")
+        case .armed:
+            return L("在场保护中", "Presence armed")
+        case .confirming:
+            return L("离开确认中，暂不锁屏", "Confirming departure · not locking")
+        case .locked:
+            return L("屏幕已锁定", "Screen locked")
         }
     }
 }
 
-/// Monotonic timestamps retained only across a confirmed-near peer's radio
-/// gap. The last receipt and its original soft deadline remain fixed when a
-/// real extreme-weak advertisement returns; a non-extreme receipt invalidates
-/// the anchor even when several packets are coalesced in one callback batch.
-struct PresenceRadioGapAnchor: Equatable {
-    let lastNearPacketTime: TimeInterval
-    let softLossOnset: TimeInterval
-    let nearRSSI: Double
-}
-
-struct PresenceRadioGapEvidence: Equatable {
-    let anchor: PresenceRadioGapAnchor
-    var weakReturnTime: TimeInterval? = nil
-}
-
-/// Live telemetry for a single trusted device.
+/// 单台可信设备的精简实时遥测数据。
 struct PresenceTrustedDeviceTelemetry: Equatable {
     let device: PresenceTrustedDevice
     let rawRSSI: Int?
@@ -250,42 +236,46 @@ struct PresenceTrustedDeviceTelemetry: Equatable {
     let lastSeen: Date?
     let isTimedOut: Bool
     var evidence: PresenceSignalEvidence = .waiting
-    var medianRSSI: Double? = nil
     var ageSeconds: TimeInterval? = nil
-    var intervalP90: TimeInterval? = nil
-    var softLossSeconds: TimeInterval = 15
-    var hardLossSeconds: TimeInterval = 60
-    var weakSamples: Int = 0
-    var weakDwellSeconds: TimeInterval = 0
-    var validPacketCount: Int = 0
-    var windowBucketCount: Int = 0
-    var windowMinRSSI: Double? = nil
-    var windowMaxRSSI: Double? = nil
-    var trendDBPerSecond: Double? = nil
-    var radioGapEvidence: PresenceRadioGapEvidence? = nil
-    // Independent weak buckets and a fresh strong near reading, not a hysteretic label.
-    var weakGapCandidate = false
-    var strongNearPacket = false
+    var lossTimeoutSeconds: TimeInterval = 30
 }
 
-/// One meaningful user choice for a confirmed departure. Ambiguous evidence
-/// uses independent protective floors; it does not become a 5-second timer.
+/// 本次解锁会话的布防与倒计时进度快照（供设置页展示）。
+struct PresenceLockSession: Equatable {
+    struct Progress: Equatable {
+        let confirmationRemaining: Int
+        let idleRemaining: Int?
+    }
+    var monitoredDeviceIDs: Set<UUID> = []
+    var state: PresenceState = .unknown
+    var progress: Progress? = nil
+    /// 检测到自动锁屏后 < 5s 内物理输入未归零却收到系统解锁通知（可能系统锁屏密码延迟未设为“立即”或有合成输入弹回）。
+    var suspiciousQuickUnlock: Bool = false
+    /// 本次离席是否因真实物理键鼠操作被取消。
+    var cancelledByActivity: Bool = false
+}
+
+/// 确认离开后的等待时长预设；物理 HID 闲置另行强制 >= 15s 底线以防桌前误锁。
 enum PresenceDepartureProtection {
     static let options = [5, 10, 15]
     static let recommendedSeconds = 10
+    /// 物理 HID 最小闲置底线（秒）：人在桌前看屏幕不操作时绝不因短时 BLE 遮挡误锁。
+    static let minimumPhysicalIdleSeconds: TimeInterval = 15
     static func normalized(_ value: TimeInterval) -> Int {
         guard value.isFinite, value > 0 else { return recommendedSeconds }
         return options.first(where: { TimeInterval($0) >= value }) ?? 15
     }
 }
 
-/// Configuration for the proximity estimator and policy engine.
+/// 设备感知与自动落锁核心配置（固定物理边界参数，不暴露多余技术旋钮）。
 struct PresenceConfig: Equatable {
-    var nearThresholdDBm: Int = -64
-    var awayThresholdDBm: Int = -75
-    var nearConfirmSeconds: TimeInterval = 1.2
-    var awayConfirmSeconds: TimeInterval = 6.0
-    var signalLossTimeoutSeconds: TimeInterval = 15.0
+    /// 宽迟滞阈值（13 dB）：减少人体遮挡与桌面多径反射导致的边界抖动。
+    var nearThresholdDBm: Int = -65
+    var awayThresholdDBm: Int = -78
+    var nearConfirmSeconds: TimeInterval = 1.5
+    var awayConfirmSeconds: TimeInterval = 8.0
+    var minLossTimeoutSeconds: TimeInterval = 30.0
+    var maxLossTimeoutSeconds: TimeInterval = 60.0
     var matchMode: PresenceDeviceMatchMode = .anyTrustedNear
     var lockOnAwayEnabled: Bool = true
     var wakeOnApproachEnabled: Bool = false
@@ -298,9 +288,14 @@ struct PresenceConfig: Equatable {
         TimeInterval(PresenceDepartureProtection.normalized(departureProtectionSeconds))
     }
 
-    /// Enforces a minimum 6 dB Schmitt hysteresis gap so near/away thresholds never overlap.
+    /// 物理 HID 闲置底线：至少 15 秒，且不低于用户所选保护时间。
+    var effectivePhysicalIdleSeconds: TimeInterval {
+        max(PresenceDepartureProtection.minimumPhysicalIdleSeconds, effectiveProtectionSeconds)
+    }
+
+    /// 强制保留至少 10 dB 施密特回差，防止靠近/离开阈值贴近引发震荡。
     var effectiveAwayThresholdDBm: Int {
-        min(awayThresholdDBm, nearThresholdDBm - 6)
+        min(awayThresholdDBm, nearThresholdDBm - 10)
     }
 }
 

@@ -101,8 +101,8 @@ final class SettingsChangeTests: XCTestCase {
         defaults.set(45, forKey: "FinderX.presenceSignalLossTimeoutSeconds")
         let settings = AppSettings(defaults: defaults, notificationCenter: NotificationCenter())
         XCTAssertEqual(settings.presenceDepartureProtectionSeconds, 15)
-        XCTAssertEqual(PresenceConfig().nearThresholdDBm, -64)
-        XCTAssertEqual(PresenceConfig().awayThresholdDBm, -75)
+        XCTAssertEqual(PresenceConfig().nearThresholdDBm, -65)
+        XCTAssertEqual(PresenceConfig().awayThresholdDBm, -78)
         settings.presenceDepartureProtectionSeconds = 5
         let reopened = AppSettings(defaults: defaults, notificationCenter: NotificationCenter())
         XCTAssertEqual(reopened.presenceDepartureProtectionSeconds, 5)

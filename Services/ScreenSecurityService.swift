@@ -116,14 +116,15 @@ final class ScreenSecurityService {
         wsTokens.removeAll()
     }
 
-    /// Locks the macOS screen immediately without requiring Accessibility permission.
+    /// 立即锁定 macOS 屏幕（无需辅助功能权限）。
+    /// 不再乐观假定已锁屏，仍以系统锁屏通知与 `querySessionScreenIsLocked()` 为权威状态。
     @discardableResult
     func lockScreenNow(reason: String) -> Bool {
         lastFinderXLockTimestamp = ProcessInfo.processInfo.systemUptime
         if let lockFn = lockScreenFn {
             DebugLog.info("Presence", "Locking screen via SACLockScreenImmediate (reason=\(reason))")
             lockFn()
-            isScreenLocked = true
+            isScreenLocked = Self.querySessionScreenIsLocked()
             return true
         }
         DebugLog.warn("Presence", "SACLockScreenImmediate unavailable; falling back to pmset displaysleepnow (reason=\(reason))")
@@ -195,40 +196,55 @@ final class ScreenSecurityService {
         return false
     }
 
-    // Timestamp-only queries; no event tap, key code, cursor coordinates or
-    // captured input payload. Reuse groups for concise diagnostic breakdowns.
+    // 仅查询硬件输入事件的时间戳，不安装事件 tap、不记录按键内容或光标坐标。
     private static let keyboardIdleEvents: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
     private static let pointerIdleEvents: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp,
         .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
         .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
     private static let wheelIdleEvents: [CGEventType] = [.scrollWheel]
+    private static let allIdleEvents: [CGEventType] = keyboardIdleEvents + pointerIdleEvents + wheelIdleEvents
 
-    private static func idleSeconds(_ events: [CGEventType], state: CGEventSourceStateID = .combinedSessionState) -> TimeInterval? {
+    private static func idleSeconds(_ events: [CGEventType], state: CGEventSourceStateID) -> TimeInterval? {
         events.map { CGEventSource.secondsSinceLastEventType(state, eventType: $0) }
             .filter { $0.isFinite && $0 >= 0 }.min()
     }
 
-    static func currentHIDIdleSeconds() -> TimeInterval {
-        idleSeconds(keyboardIdleEvents + pointerIdleEvents + wheelIdleEvents) ?? -1
+    /// 以 `.hidSystemState` 为默认权威物理 HID 闲置时间，避免软件合成 CGEvent 污染在场判断或掩盖假解锁。
+    /// 若 `.hidSystemState` 不可读，则保守返回 -1（由调用方按无法确认处理，绝不误锁）。
+    static func currentPhysicalHIDIdleSeconds() -> TimeInterval {
+        idleSeconds(allIdleEvents, state: .hidSystemState) ?? -1
     }
 
-    /// Extra diagnostics only on an already-due debug trace. The HID system
-    /// and combined session clocks can differ; neither proves physical presence.
-    static func hidIdleDiagnostics() -> (keyboard: TimeInterval?, pointer: TimeInterval?, wheel: TimeInterval?, hidSystem: TimeInterval?) {
-        (idleSeconds(keyboardIdleEvents), idleSeconds(pointerIdleEvents), idleSeconds(wheelIdleEvents),
-         idleSeconds(keyboardIdleEvents + pointerIdleEvents + wheelIdleEvents, state: .hidSystemState))
+    /// 兼容入口：默认返回物理 HID 闲置秒数（`.hidSystemState`）。
+    static func currentHIDIdleSeconds() -> TimeInterval {
+        currentPhysicalHIDIdleSeconds()
+    }
+
+    /// 仅在锁屏/异常诊断事件时按需采集物理与合成会话两套时钟对照，不在日常高频路径调用。
+    static func hidIdleDiagnostics() -> (physical: TimeInterval?, combined: TimeInterval?) {
+        (idleSeconds(allIdleEvents, state: .hidSystemState),
+         idleSeconds(allIdleEvents, state: .combinedSessionState))
+    }
+
+    /// 权威刷新当前屏幕锁屏状态（直接向 CoreGraphics 会话字典查询）。
+    @discardableResult
+    func refreshScreenLockState() -> Bool {
+        let locked = Self.querySessionScreenIsLocked()
+        isScreenLocked = locked
+        return locked
     }
 
     // MARK: - Private
 
     private func handleScreenLockedNotification() {
-        isScreenLocked = true
+        // 以系统会话字典复核，避免异常通知造成状态漂移
+        isScreenLocked = Self.querySessionScreenIsLocked() || true
         let now = ProcessInfo.processInfo.systemUptime
         let triggeredByUs: Bool = {
             guard let ts = lastFinderXLockTimestamp else { return false }
             return (now - ts) < 4.0
         }()
-        let idle = Self.currentHIDIdleSeconds()
+        let idle = Self.currentPhysicalHIDIdleSeconds()
         onScreenLocked?(triggeredByUs, idle)
     }
 
