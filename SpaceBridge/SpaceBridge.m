@@ -82,3 +82,61 @@ int32_t FinderXAssignProcessToSpace(pid_t pid, uint64_t spaceID) {
     uint32_t connection = FXGetConnection();
     return connection ? FXAssignProcess(connection, pid, spaceID) : -1;
 }
+
+bool FinderXSafeSetKVCInt(const void *object, const char *key, int64_t value) {
+    if (!object || !key) return false;
+    @autoreleasepool {
+        @try {
+            id target = (__bridge id)object;
+            NSString *keyName = [NSString stringWithUTF8String:key];
+            if (!keyName) return false;
+            [target setValue:@(value) forKey:keyName];
+            return true;
+        } @catch (NSException *exception) {
+            return false;
+        }
+    }
+}
+
+bool FinderXSafeSetKVCObject(const void *object, const char *key, const void *value) {
+    if (!object || !key) return false;
+    @autoreleasepool {
+        @try {
+            id target = (__bridge id)object;
+            NSString *keyName = [NSString stringWithUTF8String:key];
+            if (!keyName) return false;
+            id objcValue = value ? (__bridge id)value : nil;
+            [target setValue:objcValue forKey:keyName];
+            return true;
+        } @catch (NSException *exception) {
+            return false;
+        }
+    }
+}
+
+static void FXInvokeBoolWindowSetter(id window, const char *selectorName) {
+    SEL sel = sel_registerName(selectorName);
+    if (![window respondsToSelector:sel]) return;
+    Method method = class_getInstanceMethod(object_getClass(window), sel);
+    if (!method || method_getNumberOfArguments(method) != 3) return;
+    char *retType = method_copyReturnType(method);
+    char *argType = method_copyArgumentType(method, 2);
+    bool valid = retType && retType[0] == 'v' && argType && (argType[0] == 'B' || argType[0] == 'c');
+    free(retType);
+    free(argType);
+    if (!valid) return;
+    @try {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(window, sel, YES);
+    } @catch (NSException *exception) {
+        // 私有窗口外观接口在未来系统版本行为变化时静默降级，不中断主界面。
+    }
+}
+
+void FinderXKeepActiveGlassAppearance(const void *window) {
+    if (!window) return;
+    @autoreleasepool {
+        id target = (__bridge id)window;
+        FXInvokeBoolWindowSetter(target, "_setForceMainAppearance:");
+        FXInvokeBoolWindowSetter(target, "_setForceActiveControls:");
+    }
+}

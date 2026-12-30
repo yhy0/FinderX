@@ -446,6 +446,49 @@ final class SpatialDockSystemActivityProvider {
         }
     }
 
+    /// 供控制中心展开时按需查询未来 30 分钟内的最近一场会议。
+    /// 严守权限与隐私铁律：仅在已获 EventKit 授权时查询，绝不主动弹 TCC 权限弹窗，也不落盘日志。
+    static func queryUpcomingMeetingForControlCenter(
+        horizon: TimeInterval = 30 * 60,
+        completion: @escaping @MainActor @Sendable (SpatialDockUpcomingMeeting?) -> Void
+    ) {
+        DispatchQueue.global(qos: .utility).async {
+            guard SpatialDockCalendarWorker.hasReadAccess else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let now = Date()
+            let store = EKEventStore()
+            let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-5 * 60), end: now.addingTimeInterval(horizon), calendars: nil)
+            let events = store.events(matching: predicate)
+            var candidates: [SpatialDockUpcomingMeeting] = []
+            for event in events {
+                guard !event.isAllDay, event.status != .canceled,
+                      let start = event.startDate, let end = event.endDate,
+                      end > now, end > start,
+                      start.timeIntervalSince(now) <= horizon else { continue }
+                let title = (event.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let meetingURL = MeetingLinkExtractor.extract(url: event.url, location: event.location, notes: event.notes)
+                let key = "\(event.eventIdentifier ?? title)|\(Int(start.timeIntervalSince1970))"
+                candidates.append(SpatialDockUpcomingMeeting(
+                    key: key,
+                    title: title.isEmpty ? L("即将开始的日程", "Upcoming Event") : String(title.prefix(80)),
+                    start: start,
+                    meetingURL: meetingURL
+                ))
+            }
+            // 优先返回含会议链接且最早开始的会议，否则返回最近一场日程。
+            let ordered = candidates.sorted { lhs, rhs in
+                let lhsHasURL = lhs.meetingURL != nil
+                let rhsHasURL = rhs.meetingURL != nil
+                if lhsHasURL != rhsHasURL { return lhsHasURL }
+                return lhs.start < rhs.start
+            }
+            let chosen = SpatialDockCalendarWorker.hasReadAccess ? ordered.first : nil
+            DispatchQueue.main.async { completion(chosen) }
+        }
+    }
+
     struct PressureSource {
         let subscribe: (Bool, @escaping (SystemPressureSample) -> Void) -> UUID
         let setResourceUsage: (UUID, Bool) -> Void

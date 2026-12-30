@@ -259,6 +259,7 @@ final class IslandHoverRootView: NSView {
         }
     }
     var onHover: ((Bool) -> Void)?
+    var onScrollWheel: ((CGFloat) -> Void)?
     private var area: NSTrackingArea?
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -270,4 +271,13 @@ final class IslandHoverRootView: NSView {
     }
     override func mouseEntered(with event: NSEvent) { if tracksIsland { onHover?(true) } }
     override func mouseExited(with event: NSEvent) { if tracksIsland { onHover?(false) } }
+    override func scrollWheel(with event: NSEvent) {
+        if AppSettings.shared.dynamicIslandHUDEnabled,
+           AppSettings.shared.islandScrollVolumeEnabled,
+           abs(event.scrollingDeltaY) > 0.1 {
+            onScrollWheel?(event.scrollingDeltaY)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
 }

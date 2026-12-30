@@ -15,6 +15,11 @@ bool FinderXRequestWindowSpaceMove(uint32_t windowID, uint64_t spaceID);
 /// resolved at runtime. A zero result means accepted, not yet verified.
 bool FinderXSupportsProcessSpaceAssignment(void);
 int32_t FinderXAssignProcessToSpace(pid_t pid, uint64_t spaceID);
+/// 使用 Objective-C @try/@catch 隔离私有 KVC 属性写入，防止系统行为变更抛出未捕获 NSException。
+bool FinderXSafeSetKVCInt(const void *object, const char *key, int64_t value);
+bool FinderXSafeSetKVCObject(const void *object, const char *key, const void *value);
+/// 校验方法签名并通过 Objective-C @try/@catch 维持非激活窗口液态玻璃的活跃渲染外观，替代 Swift 裸函数指针强转。
+void FinderXKeepActiveGlassAppearance(const void *window);
 #ifdef __cplusplus
 }
 #endif

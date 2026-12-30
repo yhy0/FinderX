@@ -227,6 +227,10 @@ enum AppSettingsKey: String, CaseIterable {
     case fileShelfRemoveAfterDragOut
     case dynamicIslandHUDEnabled
     case notchControlCenterHoverEnabled
+    case notchDropZoneEnabled
+    case islandInputSourceHUDEnabled
+    case islandScreenshotPreviewEnabled
+    case islandScrollVolumeEnabled
     case externalDisplayDeepDimmingEnabled
     case systemMediaVolumeHUDEnabled
     case presenceEnabled
@@ -252,7 +256,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .debugLoggingEnabled: return .debug
         case .developerIndexGuardEnabled, .developerIndexGuardNotificationsEnabled, .developerIndexGuardReminderHistory, .developerIndexGuardRoots, .developerIndexGuardCustomDirectories: return .indexGuard
         case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .spotlightGitHubSearchAlias, .spotlightGoogleSearchAlias, .windowManagementEnabled, .windowManagementShortcuts: return .spotlight
-        case .dynamicIslandHUDEnabled, .notchControlCenterHoverEnabled, .externalDisplayDeepDimmingEnabled, .systemMediaVolumeHUDEnabled: return .hud
+        case .dynamicIslandHUDEnabled, .notchControlCenterHoverEnabled, .notchDropZoneEnabled, .islandInputSourceHUDEnabled, .islandScreenshotPreviewEnabled, .islandScrollVolumeEnabled, .externalDisplayDeepDimmingEnabled, .systemMediaVolumeHUDEnabled: return .hud
         case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
         case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
         case .dockClickMinimizeEnabled, .dockHoverWindowListEnabled, .dockHoverChromeProfileLabelsEnabled, .spatialDockEnabled, .spatialDockMode, .spatialDockAppMoveMode, .spatialDockHidesNativeDock, .dockClickBehavior, .dockClickFallbackToHide, .dockClickExcludedApps: return .dock
@@ -443,7 +447,11 @@ final class AppSettings {
             Keys.fileShelfRemoveAfterDragOut.storageKey: false,
             Keys.dynamicIslandHUDEnabled.storageKey: true,
             Keys.notchControlCenterHoverEnabled.storageKey: true,
-            Keys.externalDisplayDeepDimmingEnabled.storageKey: false,
+            Keys.notchDropZoneEnabled.storageKey: true,
+            Keys.islandInputSourceHUDEnabled.storageKey: true,
+            Keys.islandScreenshotPreviewEnabled.storageKey: true,
+            Keys.islandScrollVolumeEnabled.storageKey: false,
+            Keys.externalDisplayDeepDimmingEnabled.storageKey: true,
             Keys.systemMediaVolumeHUDEnabled.storageKey: true,
             Keys.presenceEnabled.storageKey: false,
             Keys.presenceLockOnAwayEnabled.storageKey: true,
@@ -1400,9 +1408,31 @@ final class AppSettings {
         set { setAndNotify(newValue, key: .notchControlCenterHoverEnabled) }
     }
 
+    var notchDropZoneEnabled: Bool {
+        get { defaults.bool(forKey: Keys.notchDropZoneEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .notchDropZoneEnabled) }
+    }
+
+    var islandInputSourceHUDEnabled: Bool {
+        get { defaults.bool(forKey: Keys.islandInputSourceHUDEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .islandInputSourceHUDEnabled) }
+    }
+
+    var islandScreenshotPreviewEnabled: Bool {
+        get { defaults.bool(forKey: Keys.islandScreenshotPreviewEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .islandScreenshotPreviewEnabled) }
+    }
+
+    /// 悬停在顶部灵动岛/悬浮胶囊上滚轮微调音量（默认关闭，防止浏览网页时误触）。
+    var islandScrollVolumeEnabled: Bool {
+        get { defaults.bool(forKey: Keys.islandScrollVolumeEnabled.storageKey) }
+        set { setAndNotify(newValue, key: .islandScrollVolumeEnabled) }
+    }
+
+    /// 外接显示器深度调光作为默认无缝底层能力始终开启（避免历史持久化 false 锁死低亮度曲线）。
     var externalDisplayDeepDimmingEnabled: Bool {
-        get { defaults.bool(forKey: Keys.externalDisplayDeepDimmingEnabled.storageKey) }
-        set { setAndNotify(newValue, key: .externalDisplayDeepDimmingEnabled) }
+        get { true }
+        set { setAndNotify(true, key: .externalDisplayDeepDimmingEnabled) }
     }
 
     var systemMediaVolumeHUDEnabled: Bool {

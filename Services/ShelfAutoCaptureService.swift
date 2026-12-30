@@ -108,8 +108,18 @@ final class ShelfAutoCaptureService {
     }
 
     private func deliverCapture(_ url: URL) {
-        if let fixture { fixture.deliver(url) }
-        else { ShelfCaptureOverlayController.shared.present(urls: [url], kind: .screenshot) }
+        if let fixture {
+            fixture.deliver(url)
+            return
+        }
+        // 开启灵动岛截图轻预览时，直接静默收入暂存架并在顶部灵动岛展示 4 秒轻卡片，避免与独立浮窗重叠。
+        let settings = AppSettings.shared
+        if settings.dynamicIslandHUDEnabled && settings.islandScreenshotPreviewEnabled {
+            _ = FileShelfService.shared.add(urls: [url])
+            DynamicIslandHUD.shared.showScreenshotPreview(url: url)
+        } else {
+            ShelfCaptureOverlayController.shared.present(urls: [url], kind: .screenshot)
+        }
     }
 
     func start() {

@@ -30,7 +30,34 @@ final class DisplayBrightnessService: @unchecked Sendable {
     private let topologyLock = NSLock()
     private var topologyGeneration: UInt64 = 0
     private var topology: UInt64 { topologyLock.lock(); defer { topologyLock.unlock() }; return topologyGeneration }
-    private func topologyChanged() { topologyLock.lock(); topologyGeneration &+= 1; topologyLock.unlock() }
+    private func topologyChanged() {
+        topologyLock.lock()
+        topologyGeneration &+= 1
+        topologyLock.unlock()
+        // 显示器拓扑变化时清空旧的 DDC 最大值缓存与待写目标，避免误用旧端口参数。
+        writeStateLock.lock()
+        ddcMaximumCache.removeAll()
+        pendingWrites.removeAll()
+        writeStateLock.unlock()
+    }
+    private struct PendingWrite {
+        let display: Display
+        let level: Double
+        let lease: WriteLease
+        let verifyReadback: Bool
+        let ticket: UInt64
+        let completion: @MainActor (Double?) -> Void
+    }
+    private struct DDCMaxCacheEntry {
+        let identity: String
+        let topology: UInt64
+        let maximum: UInt16
+    }
+    private let writeStateLock = NSLock()
+    private var pendingWrites: [UInt32: PendingWrite] = [:]
+    private var activeWriters: Swift.Set<UInt32> = []
+    private var writeTicketCounter: UInt64 = 0
+    private var ddcMaximumCache: [UInt32: DDCMaxCacheEntry] = [:]
     private init() {
         CGDisplayRegisterReconfigurationCallback({ _,_,context in
             guard let context else { return }
@@ -161,6 +188,10 @@ final class DisplayBrightnessService: @unchecked Sendable {
                 }
                 if !d.builtIn, let (entry, path) = self.endpoint(d.id),
                    let service = self.service(entry), let value = self.read(service) {
+                    // 缓存已验证的 DDC 最大亮度刻度，避免拖动写入时每次额外耗时 60ms 先发读包。
+                    self.writeStateLock.lock()
+                    self.ddcMaximumCache[d.id] = DDCMaxCacheEntry(identity: d.identity, topology: epoch, maximum: value.maximum)
+                    self.writeStateLock.unlock()
                     return Display(id: d.id, name: d.name, identity: d.identity, builtIn: false, level: Double(value.current)/Double(value.maximum), route: .ddc(entry, path), topology: epoch)
                 }
                 return d
@@ -168,12 +199,68 @@ final class DisplayBrightnessService: @unchecked Sendable {
             DispatchQueue.main.async { completion(self.topology == epoch ? result : []) }
         }
     }
-    /// Readback is the displayed truth. The caller may submit only explicit
-    /// user adjustments; stale or disconnected identities never write.
-    func set(_ display: Display, level: Double, lease: WriteLease, completion: @escaping @MainActor (Double?) -> Void) {
-        queue.async {
-            let result = self.setHardware(display, level: level, lease: lease)
-            DispatchQueue.main.async { completion(result) }
+    /// 按屏幕 ID 合并最新目标值（coalesce latest target）：拖动过程中连续产生的新亮度直接覆盖未发出的旧中间值，
+    /// 彻底杜绝外接屏 DDC/CI 串行队列堆积导致的“回退再慢慢自己动”。
+    func set(
+        _ display: Display,
+        level: Double,
+        lease: WriteLease,
+        verifyReadback: Bool = false,
+        completion: @escaping @MainActor (Double?) -> Void
+    ) {
+        let shouldDispatch: Bool
+        writeStateLock.lock()
+        writeTicketCounter &+= 1
+        let ticket = writeTicketCounter
+        pendingWrites[display.id] = PendingWrite(
+            display: display,
+            level: level,
+            lease: lease,
+            verifyReadback: verifyReadback,
+            ticket: ticket,
+            completion: completion
+        )
+        if activeWriters.contains(display.id) {
+            shouldDispatch = false
+        } else {
+            activeWriters.insert(display.id)
+            shouldDispatch = true
+        }
+        writeStateLock.unlock()
+
+        if shouldDispatch {
+            queue.async { [weak self] in
+                self?.drainWrites(for: display.id)
+            }
+        }
+    }
+
+    private func drainWrites(for displayID: UInt32) {
+        while true {
+            writeStateLock.lock()
+            guard let request = pendingWrites.removeValue(forKey: displayID) else {
+                activeWriters.remove(displayID)
+                writeStateLock.unlock()
+                return
+            }
+            writeStateLock.unlock()
+
+            let result = setHardware(
+                request.display,
+                level: request.level,
+                lease: request.lease,
+                verifyReadback: request.verifyReadback
+            )
+
+            // 若在写入期间用户已提交更新的目标值，则直接跳过旧中间帧的 UI 回调，继续冲刺最新目标。
+            writeStateLock.lock()
+            let hasNewerPending = (pendingWrites[displayID] != nil)
+            writeStateLock.unlock()
+            if !hasNewerPending {
+                DispatchQueue.main.async {
+                    request.completion(result)
+                }
+            }
         }
     }
     /// DDC luminance is the display's OSD setting, not a measurement of
@@ -192,23 +279,46 @@ final class DisplayBrightnessService: @unchecked Sendable {
               topology.map({$0 == display.topology}) ?? true, lease?.valid ?? true else { return nil }
         return min(1, max(minimumLevel(display.route), requested))
     }
-    private func setHardware(_ display: Display, level: Double, lease: WriteLease) -> Double? {
+    private func cachedDDCMaximum(for display: Display) -> UInt16? {
+        writeStateLock.lock()
+        defer { writeStateLock.unlock() }
+        guard let entry = ddcMaximumCache[display.id],
+              entry.identity == display.identity,
+              entry.topology == display.topology,
+              entry.maximum > 0 else { return nil }
+        return entry.maximum
+    }
+    private func setHardware(_ display: Display, level: Double, lease: WriteLease, verifyReadback: Bool) -> Double? {
         func valid() -> Bool { lease.valid && topology == display.topology && Self.identity(display.id) == display.identity }
-        guard valid(), let level = Self.authorizedLevel(display, liveIdentity: Self.identity(display.id), requested: level, topology:topology,lease:lease) else { return nil }
+        guard valid(), let level = Self.authorizedLevel(display, liveIdentity: Self.identity(display.id), requested: level, topology: topology, lease: lease) else { return nil }
         switch display.route {
         case .native:
             guard nativeRead(display.id) != nil, valid(),
                   let set = symbol(displayServices, "DisplayServicesSetBrightness", Set.self),
                   set(display.id, Float(level)) == 0 else { return nil }
-            return nativeRead(display.id)
+            return verifyReadback ? nativeRead(display.id) : level
         case .ddc(let entry, let path):
             guard let (liveEntry, livePath) = endpoint(display.id), liveEntry == entry, livePath == path,
-                  let service = service(entry), let value = read(service),
+                  let service = service(entry),
                   valid() else { return nil }
-            let target = Self.ddcTarget(level: level, maximum: value.maximum)
+            let maximum: UInt16
+            if let cached = cachedDDCMaximum(for: display) {
+                maximum = cached
+            } else if let value = read(service), valid() {
+                maximum = value.maximum
+                writeStateLock.lock()
+                ddcMaximumCache[display.id] = DDCMaxCacheEntry(identity: display.identity, topology: display.topology, maximum: value.maximum)
+                writeStateLock.unlock()
+            } else {
+                return nil
+            }
+            let target = Self.ddcTarget(level: level, maximum: maximum)
             guard valid(), send(service, value: target, stillValid: valid) else { return nil }
-            usleep(70_000)
-            return read(service).map { Double($0.current)/Double($0.maximum) }
+            if verifyReadback {
+                usleep(70_000)
+                return read(service).map { Double($0.current) / Double($0.maximum) }
+            }
+            return Double(target) / Double(maximum)
         case nil: return nil
         }
     }

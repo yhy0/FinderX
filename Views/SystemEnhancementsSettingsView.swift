@@ -13,7 +13,10 @@ final class SystemEnhancementsSettingsView: NSObject {
     // MARK: - Dynamic Island & System HUD Controls
     private let dynamicIslandHUDSwitch = NSSwitch()
     private let notchControlCenterHoverSwitch = NSSwitch()
-    private let deepDimmingSwitch = NSSwitch()
+    private let notchDropZoneSwitch = NSSwitch()
+    private let islandInputSourceHUDSwitch = NSSwitch()
+    private let islandScreenshotPreviewSwitch = NSSwitch()
+    private let islandScrollVolumeSwitch = NSSwitch()
     private let systemMediaVolumeHUDSwitch = NSSwitch()
 
     // MARK: - File Shelf Lifecycle & Auto-Capture Controls
@@ -102,8 +105,14 @@ final class SystemEnhancementsSettingsView: NSObject {
 
         notchControlCenterHoverSwitch.target = self
         notchControlCenterHoverSwitch.action = #selector(notchControlCenterHoverChanged)
-        deepDimmingSwitch.target = self
-        deepDimmingSwitch.action = #selector(deepDimmingChanged)
+        notchDropZoneSwitch.target = self
+        notchDropZoneSwitch.action = #selector(notchDropZoneChanged)
+        islandInputSourceHUDSwitch.target = self
+        islandInputSourceHUDSwitch.action = #selector(islandInputSourceHUDChanged)
+        islandScreenshotPreviewSwitch.target = self
+        islandScreenshotPreviewSwitch.action = #selector(islandScreenshotPreviewChanged)
+        islandScrollVolumeSwitch.target = self
+        islandScrollVolumeSwitch.action = #selector(islandScrollVolumeChanged)
         systemMediaVolumeHUDSwitch.target = self
         systemMediaVolumeHUDSwitch.action = #selector(systemMediaVolumeHUDChanged)
 
@@ -119,9 +128,24 @@ final class SystemEnhancementsSettingsView: NSObject {
                 control: notchControlCenterHoverSwitch
             ),
             SettingsUI.makeRow(
-                title: L("外接显示器深度调光", "External Display Deep Dimming"),
-                subtitle: L("适用于支持 DDC/CI 的外接屏。硬件背光到底后逐步降低画面亮度；关闭、锁屏、断连或退出即取消软件调光。", "For DDC/CI external screens: software dimming below hardware minimum. Clears when disabled, locked, disconnected or Finder X quits."),
-                control: deepDimmingSwitch
+                title: L("文件拖向顶部灵动岛三区展开", "Drag Files to Top Island Three-Zone Drop"),
+                subtitle: L("拖动文件逼近屏幕顶部中央时，弹性展开「暂存架 / 隔空投送 / 快转压缩」三个投递靶区", "Expands Shelf, AirDrop, and Quick Convert/Compress drop zones when dragging files near the top center"),
+                control: notchDropZoneSwitch
+            ),
+            SettingsUI.makeRow(
+                title: L("输入法切换走灵动岛瞬态提示", "Route Input Source Switch to Dynamic Island"),
+                subtitle: L("开启后由顶部灵动岛统一呈现输入法切换瞬态，自动抑制独立输入法浮窗避免重叠", "Displays input source transitions in the top Dynamic Island instead of a separate floating pill"),
+                control: islandInputSourceHUDSwitch
+            ),
+            SettingsUI.makeRow(
+                title: L("新截图在灵动岛展示 4 秒轻预览卡片", "Show 4s Screenshot Preview Card in Dynamic Island"),
+                subtitle: L("自动捕获新截图后在顶部展示可拖出缩略图及 OCR / 隔空投送 / 留架快捷操作", "Displays a 4-second draggable thumbnail card with OCR, AirDrop, and Keep actions for newly captured screenshots"),
+                control: islandScreenshotPreviewSwitch
+            ),
+            SettingsUI.makeRow(
+                title: L("悬停灵动岛滚轮微调音量", "Scroll on Dynamic Island to Adjust Volume"),
+                subtitle: L("默认关闭防误触。开启后将鼠标移至顶部灵动岛并滚动滚轮即可平滑微调系统输出音量", "Off by default to prevent accidental scrolling. When enabled, scroll over the top island to adjust volume"),
+                control: islandScrollVolumeSwitch
             ),
             SettingsUI.makeRow(
                 title: L("系统音量、亮度与媒体播放灵动岛", "System Volume, Brightness & Now Playing Island"),
@@ -355,7 +379,14 @@ final class SystemEnhancementsSettingsView: NSObject {
         dynamicIslandHUDSwitch.state = s.dynamicIslandHUDEnabled ? .on : .off
         notchControlCenterHoverSwitch.state = s.notchControlCenterHoverEnabled ? .on : .off
         notchControlCenterHoverSwitch.isEnabled = s.dynamicIslandHUDEnabled
-        deepDimmingSwitch.state = s.externalDisplayDeepDimmingEnabled ? .on : .off
+        notchDropZoneSwitch.state = s.notchDropZoneEnabled ? .on : .off
+        notchDropZoneSwitch.isEnabled = s.dynamicIslandHUDEnabled
+        islandInputSourceHUDSwitch.state = s.islandInputSourceHUDEnabled ? .on : .off
+        islandInputSourceHUDSwitch.isEnabled = s.dynamicIslandHUDEnabled
+        islandScreenshotPreviewSwitch.state = s.islandScreenshotPreviewEnabled ? .on : .off
+        islandScreenshotPreviewSwitch.isEnabled = s.dynamicIslandHUDEnabled
+        islandScrollVolumeSwitch.state = s.islandScrollVolumeEnabled ? .on : .off
+        islandScrollVolumeSwitch.isEnabled = s.dynamicIslandHUDEnabled
         systemMediaVolumeHUDSwitch.state = s.systemMediaVolumeHUDEnabled ? .on : .off
         systemMediaVolumeHUDSwitch.isEnabled = s.dynamicIslandHUDEnabled
 
@@ -490,6 +521,11 @@ final class SystemEnhancementsSettingsView: NSObject {
     @objc private func dynamicIslandHUDChanged() {
         let on = (dynamicIslandHUDSwitch.state == .on)
         AppSettings.shared.dynamicIslandHUDEnabled = on
+        notchControlCenterHoverSwitch.isEnabled = on
+        notchDropZoneSwitch.isEnabled = on
+        islandInputSourceHUDSwitch.isEnabled = on
+        islandScreenshotPreviewSwitch.isEnabled = on
+        islandScrollVolumeSwitch.isEnabled = on
         systemMediaVolumeHUDSwitch.isEnabled = on
     }
 
@@ -497,8 +533,20 @@ final class SystemEnhancementsSettingsView: NSObject {
         AppSettings.shared.notchControlCenterHoverEnabled = notchControlCenterHoverSwitch.state == .on
     }
 
-    @objc private func deepDimmingChanged() {
-        AppSettings.shared.externalDisplayDeepDimmingEnabled = deepDimmingSwitch.state == .on
+    @objc private func notchDropZoneChanged() {
+        AppSettings.shared.notchDropZoneEnabled = notchDropZoneSwitch.state == .on
+    }
+
+    @objc private func islandInputSourceHUDChanged() {
+        AppSettings.shared.islandInputSourceHUDEnabled = islandInputSourceHUDSwitch.state == .on
+    }
+
+    @objc private func islandScreenshotPreviewChanged() {
+        AppSettings.shared.islandScreenshotPreviewEnabled = islandScreenshotPreviewSwitch.state == .on
+    }
+
+    @objc private func islandScrollVolumeChanged() {
+        AppSettings.shared.islandScrollVolumeEnabled = islandScrollVolumeSwitch.state == .on
     }
 
     @objc private func systemMediaVolumeHUDChanged() {

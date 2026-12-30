@@ -1,5 +1,6 @@
 import AppKit
 import QuartzCore
+import Vision
 
 // MARK: - Readable Native Liquid Glass HUD Surface
 
@@ -88,11 +89,14 @@ final class ReadableLiquidGlassCapsuleView: NSView {
     let contentContainer = NSView()
     private let dockSurface: FloatingGlassPillView
     private let readableControls: Bool
+    private let specularRimLayer = CAGradientLayer()
+    private let specularRimMask = CAShapeLayer()
+    private var currentCornerRadius: CGFloat
 
     init(cornerRadius: CGFloat = 22, readableControls: Bool = false) {
         self.readableControls = readableControls
-        // Exactly the same wrapper and glass configuration as SpatialDockBarView.
-        // Do not tint, diffuse, or insert another backdrop over this surface.
+        self.currentCornerRadius = cornerRadius
+        // 与 SpatialDockBarView 同源的单层原生液态玻璃外框，严禁叠加第二层 NSVisualEffectView。
         dockSurface = FloatingGlassPillView(cornerRadius: cornerRadius, systemDockMaterial: true)
         dockSurface.glassView.prefersReadableRegularStyle = readableControls
         super.init(frame: .zero)
@@ -107,6 +111,16 @@ final class ReadableLiquidGlassCapsuleView: NSView {
         contentContainer.layer?.masksToBounds = false
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(contentContainer, positioned: .above, relativeTo: dockSurface)
+
+        // 顶部偏亮、底部柔和的 1px 镜面液态玻璃折射外描边（挂在 dockSurface.layer，不增加 subviews）。
+        specularRimLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+        specularRimLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+        specularRimMask.fillColor = nil
+        specularRimMask.strokeColor = NSColor.white.cgColor
+        specularRimLayer.mask = specularRimMask
+        dockSurface.layer?.addSublayer(specularRimLayer)
+        updateSpecularRimColors()
+
         NSLayoutConstraint.activate([
             dockSurface.topAnchor.constraint(equalTo: topAnchor),
             dockSurface.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -128,23 +142,83 @@ final class ReadableLiquidGlassCapsuleView: NSView {
     var testForegroundSeparateFromNativeGlass: Bool { subviews.count == 2 && contentContainer.superview === self }
     #endif
 
-    func setCornerRadius(_ radius: CGFloat) { dockSurface.setCornerRadius(radius) }
+    func setCornerRadius(_ radius: CGFloat) {
+        currentCornerRadius = radius
+        dockSurface.setCornerRadius(radius)
+        layoutSpecularRim()
+    }
+
+    override func layout() {
+        super.layout()
+        layoutSpecularRim()
+    }
+
+    private func layoutSpecularRim() {
+        guard !dockSurface.isHidden, bounds.width > 4, bounds.height > 4 else {
+            specularRimLayer.isHidden = true
+            return
+        }
+        specularRimLayer.isHidden = false
+        let scale = max(1, window?.backingScaleFactor ?? 2)
+        let lineWidth = 1.0 / scale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        specularRimLayer.frame = bounds
+        let inset = lineWidth * 0.5
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        let r = min(currentCornerRadius, min(rect.width, rect.height) * 0.5)
+        specularRimMask.frame = bounds
+        specularRimMask.lineWidth = lineWidth
+        specularRimMask.path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        CATransaction.commit()
+    }
+
+    private func updateSpecularRimColors() {
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = isDarkAppearance
+            if reduceTransparency {
+                specularRimLayer.colors = [
+                    NSColor.separatorColor.cgColor,
+                    NSColor.separatorColor.cgColor
+                ]
+            } else if dark {
+                specularRimLayer.colors = [
+                    NSColor.white.withAlphaComponent(0.32).cgColor,
+                    NSColor.white.withAlphaComponent(0.10).cgColor,
+                    NSColor.white.withAlphaComponent(0.18).cgColor
+                ]
+            } else {
+                specularRimLayer.colors = [
+                    NSColor.white.withAlphaComponent(0.82).cgColor,
+                    NSColor.white.withAlphaComponent(0.28).cgColor,
+                    NSColor.black.withAlphaComponent(0.08).cgColor
+                ]
+            }
+        }
+    }
 
     // The camera aperture is physically black. Its expanded content shares
     // that same black silhouette rather than a second optical surface.
     func setIslandContentOnly(_ enabled: Bool) {
         guard dockSurface.isHidden != enabled else { return }
         dockSurface.isHidden = enabled
+        specularRimLayer.isHidden = enabled
         appearance = enabled ? NSAppearance(named: .darkAqua) : nil
     }
 
     func refreshAppearance() {
-        if !dockSurface.isHidden { dockSurface.glassView.applyCurrentSettings() }
+        if !dockSurface.isHidden {
+            dockSurface.glassView.applyCurrentSettings()
+            updateSpecularRimColors()
+            layoutSpecularRim()
+        }
         updateInkEdges(in: contentContainer)
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        updateSpecularRimColors()
         updateInkEdges(in: contentContainer)
     }
 
@@ -1533,10 +1607,12 @@ final class DynamicIslandHUD {
         case meeting(MeetingBannerState, expanded: Bool)
         case progress(PersistentProgressState, expanded: Bool)
         case peek(track:SpatialMediaTrack?,usage:SpatialDockResourceUsage,expanded:Bool)
+        case dropZone(convertURLs: [URL]?)
+        case screenshot(url: URL)
 
         var isInteractive: Bool {
             switch self {
-            case .progress, .media, .meeting, .peek: return true
+            case .progress, .media, .meeting, .peek, .dropZone, .screenshot: return true
             case .status, .meter: return false
             }
         }
@@ -1573,6 +1649,8 @@ final class DynamicIslandHUD {
     private var progressView: DynamicIslandProgressView?
     private var mediaView: DynamicIslandMediaView?
     private var meetingView: DynamicIslandMeetingView?
+    private var dropZoneView: DynamicIslandDropZoneView?
+    private var screenshotCardView: DynamicIslandScreenshotCardView?
     private var transientContainer: NSView?
     private struct StatusControls {
         let icon: NSImageView
@@ -1602,6 +1680,18 @@ final class DynamicIslandHUD {
     private var peekScreen:NSScreen?
     private var peekUsage=SpatialDockResourceUsage()
     private var peekTrack:SpatialMediaTrack?
+    private var peekMeeting: SpatialDockUpcomingMeeting?
+    /// 悬停 Peek 展开期间锁定外轮廓最小宽度，切歌或文本变化时保证上/停/下按钮不逃离光标。
+    private var peekLockedBodyWidth: CGFloat?
+    /// 记录最近一次展开态常驻胶囊宽度，供音量/亮度/输入法瞬态弹出时继承最小宽度，避免水平抽搐。
+    private var lastStableExpandedWidth: CGFloat = 0
+    private var dropZoneScreen: NSScreen?
+    private var dropZoneDismissWork: DispatchWorkItem?
+    private var dropZoneConvertURLs: [URL]?
+    private var screenshotCardURL: URL?
+    private var isScreenshotCardHovered = false
+    private var scrollVolumeAccumulator: Float = 0
+    private var scrollVolumeThrottleWork: DispatchWorkItem?
     private var peekExpanded=false
     private var peekPointerInside=false
     private var attachedMediaContent:IslandPeekContentView?
@@ -2142,6 +2232,8 @@ final class DynamicIslandHUD {
         isMediaHovered=false;isShowingTransient=false
         let id=UUID()
         peekID=id;peekScreen=screen;peekUsage=usage;peekTrack=SpatialDockMediaService.shared.currentTrack()
+        peekMeeting = nil
+        peekLockedBodyWidth = nil
         peekOpenControls=openControls;peekExpanded=false;peekPointerInside=true
         presentPeek()
         let work=DispatchWorkItem{ [weak self] in
@@ -2150,6 +2242,14 @@ final class DynamicIslandHUD {
         }
         peekWork=work
         DispatchQueue.main.asyncAfter(deadline:.now()+0.045,execute:work)
+        // 按需在后台查询未来 30 分钟内已授权临近会议（绝不弹 TCC 弹窗），用于支持音乐 + 会议 Duo 双栏。
+        SpatialDockSystemActivityProvider.queryUpcomingMeetingForControlCenter(horizon: 30 * 60) { [weak self] meeting in
+            guard let self, self.peekID == id else { return }
+            self.peekMeeting = meeting
+            if self.currentModeKind == "peek", self.peekExpanded {
+                self.presentPeek()
+            }
+        }
         // Keep the shared cache subscription while the user-owned music
         // shoulder survives. No private poll/monitor; release on expiry,
         // preemption, disable, sleep, lock, or Dock taking ownership.
@@ -2196,8 +2296,11 @@ final class DynamicIslandHUD {
         guard peekID != nil else { return }
         peekWork?.cancel();peekWork=nil
         guard peekExpanded != expanded else { return }
+        if !expanded { peekLockedBodyWidth = nil }
         peekExpanded=expanded;presentPeek()
     }
+    var hasActiveNotchPeek: Bool { peekID != nil && currentModeKind == "peek" }
+
     func updateNotchPeekPointer(_ point:CGPoint,clicked:Bool=false) {
         guard peekID != nil,currentModeKind == "peek",let panel,let screen=peekScreen,let geometry=activeNotch else{return}
         let camera=ControlCenterPlacement.notchRect(screen:screen.frame,notch:geometry)
@@ -2237,11 +2340,11 @@ final class DynamicIslandHUD {
     func updateNotchPeekUsage(_ usage:SpatialDockResourceUsage) {
         guard peekID != nil,peekUsage != usage else{return}
         peekUsage=usage
-        if peekExpanded,peekTrack==nil { peekContent?.update(track:nil,usage:usage) }
+        if peekExpanded,peekTrack==nil,peekMeeting==nil { peekContent?.update(track:nil,usage:usage,meeting:nil) }
     }
     private func releasePeek() {
         guard peekID != nil else{return}
-        peekID=nil;peekScreen=nil;peekTrack=nil;peekExpanded=false;peekPointerInside=false
+        peekID=nil;peekScreen=nil;peekTrack=nil;peekMeeting=nil;peekLockedBodyWidth=nil;peekExpanded=false;peekPointerInside=false
         peekOpenControls=nil;peekWork?.cancel();peekWork=nil
         if let token=peekMediaToken { peekMediaToken=nil;SpatialDockMediaService.shared.unsubscribe(token) }
         peekContent?.releaseMedia()
@@ -2261,6 +2364,7 @@ final class DynamicIslandHUD {
         controlCenterPresented = presented
         if presented {
             releasePeek()
+            releaseInteractiveOverlayResources()
             attachedMediaContent?.releaseMedia();attachedMediaContent?.isHidden=true
             presentationGeneration += 1
             dismissWorkItem?.cancel(); dismissWorkItem = nil
@@ -2282,8 +2386,220 @@ final class DynamicIslandHUD {
         }
     }
 
+    /// 输入法自动切换瞬态提示：融入灵动岛瞬态层，避免与独立输入法小窗双窗重叠。
+    func showInputSource(badge: String, name: String, appName: String?) {
+        guard !controlCenterPresented, AppSettings.shared.dynamicIslandHUDEnabled else { return }
+        let title = badge.isEmpty ? name : "\(badge) · \(name)"
+        showStatus(
+            symbol: "keyboard",
+            title: title,
+            detail: appName,
+            accentColor: .controlAccentColor,
+            duration: 1.4
+        )
+    }
+
+    /// 拖动文件逼近屏幕顶部中央热区时弹性展开三区靶区（暂存架 / 隔空投送 / 快转压缩）。
+    func beginNotchDropZone(on screen: NSScreen) {
+        guard !controlCenterPresented,
+              AppSettings.shared.dynamicIslandHUDEnabled,
+              AppSettings.shared.notchDropZoneEnabled else { return }
+        dropZoneDismissWork?.cancel()
+        dropZoneDismissWork = nil
+        dropZoneScreen = screen
+        if currentModeKind == "dropZone" && dropZoneConvertURLs == nil && isVisible { return }
+        dropZoneConvertURLs = nil
+        isShowingTransient = true
+        present(mode: .dropZone(convertURLs: nil), duration: nil)
+    }
+
+    /// 左键拖拽结束回调：若用户未将文件松手在靶区内且未进入快转动作栏，则短延迟后以临界阻尼退场收起。
+    func notifyExternalFileDragEnded() {
+        guard currentModeKind == "dropZone", dropZoneConvertURLs == nil else { return }
+        dropZoneDismissWork?.cancel()
+        let gen = presentationGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.currentModeKind == "dropZone", self.dropZoneConvertURLs == nil,
+                  self.presentationGeneration == gen else { return }
+            self.dropZoneDismissWork = nil
+            self.dropZoneScreen = nil
+            self.dismissAnimated()
+        }
+        dropZoneDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: work)
+    }
+
+    /// 捕获新截图后在顶部灵动岛呈现 4 秒轻预览卡片（支持直接拖出缩略图及 OCR / AirDrop / 留架）。
+    func showScreenshotPreview(url: URL) {
+        guard !controlCenterPresented,
+              AppSettings.shared.dynamicIslandHUDEnabled,
+              AppSettings.shared.islandScreenshotPreviewEnabled,
+              FileManager.default.fileExists(atPath: url.path) else { return }
+        dropZoneDismissWork?.cancel()
+        dropZoneDismissWork = nil
+        dropZoneConvertURLs = nil
+        screenshotCardURL = url
+        isScreenshotCardHovered = false
+        isShowingTransient = true
+        present(mode: .screenshot(url: url), duration: 4.0)
+    }
+
+    private func handleDropZoneAction(_ zone: DynamicIslandDropZoneView.Zone, urls: [URL]) {
+        dropZoneDismissWork?.cancel()
+        dropZoneDismissWork = nil
+        let validURLs = urls.filter { $0.isFileURL && FileManager.default.fileExists(atPath: $0.path) }
+        guard !validURLs.isEmpty else {
+            dismissAnimated()
+            return
+        }
+        switch zone {
+        case .shelf:
+            dropZoneConvertURLs = nil
+            dropZoneScreen = nil
+            let added = FileShelfService.shared.add(urls: validURLs)
+            showStatus(
+                symbol: "tray.and.arrow.down.fill",
+                title: L("已收入暂存架", "Added to Shelf"),
+                detail: added > 0 ? L("\(added) 项", "\(added) item(s)") : L("已在暂存架中", "Already in Shelf"),
+                accentColor: .controlAccentColor,
+                duration: 1.8
+            )
+        case .airDrop:
+            dropZoneConvertURLs = nil
+            dropZoneScreen = nil
+            let anchorWindow = panel
+            dismissAnimated()
+            AirDropCoordinator.shared.send(validURLs, from: anchorWindow)
+        case .quickConvert:
+            let actions = DynamicIslandDropZoneView.quickActions(for: validURLs)
+            guard !actions.isEmpty else {
+                dropZoneConvertURLs = nil
+                dropZoneScreen = nil
+                showStatus(
+                    symbol: "exclamationmark.triangle.fill",
+                    title: L("不支持该格式快转", "Unsupported Format"),
+                    detail: L("支持图片、PDF 与视频文件", "Supports Image, PDF & Video"),
+                    accentColor: .systemOrange,
+                    duration: 2.0
+                )
+                return
+            }
+            dropZoneConvertURLs = validURLs
+            present(mode: .dropZone(convertURLs: validURLs), duration: 8.0)
+        }
+    }
+
+    private func executeDropZoneQuickConvert(action: MediaQuickAction, urls: [URL]) {
+        dropZoneDismissWork?.cancel()
+        dropZoneDismissWork = nil
+        dropZoneConvertURLs = nil
+        dropZoneScreen = nil
+        showStatus(
+            symbol: action.symbolName,
+            title: L("正在处理…", "Processing…"),
+            detail: action.menuTitle,
+            accentColor: .controlAccentColor,
+            duration: 10.0
+        )
+        Task.detached(priority: .userInitiated) {
+            let result = MediaQuickActionService.executeSync(action: action, urls: urls)
+            await MainActor.run {
+                DynamicIslandHUD.shared.showStatus(
+                    symbol: result.outputURLs.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                    title: result.outputURLs.isEmpty ? L("快转未完成", "Conversion Incomplete") : L("快转完成", "Done"),
+                    detail: result.summaryText,
+                    accentColor: result.outputURLs.isEmpty ? .systemOrange : .systemGreen,
+                    duration: 2.6
+                )
+            }
+        }
+    }
+
+    private func handleScreenshotHoverChanged(_ hovered: Bool) {
+        guard isVisible, currentModeKind == "screenshot" else { return }
+        isScreenshotCardHovered = hovered
+        if hovered {
+            dismissWorkItem?.cancel()
+            dismissWorkItem = nil
+        } else {
+            let gen = presentationGeneration
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isScreenshotCardHovered, self.currentModeKind == "screenshot",
+                      self.presentationGeneration == gen else { return }
+                self.promoteNextStackedToastOrDismiss(wasTransient: true)
+            }
+            dismissWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+        }
+    }
+
+    private func runScreenshotOCR(for url: URL) {
+        dismissAnimated()
+        showStatus(
+            symbol: "text.viewfinder",
+            title: L("正在识别文字…", "Recognizing Text…"),
+            detail: url.lastPathComponent,
+            accentColor: .controlAccentColor,
+            duration: 6.0
+        )
+        Task.detached(priority: .userInitiated) {
+            let recognized = Self.performScreenshotOCROffMain(at: url)
+            await MainActor.run {
+                if let text = recognized, !text.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    DynamicIslandHUD.shared.showStatus(
+                        symbol: "checkmark.circle.fill",
+                        title: L("已复制识别文字", "Copied OCR Text"),
+                        detail: String(text.replacingOccurrences(of: "\n", with: " ").prefix(28)),
+                        accentColor: .systemGreen,
+                        duration: 2.2
+                    )
+                } else {
+                    DynamicIslandHUD.shared.showStatus(
+                        symbol: "text.viewfinder",
+                        title: L("未识别到文字", "No Text Found"),
+                        detail: url.lastPathComponent,
+                        accentColor: .secondaryLabelColor,
+                        duration: 1.8
+                    )
+                }
+            }
+        }
+    }
+
+    nonisolated private static func performScreenshotOCROffMain(at url: URL) -> String? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+            let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return joined.isEmpty ? nil : joined
+        } catch {
+            return nil
+        }
+    }
+
+    private func releaseInteractiveOverlayResources() {
+        dropZoneDismissWork?.cancel()
+        dropZoneDismissWork = nil
+        dropZoneConvertURLs = nil
+        dropZoneScreen = nil
+        screenshotCardURL = nil
+        isScreenshotCardHovered = false
+        dropZoneView?.reset()
+        screenshotCardView?.releaseResources()
+    }
+
     func dismissImmediately() {
         releasePeek()
+        releaseInteractiveOverlayResources()
         attachedMediaContent?.releaseMedia();attachedMediaContent?.isHidden=true
         presentationGeneration += 1
         dismissWorkItem?.cancel()
@@ -2539,7 +2855,21 @@ final class DynamicIslandHUD {
         } else if hasCachedMeetingContent || activeMeeting != nil || currentModeKind == "meeting" {
             scrubMeetingContent()
         }
-        let screen = mode.isPeek ? peekScreen : targetScreen()
+        if case .dropZone = mode {} else {
+            dropZoneDismissWork?.cancel()
+            dropZoneDismissWork = nil
+            dropZoneConvertURLs = nil
+            dropZoneScreen = nil
+        }
+        if case .screenshot = mode {} else {
+            screenshotCardURL = nil
+            isScreenshotCardHovered = false
+            screenshotCardView?.releaseResources()
+        }
+        let screen: NSScreen?
+        if mode.isPeek { screen = peekScreen }
+        else if case .dropZone = mode { screen = dropZoneScreen ?? targetScreen() }
+        else { screen = targetScreen() }
         let notch = screen.flatMap { notchGeometry(for: $0) }
         let displayID = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
         let nativeDisplay = displayID.map { CGDisplayIsBuiltin($0) != 0 } ?? false
@@ -2595,7 +2925,7 @@ final class DynamicIslandHUD {
         switch mode {
         case .progress(_, let expanded), .media(_, let expanded), .meeting(_, let expanded), .peek(_,_,let expanded): showBody = expanded
         case .meter: showBody = false
-        case .status: showBody = true
+        case .status, .dropZone, .screenshot: showBody = true
         }
         let stackBackCount = (!attached && isStatusMode) ? max(0, min(Self.maxToastStackDepth - 1, statusToastStack.count - 1)) : 0
         let stackExtraHeight = CGFloat(stackBackCount) * Self.toastStackPeekStep
@@ -2724,7 +3054,7 @@ final class DynamicIslandHUD {
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
-        p.level = .statusBar
+        p.level = FinderOverlayLevel.dynamicIslandHUD
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         p.ignoresMouseEvents = true
         p.hidesOnDeactivate = false
@@ -2746,6 +3076,7 @@ final class DynamicIslandHUD {
         header.isHidden = true
         header.onPress = { [weak self] in self?.handleIslandPress() }
         root.onHover = { [weak self] hovered in self?.handleIslandHover(hovered) }
+        root.onScrollWheel = { [weak self] deltaY in self?.handleIslandScrollVolume(deltaY: deltaY) }
         self.islandHeader = header
 
         let host = NSView()
@@ -2805,11 +3136,44 @@ final class DynamicIslandHUD {
         return nil
     }
 
+    /// 悬停顶部灵动岛滚动滚轮微调系统音量：30ms 节流合并步进并走后台 CoreAudio 异步写入，不增加任何全局轮询。
+    private func handleIslandScrollVolume(deltaY: CGFloat) {
+        guard AppSettings.shared.dynamicIslandHUDEnabled,
+              AppSettings.shared.islandScrollVolumeEnabled,
+              !controlCenterPresented else { return }
+        let step = Float(max(-0.08, min(0.08, deltaY * 0.008)))
+        scrollVolumeAccumulator += step
+        guard scrollVolumeThrottleWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.scrollVolumeThrottleWork = nil
+            let delta = self.scrollVolumeAccumulator
+            self.scrollVolumeAccumulator = 0
+            guard abs(delta) >= 0.002 else { return }
+            SystemHUDMonitorService.shared.adjustOutputVolume(by: delta) { [weak self] state in
+                guard let self, let vol = state.volume else { return }
+                let symbol: String
+                if state.isMuted || vol <= 0.001 { symbol = "speaker.slash.fill" }
+                else if vol < 0.33 { symbol = "speaker.wave.1.fill" }
+                else if vol < 0.67 { symbol = "speaker.wave.2.fill" }
+                else { symbol = "speaker.wave.3.fill" }
+                self.showMeter(symbol: symbol, label: L("音量", "Volume"), level: Double(vol), accentColor: .controlAccentColor, isMuted: state.isMuted)
+            }
+        }
+        scrollVolumeThrottleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: work)
+    }
+
     private func computeTopDockedFrame(for size: NSSize, screen: NSScreen?) -> NSRect {
         guard let screen else { return NSRect(x: 400, y: 800, width: size.width, height: size.height) }
-        let top = min(screen.visibleFrame.maxY, screen.frame.maxY-screen.safeAreaInsets.top)
-        return CGRect(x: (screen.frame.midX-size.width/2).rounded(), y: (top-size.height-8).rounded(),
-                      width: size.width, height: size.height)
+        // 多屏及窄幅副屏下按 visibleFrame 水平夹紧，防止无刘海悬浮胶囊越界或被侧边 Dock 截断。
+        let visible = screen.visibleFrame
+        let clampedWidth = min(size.width, max(180, visible.width - 16))
+        let top = min(visible.maxY, screen.frame.maxY - screen.safeAreaInsets.top)
+        let idealX = (screen.frame.midX - clampedWidth / 2).rounded()
+        let clampedX = max(visible.minX + 8, min(idealX, visible.maxX - clampedWidth - 8))
+        return CGRect(x: clampedX, y: (top - size.height - 8).rounded(),
+                      width: clampedWidth, height: size.height)
     }
 
     private func configureIsland(mode: Mode, showBody: Bool, targetFrame: CGRect, preferredBodySize: CGSize,
@@ -2877,6 +3241,20 @@ final class DynamicIslandHUD {
                 }
             case .status(let symbol, let title, let detail, _):
                 header.update(symbol: symbol, value: detail ?? "", title: title)
+            case .dropZone(let convertURLs):
+                header.update(
+                    symbol: convertURLs == nil ? "tray.and.arrow.down.fill" : "wand.and.stars",
+                    value: "",
+                    title: convertURLs == nil ? L("投递到灵动岛", "Drop into Island") : L("选择快转操作", "Quick Convert"),
+                    interactive: true
+                )
+            case .screenshot(let url):
+                header.update(
+                    symbol: "camera.viewfinder",
+                    value: "",
+                    title: L("新截图", "New Screenshot") + " · " + url.lastPathComponent,
+                    interactive: true
+                )
             }
         }
         // Size the real glass content before the window changes. In compact
@@ -2914,7 +3292,10 @@ final class DynamicIslandHUD {
 
     private func repositionVisibleIsland(mode: Mode) {
         guard let panel, let host = contentHost else { return }
-        let screen = mode.isPeek ? peekScreen : targetScreen()
+        let screen: NSScreen?
+        if mode.isPeek { screen = peekScreen }
+        else if case .dropZone = mode { screen = dropZoneScreen ?? targetScreen() }
+        else { screen = targetScreen() }
         presentationScreen = screen
         activeNotch = !allowsAttachedNotch || IslandPresentationPolicy.supportsNativeIsland(model: IslandPresentationPolicy.hardwareModel)
             ? nil : screen.flatMap { notchGeometry(for: $0) }
@@ -2923,7 +3304,7 @@ final class DynamicIslandHUD {
         switch mode {
         case .progress(_, let expanded), .media(_, let expanded), .meeting(_, let expanded), .peek(_,_,let expanded): showBody = expanded
         case .meter: showBody = false
-        case .status: showBody = true
+        case .status, .dropZone, .screenshot: showBody = true
         }
         let frame = activeNotch.flatMap { g in screen.map { g.frame(on: $0.frame, body: showBody ? size : nil) } }
             ?? computeTopDockedFrame(for: size, screen: screen)
@@ -3089,9 +3470,88 @@ final class DynamicIslandHUD {
                 NSWorkspace.shared.openApplication(at:url,configuration:config){ _,_ in }
                 return true
             }
+            content.onJoinMeeting = { [weak self] meeting in
+                SpatialDockSystemActivityProvider.validateCalendarReadAccess { permitted in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.cancelNotchPeek()
+                        guard permitted else { return }
+                        if let url = meeting.meetingURL {
+                            NSWorkspace.shared.open(url)
+                        } else if let calURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal") {
+                            NSWorkspace.shared.openApplication(at: calURL, configuration: .init()) { _, _ in }
+                        }
+                    }
+                }
+            }
             activateOnly(content,in:host)
-            content.update(track:track,usage:usage)
-            return CGSize(width:track == nil ? 256:292,height:track == nil ? 52:58)
+            let activePeekMeeting = peekMeeting
+            content.update(track: track, usage: usage, meeting: activePeekMeeting)
+            let naturalWidth: CGFloat
+            let naturalHeight: CGFloat
+            if track != nil && activePeekMeeting != nil {
+                naturalWidth = 444; naturalHeight = 58
+            } else if track != nil {
+                naturalWidth = 292; naturalHeight = 58
+            } else if activePeekMeeting != nil {
+                naturalWidth = 316; naturalHeight = 52
+            } else {
+                naturalWidth = 256; naturalHeight = 52
+            }
+            // 悬停展开期间锁定外轮廓最小宽度，防止切歌或会议更新引起上/停/下按钮逃离光标。
+            let lockedWidth = max(peekLockedBodyWidth ?? 0, naturalWidth)
+            peekLockedBodyWidth = lockedWidth
+            lastStableExpandedWidth = lockedWidth
+            return CGSize(width: lockedWidth, height: naturalHeight)
+        case .dropZone(let convertURLs):
+            stopEqualizerAnimation(); mediaView?.stopEqualizer(); mediaView?.stopTimelineTimer()
+            currentModeKind = "dropZone"
+            let view = dropZoneView ?? DynamicIslandDropZoneView(frame: .zero)
+            dropZoneView = view
+            view.translatesAutoresizingMaskIntoConstraints = false
+            view.onDropFiles = { [weak self] zone, urls in
+                self?.handleDropZoneAction(zone, urls: urls)
+            }
+            view.onSelectQuickAction = { [weak self] action, urls in
+                self?.executeDropZoneQuickConvert(action: action, urls: urls)
+            }
+            view.onCancel = { [weak self] in
+                self?.dropZoneConvertURLs = nil
+                self?.dropZoneScreen = nil
+                self?.dismissAnimated()
+            }
+            activateOnly(view, in: host)
+            view.configure(convertURLs: convertURLs, attachedToBlackNotch: activeNotch != nil)
+            glassView?.setCornerRadius(20)
+            let sz = CGSize(width: convertURLs == nil ? 356 : 368, height: 68)
+            lastStableExpandedWidth = sz.width
+            return sz
+        case .screenshot(let url):
+            stopEqualizerAnimation(); mediaView?.stopEqualizer(); mediaView?.stopTimelineTimer()
+            currentModeKind = "screenshot"
+            let view = screenshotCardView ?? DynamicIslandScreenshotCardView(frame: .zero)
+            screenshotCardView = view
+            view.translatesAutoresizingMaskIntoConstraints = false
+            view.onHoverChanged = { [weak self] hovered in
+                self?.handleScreenshotHoverChanged(hovered)
+            }
+            view.onOCR = { [weak self] targetURL in
+                self?.runScreenshotOCR(for: targetURL)
+            }
+            view.onAirDrop = { [weak self] targetURL in
+                let anchor = self?.panel
+                self?.dismissAnimated()
+                AirDropCoordinator.shared.send([targetURL], from: anchor)
+            }
+            view.onKeepInShelf = { [weak self] in
+                self?.dismissAnimated()
+            }
+            activateOnly(view, in: host)
+            view.configure(url: url, attachedToBlackNotch: activeNotch != nil)
+            glassView?.setCornerRadius(20)
+            let sz = CGSize(width: 356, height: 62)
+            lastStableExpandedWidth = sz.width
+            return sz
         case .status(let symbol, let title, let detail, let accent):
             stopEqualizerAnimation()
             mediaView?.stopEqualizer()
@@ -3162,7 +3622,9 @@ final class DynamicIslandHUD {
             if controls.separator.isHidden == hasDetail { controls.separator.isHidden = !hasDetail }
             if controls.detail.isHidden == hasDetail { controls.detail.isHidden = !hasDetail }
             let extraWidth: CGFloat = hasDetail ? controls.detail.intrinsicContentSize.width + 22 : 0
-            let totalWidth = max(156, min(368, ceil(controls.title.intrinsicContentSize.width + extraWidth + 64)))
+            let hasUnderlyingPersistent = (persistentProgress != nil && !dockTransferVisible) || peekID != nil || activeMediaTrack != nil
+            let inheritedMinWidth: CGFloat = (hasUnderlyingPersistent && activeNotch == nil) ? min(368, lastStableExpandedWidth) : 156
+            let totalWidth = max(max(156, inheritedMinWidth), min(368, ceil(controls.title.intrinsicContentSize.width + extraWidth + 64)))
             glassView?.setCornerRadius(20)
             return NSSize(width: totalWidth, height: 40)
 
@@ -3175,7 +3637,8 @@ final class DynamicIslandHUD {
             mediaView?.isHidden = true
             meetingView?.isHidden = true
 
-            let pillWidth: CGFloat = 272
+            let hasUnderlyingPersistent = (persistentProgress != nil && !dockTransferVisible) || peekID != nil || activeMediaTrack != nil
+            let pillWidth: CGFloat = (hasUnderlyingPersistent && activeNotch == nil) ? max(272, min(360, lastStableExpandedWidth)) : 272
             let pillHeight: CGFloat = 44
             let wasMeter = (currentModeKind == "meter")
             currentModeKind = "meter"
@@ -3525,6 +3988,8 @@ final class DynamicIslandHUD {
             currentMode = nil
         }
         panel.ignoresMouseEvents = true
+        releaseInteractiveOverlayResources()
+        lastStableExpandedWidth = 0
         islandHeader?.stopMediaMotion()
         stopEqualizerAnimation()
         mediaView?.stopEqualizer()
@@ -3538,6 +4003,8 @@ final class DynamicIslandHUD {
         }
 
         if let layer = glassView.layer {
+            // 使用临界阻尼 retreat 预设驱动收起形变，彻底消除退场过冲与回弹。
+            let retreat = FinderMotion.SpringPreset.retreat
             animateCapsuleTransformSpring(
                 layer: layer,
                 fallbackScaleX: 1.0,
@@ -3546,9 +4013,9 @@ final class DynamicIslandHUD {
                 targetScaleX: 0.88,
                 targetScaleY: 0.78,
                 targetTranslationY: 7.0,
-                stiffness: 380,
-                damping: 32,
-                mass: 0.90
+                stiffness: retreat.stiffness,
+                damping: retreat.damping,
+                mass: retreat.mass
             )
         }
 
@@ -3567,5 +4034,528 @@ final class DynamicIslandHUD {
                 self.notifyIdle()
             }
         }
+    }
+}
+
+// MARK: - 顶部灵动岛三区文件拖放靶区（暂存架 / 隔空投送 / 快转压缩）
+
+/// 严守单轮廓规范：物理黑刘海内仅使用纯黑底 + 语义浅槽高亮，绝不嵌套第二层毛玻璃。
+@MainActor
+private final class DynamicIslandDropZoneView: NSView {
+    enum Zone: Int, CaseIterable {
+        case shelf = 0
+        case airDrop = 1
+        case quickConvert = 2
+
+        var title: String {
+            switch self {
+            case .shelf: return L("暂存架", "Shelf")
+            case .airDrop: return L("隔空投送", "AirDrop")
+            case .quickConvert: return L("快转 / 压缩", "Convert")
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .shelf: return "tray.and.arrow.down.fill"
+            case .airDrop: return "dot.radiowaves.left.and.right"
+            case .quickConvert: return "wand.and.stars"
+            }
+        }
+
+        var accent: NSColor {
+            switch self {
+            case .shelf: return .controlAccentColor
+            case .airDrop: return .systemTeal
+            case .quickConvert: return .systemOrange
+            }
+        }
+    }
+
+    private final class DropSlotView: NSView {
+        let zone: Zone
+        var onDrop: ((Zone, [URL]) -> Void)?
+        private let iconView = NSImageView()
+        private let titleLabel = NSTextField(labelWithString: "")
+        private var isHighlightedDrop = false
+        private var attachedToBlackNotch = true
+
+        init(zone: Zone) {
+            self.zone = zone
+            super.init(frame: .zero)
+            wantsLayer = true
+            layer?.cornerRadius = 11
+            layer?.cornerCurve = .continuous
+            registerForDraggedTypes([.fileURL])
+
+            iconView.image = NSImage(systemSymbolName: zone.symbol, accessibilityDescription: zone.title)?
+                .withSymbolConfiguration(.init(pointSize: 16, weight: .semibold))
+            iconView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(iconView)
+
+            titleLabel.stringValue = zone.title
+            titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+            titleLabel.alignment = .center
+            titleLabel.lineBreakMode = .byTruncatingTail
+            titleLabel.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(titleLabel)
+
+            NSLayoutConstraint.activate([
+                iconView.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+                iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+                iconView.widthAnchor.constraint(equalToConstant: 20),
+                iconView.heightAnchor.constraint(equalToConstant: 20),
+
+                titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 4),
+                titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+                titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
+            ])
+            refreshStyle()
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func applyHostStyle(attachedToBlackNotch: Bool) {
+            self.attachedToBlackNotch = attachedToBlackNotch
+            isHighlightedDrop = false
+            refreshStyle()
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            refreshStyle()
+        }
+
+        private func refreshStyle() {
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let fg: NSColor = attachedToBlackNotch ? .white : .labelColor
+                titleLabel.textColor = isHighlightedDrop ? zone.accent : fg.withAlphaComponent(0.92)
+                iconView.contentTintColor = isHighlightedDrop ? zone.accent : zone.accent.withAlphaComponent(0.92)
+                if isHighlightedDrop {
+                    layer?.backgroundColor = zone.accent.withAlphaComponent(0.24).cgColor
+                    layer?.borderWidth = 1.0
+                    layer?.borderColor = zone.accent.withAlphaComponent(0.75).cgColor
+                } else {
+                    let baseFill: NSColor = attachedToBlackNotch
+                        ? NSColor.white.withAlphaComponent(0.08)
+                        : NSColor.labelColor.withAlphaComponent(0.06)
+                    let baseBorder: NSColor = attachedToBlackNotch
+                        ? NSColor.white.withAlphaComponent(0.14)
+                        : NSColor.labelColor.withAlphaComponent(0.10)
+                    layer?.backgroundColor = baseFill.cgColor
+                    layer?.borderWidth = 0.5
+                    layer?.borderColor = baseBorder.cgColor
+                }
+            }
+        }
+
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+            guard sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else { return [] }
+            isHighlightedDrop = true
+            refreshStyle()
+            FinderHaptics.alignment()
+            return .copy
+        }
+
+        override func draggingExited(_ sender: NSDraggingInfo?) {
+            isHighlightedDrop = false
+            refreshStyle()
+        }
+
+        override func draggingEnded(_ sender: NSDraggingInfo) {
+            isHighlightedDrop = false
+            refreshStyle()
+        }
+
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            isHighlightedDrop = false
+            refreshStyle()
+            let urls = (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+            guard !urls.isEmpty else { return false }
+            onDrop?(zone, urls)
+            return true
+        }
+    }
+
+    private final class QuickActionPillButton: NSButton {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    }
+
+    var onDropFiles: ((Zone, [URL]) -> Void)?
+    var onSelectQuickAction: ((MediaQuickAction, [URL]) -> Void)?
+    var onCancel: (() -> Void)?
+
+    private let dropZonesStack = NSStackView()
+    private var slotViews: [DropSlotView] = []
+    private let convertBarStack = NSStackView()
+    private var actionMap: [ObjectIdentifier: MediaQuickAction] = [:]
+    private var pendingConvertURLs: [URL] = []
+
+    /// 根据文件类型筛选最多 3 个最常用即时快转/压缩动作。
+    static func quickActions(for urls: [URL]) -> [(title: String, action: MediaQuickAction)] {
+        let files = urls.filter { url in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+        }
+        guard !files.isEmpty else { return [] }
+        if files.allSatisfy(MediaQuickActionService.isImage) {
+            return [
+                (L("智能压缩", "Compress"), .compressImageStandard),
+                (L("转 JPG", "To JPG"), .convertImage(.jpeg)),
+                (L("清 EXIF", "Strip EXIF"), .stripImageMetadata)
+            ]
+        }
+        if files.allSatisfy(MediaQuickActionService.isPDF) {
+            if files.count >= 2 {
+                return [
+                    (L("合并 PDF", "Merge PDF"), .mergePDFs),
+                    (L("轻量压缩", "Compress"), .compressPDF)
+                ]
+            }
+            return [
+                (L("轻量压缩", "Compress"), .compressPDF),
+                (L("导出 PNG", "To PNG"), .pdfToPNGs)
+            ]
+        }
+        if files.allSatisfy(MediaQuickActionService.isVideo) {
+            return [
+                (L("压 720p", "720p MP4"), .compressVideo720p),
+                (L("提 M4A", "Extract M4A"), .extractAudioM4A)
+            ]
+        }
+        return []
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        dropZonesStack.orientation = .horizontal
+        dropZonesStack.alignment = .centerY
+        dropZonesStack.distribution = .fillEqually
+        dropZonesStack.spacing = 8
+        dropZonesStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(dropZonesStack)
+
+        for zone in Zone.allCases {
+            let slot = DropSlotView(zone: zone)
+            slot.heightAnchor.constraint(equalToConstant: 54).isActive = true
+            slot.onDrop = { [weak self] z, urls in
+                self?.onDropFiles?(z, urls)
+            }
+            dropZonesStack.addArrangedSubview(slot)
+            slotViews.append(slot)
+        }
+
+        convertBarStack.orientation = .horizontal
+        convertBarStack.alignment = .centerY
+        convertBarStack.spacing = 6
+        convertBarStack.translatesAutoresizingMaskIntoConstraints = false
+        convertBarStack.isHidden = true
+        addSubview(convertBarStack)
+
+        NSLayoutConstraint.activate([
+            dropZonesStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            dropZonesStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            dropZonesStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            convertBarStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            convertBarStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            convertBarStack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func configure(convertURLs: [URL]?, attachedToBlackNotch: Bool) {
+        appearance = attachedToBlackNotch ? NSAppearance(named: .darkAqua) : nil
+        for slot in slotViews { slot.applyHostStyle(attachedToBlackNotch: attachedToBlackNotch) }
+
+        if let urls = convertURLs, !urls.isEmpty {
+            pendingConvertURLs = urls
+            dropZonesStack.isHidden = true
+            convertBarStack.isHidden = false
+            rebuildConvertActions(for: urls, attachedToBlackNotch: attachedToBlackNotch)
+        } else {
+            pendingConvertURLs = []
+            actionMap.removeAll()
+            dropZonesStack.isHidden = false
+            convertBarStack.isHidden = true
+        }
+    }
+
+    func reset() {
+        pendingConvertURLs = []
+        actionMap.removeAll()
+        for v in convertBarStack.arrangedSubviews {
+            convertBarStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+    }
+
+    private func rebuildConvertActions(for urls: [URL], attachedToBlackNotch: Bool) {
+        actionMap.removeAll()
+        for v in convertBarStack.arrangedSubviews {
+            convertBarStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        let actions = Self.quickActions(for: urls)
+        for entry in actions {
+            let btn = QuickActionPillButton(title: entry.title, target: self, action: #selector(quickActionClicked(_:)))
+            btn.isBordered = false
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 9
+            btn.layer?.cornerCurve = .continuous
+            btn.font = .systemFont(ofSize: 11.5, weight: .semibold)
+            btn.image = NSImage(systemSymbolName: entry.action.symbolName, accessibilityDescription: entry.title)?
+                .withSymbolConfiguration(.init(pointSize: 11.5, weight: .semibold))
+            btn.imagePosition = .imageLeading
+            btn.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(attachedToBlackNotch ? 0.24 : 0.16).cgColor
+            btn.layer?.borderWidth = 0.5
+            btn.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.50).cgColor
+            btn.contentTintColor = attachedToBlackNotch ? .white : .labelColor
+            btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            actionMap[ObjectIdentifier(btn)] = entry.action
+            convertBarStack.addArrangedSubview(btn)
+        }
+        let cancelBtn = QuickActionPillButton(title: "", target: self, action: #selector(cancelClicked))
+        cancelBtn.isBordered = false
+        cancelBtn.wantsLayer = true
+        cancelBtn.layer?.cornerRadius = 9
+        cancelBtn.layer?.cornerCurve = .continuous
+        cancelBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L("取消", "Cancel"))?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+        cancelBtn.imagePosition = .imageOnly
+        cancelBtn.layer?.backgroundColor = (attachedToBlackNotch ? NSColor.white : NSColor.labelColor).withAlphaComponent(0.10).cgColor
+        cancelBtn.contentTintColor = attachedToBlackNotch ? .white : .secondaryLabelColor
+        cancelBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        cancelBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        convertBarStack.addArrangedSubview(cancelBtn)
+    }
+
+    @objc private func quickActionClicked(_ sender: NSButton) {
+        guard let action = actionMap[ObjectIdentifier(sender)], !pendingConvertURLs.isEmpty else { return }
+        onSelectQuickAction?(action, pendingConvertURLs)
+    }
+
+    @objc private func cancelClicked() {
+        onCancel?()
+    }
+}
+
+// MARK: - 4 秒新截图轻预览卡片（缩略图支持直接拖出 + OCR / AirDrop / 留架）
+
+@MainActor
+private final class DynamicIslandScreenshotCardView: NSView, NSDraggingSource {
+    private final class CardActionButton: NSButton {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    }
+
+    var onHoverChanged: ((Bool) -> Void)?
+    var onOCR: ((URL) -> Void)?
+    var onAirDrop: ((URL) -> Void)?
+    var onKeepInShelf: (() -> Void)?
+
+    private let thumbView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let ocrButton = CardActionButton()
+    private let airDropButton = CardActionButton()
+    private let keepButton = CardActionButton()
+
+    private var currentURL: URL?
+    private var thumbWork: DispatchWorkItem?
+    private var trackingAreaRef: NSTrackingArea?
+    private var dragStartPoint: NSPoint?
+    private var dragStarted = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        thumbView.wantsLayer = true
+        thumbView.layer?.cornerRadius = 8
+        thumbView.layer?.cornerCurve = .continuous
+        thumbView.layer?.masksToBounds = true
+        thumbView.imageScaling = .scaleProportionallyUpOrDown
+        thumbView.translatesAutoresizingMaskIntoConstraints = false
+        thumbView.toolTip = L("按住缩略图可直接拖出到任意应用", "Drag thumbnail directly into any app")
+        addSubview(thumbView)
+
+        titleLabel.stringValue = L("新截图", "New Screenshot")
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
+        subtitleLabel.font = .systemFont(ofSize: 10.5, weight: .regular)
+        subtitleLabel.lineBreakMode = .byTruncatingMiddle
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(subtitleLabel)
+
+        setupAction(ocrButton, title: "OCR", symbol: "text.viewfinder", action: #selector(ocrClicked))
+        setupAction(airDropButton, title: "AirDrop", symbol: "dot.radiowaves.left.and.right", action: #selector(airDropClicked))
+        setupAction(keepButton, title: L("留架", "Keep"), symbol: "tray.fill", action: #selector(keepClicked))
+
+        let btnRow = NSStackView(views: [ocrButton, airDropButton, keepButton])
+        btnRow.orientation = .horizontal
+        btnRow.alignment = .centerY
+        btnRow.spacing = 4
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(btnRow)
+
+        NSLayoutConstraint.activate([
+            thumbView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            thumbView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            thumbView.widthAnchor.constraint(equalToConstant: 44),
+            thumbView.heightAnchor.constraint(equalToConstant: 44),
+
+            btnRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            btnRow.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            titleLabel.leadingAnchor.constraint(equalTo: thumbView.trailingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: btnRow.leadingAnchor, constant: -6),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 13),
+
+            subtitleLabel.leadingAnchor.constraint(equalTo: thumbView.trailingAnchor, constant: 8),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: btnRow.leadingAnchor, constant: -6),
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func setupAction(_ button: NSButton, title: String, symbol: String, action: Selector) {
+        button.title = " " + title + " "
+        button.isBordered = false
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 8
+        button.layer?.cornerCurve = .continuous
+        button.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+        button.imagePosition = .imageLeading
+        button.imageHugsTitle = true
+        button.target = self
+        button.action = action
+        button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
+    }
+
+    func configure(url: URL, attachedToBlackNotch: Bool) {
+        releaseResources()
+        currentURL = url
+        appearance = attachedToBlackNotch ? NSAppearance(named: .darkAqua) : nil
+        let fg: NSColor = attachedToBlackNotch ? .white : .labelColor
+        let subFg: NSColor = attachedToBlackNotch ? NSColor.white.withAlphaComponent(0.68) : .secondaryLabelColor
+        titleLabel.textColor = fg
+        subtitleLabel.textColor = subFg
+        subtitleLabel.stringValue = url.lastPathComponent
+
+        let pillBg = (attachedToBlackNotch ? NSColor.white : NSColor.labelColor).withAlphaComponent(0.11).cgColor
+        for btn in [ocrButton, airDropButton, keepButton] {
+            btn.layer?.backgroundColor = pillBg
+            btn.contentTintColor = fg
+        }
+        ocrButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.24).cgColor
+        ocrButton.contentTintColor = attachedToBlackNotch ? .white : .controlAccentColor
+
+        // 后台异步解码 88px 缩略图，关闭或销毁时立即取消并清空位图引用。
+        let targetPath = url.path
+        var work: DispatchWorkItem!
+        work = DispatchWorkItem { [weak self] in
+            if work.isCancelled { return }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 88,
+                kCGImageSourceShouldCache: false
+            ]
+            let cg: CGImage?
+            if let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) {
+                cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+            } else {
+                cg = nil
+            }
+            if work.isCancelled { return }
+            DispatchQueue.main.async {
+                guard let self, !work.isCancelled, self.currentURL?.path == targetPath else { return }
+                self.thumbWork = nil
+                if let cg {
+                    self.thumbView.image = NSImage(cgImage: cg, size: NSSize(width: 44, height: 44))
+                } else {
+                    self.thumbView.image = NSWorkspace.shared.icon(forFile: targetPath)
+                }
+            }
+        }
+        thumbWork = work
+        DispatchQueue.global(qos: .utility).async(execute: work)
+    }
+
+    func releaseResources() {
+        thumbWork?.cancel()
+        thumbWork = nil
+        thumbView.image = nil
+        currentURL = nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if thumbView.frame.insetBy(dx: -4, dy: -4).contains(pt) {
+            dragStartPoint = pt
+            dragStarted = false
+        } else {
+            dragStartPoint = nil
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !dragStarted, let start = dragStartPoint, let url = currentURL,
+              FileManager.default.fileExists(atPath: url.path) else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        guard hypot(pt.x - start.x, pt.y - start.y) >= 4 else { return }
+        dragStarted = true
+        let draggingItem = NSDraggingItem(pasteboardWriter: url as NSURL)
+        draggingItem.setDraggingFrame(thumbView.frame, contents: thumbView.image ?? NSWorkspace.shared.icon(forFile: url.path))
+        beginDraggingSession(with: [draggingItem], event: event, source: self)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStartPoint = nil
+        dragStarted = false
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? [.copy, .move, .link] : [.copy]
+    }
+
+    @objc private func ocrClicked() {
+        guard let url = currentURL else { return }
+        onOCR?(url)
+    }
+
+    @objc private func airDropClicked() {
+        guard let url = currentURL else { return }
+        onAirDrop?(url)
+    }
+
+    @objc private func keepClicked() {
+        onKeepInShelf?()
     }
 }

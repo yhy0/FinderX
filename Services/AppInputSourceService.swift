@@ -370,11 +370,7 @@ final class AppInputSourceService {
 
     func previewIndicator() {
         let current = currentInputSource() ?? SystemInputSource(id: "com.apple.keylayout.ABC", localizedName: "ABC", isASCII: true)
-        hud.show(
-            inputSource: current,
-            appName: "Finder X",
-            position: AppSettings.shared.appInputSourceIndicatorPosition
-        )
+        presentIndicator(inputSource: current, appName: "Finder X")
     }
 
     /// Lists all enabled, selectable keyboard input sources configured in macOS.
@@ -443,12 +439,27 @@ final class AppInputSourceService {
         guard let switched = selectInputSource(id: rule.inputSourceID) else { return }
 
         if AppSettings.shared.appInputSourceShowIndicator {
-            hud.show(
-                inputSource: switched,
-                appName: app.localizedName ?? rule.appName,
-                position: AppSettings.shared.appInputSourceIndicatorPosition
-            )
+            presentIndicator(inputSource: switched, appName: app.localizedName ?? rule.appName)
         }
+    }
+
+    /// 优先收编至顶部灵动岛瞬态层展示，严禁与独立 InputSourceHUDController 浮窗同时弹出重叠。
+    private func presentIndicator(inputSource: SystemInputSource, appName: String?) {
+        let settings = AppSettings.shared
+        if settings.dynamicIslandHUDEnabled && settings.islandInputSourceHUDEnabled {
+            hud.dismissImmediately()
+            DynamicIslandHUD.shared.showInputSource(
+                badge: inputSource.shortBadge,
+                name: inputSource.localizedName,
+                appName: appName
+            )
+            return
+        }
+        hud.show(
+            inputSource: inputSource,
+            appName: appName,
+            position: settings.appInputSourceIndicatorPosition
+        )
     }
 
     @discardableResult

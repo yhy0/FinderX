@@ -1,6 +1,24 @@
 import AppKit
 import Foundation
 import QuartzCore
+import SpaceBridge
+
+/// 全应用浮层窗口层级阶梯，避免同级浮层 Z-Order 互遮。
+/// 顺序：DesktopWidget < 普通模式 SpatialDock (.floating) < FileShelf (.floating+1)
+/// < ClipboardDrawer / Spotlight (.floating+2) < FileDialogCompanion (.modalPanel+2)
+/// < ControlCenter / DynamicIslandHUD (.statusBar)。
+enum FinderOverlayLevel {
+    static var desktopWidget: NSWindow.Level {
+        NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+    }
+    static let spatialDock: NSWindow.Level = .floating
+    static let fileShelf = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+    static let clipboardDrawer = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+    static let spotlight = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+    static let fileDialogCompanion = NSWindow.Level(rawValue: NSWindow.Level.modalPanel.rawValue + 2)
+    static let controlCenter: NSWindow.Level = .statusBar
+    static let dynamicIslandHUD: NSWindow.Level = .statusBar
+}
 
 /// Visual hierarchy role for `GlassSurfaceView`, tuning translucency, native material,
 /// and subtle optical edge highlights for each surface type.
@@ -690,10 +708,16 @@ final class GlassSurfaceView: NSView {
         applyCurrentSettings()
     }
 
+    private var pendingAppearanceRefresh = false
+
     @objc private func effectiveAppearanceDidChange() {
-        updateBackdrop()
+        // 合并同一事件循环内的重复外观通知，避免每次主题切换同步+异步重绘两遍背景。
+        guard !pendingAppearanceRefresh else { return }
+        pendingAppearanceRefresh = true
         DispatchQueue.main.async { [weak self] in
-            self?.updateBackdrop()
+            guard let self else { return }
+            self.pendingAppearanceRefresh = false
+            self.updateBackdrop()
         }
     }
 
@@ -821,7 +845,7 @@ final class GlassSurfaceView: NSView {
         if usesPhysicalPixelOutline { updateBorderAppearance() }
         if let glass = effectView, !(glass is NSVisualEffectView),
            glass.responds(to: NSSelectorFromString("set_subduedState:")) {
-            glass.setValue(NSNumber(value: 0), forKey: "_subduedState")
+            _ = FinderXSafeSetKVCInt(Unmanaged.passUnretained(glass).toOpaque(), "_subduedState", 0)
         }
     }
 
@@ -843,7 +867,7 @@ final class GlassSurfaceView: NSView {
             glass.setValue(NSNumber(value: 1), forKey: "style")
         }
         if glass.responds(to: NSSelectorFromString("set_subduedState:")) {
-            glass.setValue(NSNumber(value: 0), forKey: "_subduedState")
+            _ = FinderXSafeSetKVCInt(Unmanaged.passUnretained(glass).toOpaque(), "_subduedState", 0)
         }
         if let content {
             guard glass.responds(to: NSSelectorFromString("setContentView:")) else { return nil }
@@ -912,6 +936,8 @@ final class GlassSurfaceView: NSView {
     }
 
     private func layoutOpticalLayers() {
+        // 原生液态玻璃模式下光学高光叠加层隐藏，直接早退避免每次 layout 重建无用 CGPath。
+        guard !opticalOverlay.isHidden else { return }
         let hostBounds = opticalOverlay.bounds.isEmpty ? bounds : opticalOverlay.bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1063,10 +1089,9 @@ final class GlassSurfaceView: NSView {
                         let baseColor: NSColor = isDark ? resolvedDarkTint : .white
                         glass.setValue(baseColor.withAlphaComponent(fullScreen ? 0.88 : 0.94), forKey: "tintColor")
                     } else if systemDockMaterial && prefersReadableRegularStyle {
-                        // Native optical tint, not an opaque overlay. Dense
-                        // controls must remain readable over inverse wallpaper
-                        // luminance while retaining refraction at the edges.
-                        let inkBase = isDark ? NSColor(white:0.08,alpha:0.58) : NSColor(white:0.98,alpha:0.58)
+                        // 极轻通透光学着色：保留 macOS 原生 Liquid Glass 折射透色与环境光感，绝不覆盖成惨白不透明底板；
+                        // 内部高对比可读性由各独立 Bento 玻璃卡片分层承载。
+                        let inkBase = isDark ? NSColor(white: 0.06, alpha: 0.12) : NSColor.white.withAlphaComponent(0.04)
                         glass.setValue(inkBase, forKey: "tintColor")
                     } else if systemDockMaterial {
                         // The OS Dock is independent from app-wide appearance: no extra veil or white tint.
@@ -1330,19 +1355,9 @@ final class GlassEffectContainerView: NSView {
 }
 
 extension NSWindow {
-    /// Keeps native macOS 26+ Liquid Glass (`NSGlassEffectView`) and frosted surfaces
-    /// rendered in active appearance so unfocused windows do not dim or flatten.
+    /// 维持 macOS 26+ 原生液态玻璃与磨砂浮层在非激活状态下的通透活跃观感；
+    /// 底层通过 SpaceBridge 做方法签名核对与 Objective-C @try/@catch 隔离，避免裸函数指针强转风险。
     func keepActiveGlassAppearance() {
-        typealias SetBoolIMP = @convention(c) (AnyObject, Selector, Bool) -> Void
-        let forceMainSel = NSSelectorFromString("_setForceMainAppearance:")
-        if responds(to: forceMainSel) {
-            let imp = unsafeBitCast(method(for: forceMainSel), to: SetBoolIMP.self)
-            imp(self, forceMainSel, true)
-        }
-        let forceControlsSel = NSSelectorFromString("_setForceActiveControls:")
-        if responds(to: forceControlsSel) {
-            let imp = unsafeBitCast(method(for: forceControlsSel), to: SetBoolIMP.self)
-            imp(self, forceControlsSel, true)
-        }
+        FinderXKeepActiveGlassAppearance(Unmanaged.passUnretained(self).toOpaque())
     }
 }

@@ -46,6 +46,8 @@ enum FinderMotion {
         case gentle
         /// Expressive badge / confirmation bounce.
         case bouncy
+        /// 临界阻尼退场预设（ζ = 1.0），用于控制中心与灵动岛收起，做到干脆利落且零过冲回弹。
+        case retreat
 
         var stiffness: CGFloat {
             switch self {
@@ -54,6 +56,7 @@ enum FinderMotion {
             case .micro: return 540
             case .gentle: return 260
             case .bouncy: return 340
+            case .retreat: return 360
             }
         }
 
@@ -64,6 +67,7 @@ enum FinderMotion {
             case .micro: return 28
             case .gentle: return 28
             case .bouncy: return 19
+            case .retreat: return 2 * sqrt(stiffness * mass)
             }
         }
 
@@ -74,6 +78,7 @@ enum FinderMotion {
             case .micro: return 0.8
             case .gentle: return 1.05
             case .bouncy: return 0.95
+            case .retreat: return 1.0
             }
         }
     }
