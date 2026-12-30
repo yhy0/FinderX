@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { Download, Globe, Star } from 'lucide-react'
 import { SectionStreamCanvas } from './Showcases.jsx'
+import { NATURAL_EARTH } from './naturalEarthDots.js'
 
 const repo = 'https://github.com/yhy0/FinderX'
 
@@ -92,47 +93,26 @@ const COUNTRY_META = {
   SA: { zh: '沙特阿拉伯', en: 'Saudi Arabia', flag: '🇸🇦', lat: 23.9, lon: 45.1 },
 }
 
-const CONTINENT_POLYGONS = [
-  [[-168, 66], [-140, 70], [-115, 70], [-82, 65], [-60, 52], [-66, 44], [-75, 35], [-81, 25], [-90, 21], [-97, 16], [-105, 19], [-117, 32], [-125, 48], [-142, 60], [-162, 60]],
-  [[-52, 82], [-20, 82], [-22, 66], [-44, 60], [-56, 70]],
-  [[-80, 10], [-62, 10], [-48, 0], [-35, -8], [-40, -23], [-54, -35], [-66, -54], [-74, -52], [-72, -32], [-80, -14], [-81, -2]],
-  [[-10, 36], [4, 36], [16, 38], [28, 41], [40, 48], [56, 62], [40, 70], [18, 70], [4, 62], [-8, 56], [-10, 44]],
-  [[-16, 16], [-6, 35], [10, 37], [32, 31], [43, 12], [51, 10], [41, -10], [34, -26], [20, -35], [14, -24], [8, -4], [-14, 6]],
-  [[36, 42], [56, 46], [62, 66], [96, 74], [140, 72], [170, 66], [160, 54], [142, 46], [130, 34], [122, 22], [108, 12], [100, 2], [94, 16], [80, 8], [68, 22], [56, 24], [44, 14], [35, 30]],
-  [[130, 31], [140, 35], [145, 44], [140, 44], [134, 36]],
-  [[96, 5], [118, 4], [128, -6], [112, -9], [104, -6]],
-  [[114, -22], [130, -12], [146, -16], [154, -28], [148, -38], [134, -35], [116, -34]],
-  [[167, -46], [178, -36], [176, -42], [169, -46]],
-]
-
-function pointInPolygon(x, y, poly) {
-  let inside = false
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const xi = poly[i][0]
-    const yi = poly[i][1]
-    const xj = poly[j][0]
-    const yj = poly[j][1]
-    const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi
-    if (intersect) inside = !inside
-  }
-  return inside
-}
-
 function projectLonLat(lon, lat) {
-  const x = 20 + ((lon + 175) / 355) * 760
-  const y = 18 + ((78 - lat) / 134) * 344
+  const m = NATURAL_EARTH
+  const x = 20 + ((lon - m.lonMin) / (m.lonMax - m.lonMin)) * 760
+  const y = 18 + ((m.latMax - lat) / (m.latMax - m.latMin)) * 344
   return { x, y }
 }
 
 const WORLD_MAP_DOTS = (() => {
+  const m = NATURAL_EARTH
   const dots = []
-  for (let lat = 74; lat >= -54; lat -= 4.2) {
-    for (let lon = -170; lon <= 176; lon += 4.6) {
-      if (CONTINENT_POLYGONS.some((poly) => pointInPolygon(lon, lat, poly))) {
+  m.bitmap.forEach((hex, row) => {
+    for (let col = 0; col < m.cols; col++) {
+      const nibble = parseInt(hex[col >> 2], 16)
+      if (nibble & (8 >> (col & 3))) {
+        const lon = m.lonMin + (col + 0.5) * (m.lonMax - m.lonMin) / m.cols
+        const lat = m.latMax - (row + 0.5) * (m.latMax - m.latMin) / m.rows
         dots.push(projectLonLat(lon, lat))
       }
     }
-  }
+  })
   return dots
 })()
 
@@ -380,7 +360,7 @@ function WorldMap({ countries, countryCount, language, t, loading }) {
             ))}
             <g className="fx-map-dots">
               {WORLD_MAP_DOTS.map((d, i) => (
-                <circle key={i} cx={d.x} cy={d.y} r="1.55" />
+                <circle key={i} cx={d.x.toFixed(2)} cy={d.y.toFixed(2)} r="1.65" />
               ))}
             </g>
             {rows.map((row) => {

@@ -46,7 +46,7 @@ function LandingApp() {
   // Default to English on SEO landing pages to match the static English HTML.
   const [language, setLanguage] = useState('en')
   const [theme, setTheme] = useState('dark')
-  const [headerHidden, setHeaderHidden] = useState(false)
+  const [headerScrolled, setHeaderScrolled] = useState(false)
   const [copied, setCopied] = useState(false)
   const [coffeeOpen, setCoffeeOpen] = useState(false)
   const [openFaq, setOpenFaq] = useState(() => new Set(page.faq.map((_, i) => i)))
@@ -74,7 +74,8 @@ function LandingApp() {
 
     if (reduced) {
       revealEls.forEach((el) => el.classList.add('chapter-in'))
-      const onScrollSimple = () => setHeaderHidden(window.scrollY > 72)
+      const onScrollSimple = () => setHeaderScrolled(window.scrollY > 24)
+      onScrollSimple()
       window.addEventListener('scroll', onScrollSimple, { passive: true })
       return () => window.removeEventListener('scroll', onScrollSimple)
     }
@@ -95,7 +96,7 @@ function LandingApp() {
       const sy = window.scrollY || 0
       const vh = Math.max(1, window.innerHeight)
       const docH = Math.max(1, document.documentElement.scrollHeight - vh)
-      setHeaderHidden(sy > 72)
+      setHeaderScrolled(sy > 24)
 
       const shell = document.querySelector('.site-shell')
       if (shell) {
@@ -153,7 +154,7 @@ function LandingApp() {
       <div className="scroll-progress-bar" aria-hidden="true" />
       <OpticalStage theme={theme} />
 
-      <header className={'site-header' + (headerHidden ? ' header-hidden' : '')}>
+      <header className={'site-header' + (headerScrolled ? ' is-scrolled' : '')}>
         <a href="/" className="brand">
           <img src="/assets/finderx-icon.png" alt="Finder X" />
           <span>Finder X</span>

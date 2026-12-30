@@ -32,7 +32,7 @@ function App() {
   const [feature, setFeature] = useState('workspace')
   const [theme, setTheme] = useState('dark')
   const [copied, setCopied] = useState(false)
-  const [headerHidden, setHeaderHidden] = useState(false)
+  const [headerScrolled, setHeaderScrolled] = useState(false)
   const [sponsorOpen, setSponsorOpen] = useState(false)
 
   useEffect(() => {
@@ -74,7 +74,7 @@ function App() {
         const sy = window.scrollY || 0
         const vh = Math.max(1, window.innerHeight)
         const docH = Math.max(1, document.documentElement.scrollHeight - vh)
-        setHeaderHidden(sy > 72)
+        setHeaderScrolled(sy > 24)
 
         const shell = document.querySelector('.site-shell')
         if (shell) {
@@ -115,7 +115,7 @@ function App() {
       }
     }
 
-    const onScrollSimple = () => setHeaderHidden(window.scrollY > 72)
+    const onScrollSimple = () => setHeaderScrolled(window.scrollY > 24)
     onScrollSimple()
     window.addEventListener('scroll', onScrollSimple, { passive: true })
     return () => window.removeEventListener('scroll', onScrollSimple)
@@ -164,7 +164,7 @@ function App() {
       <OpticalStage theme={theme} />
       <ChapterWayfinder language={language} />
 
-      <header className={'site-header' + (headerHidden ? ' header-hidden' : '')}>
+      <header className={'site-header' + (headerScrolled ? ' is-scrolled' : '')}>
         <a href="#" className="brand">
           <img src="/assets/finderx-icon.png" alt="" />
           <span>Finder X</span>
