@@ -1,4 +1,6 @@
-import React from 'react'
+import React, { useState } from 'react'
+import { ChevronDown } from 'lucide-react'
+import { SectionStreamCanvas } from './Showcases.jsx'
 
 const repo = 'https://github.com/yhy0/FinderX'
 const release = repo + '/releases/latest'
@@ -124,14 +126,26 @@ export const faq = [
   },
 ]
 
-export default function CompareFaq({ language }) {
+export default function CompareFaq({ language, theme }) {
   const en = language === 'en'
   const t = (zh, e) => (en ? e : zh)
   const k = en ? 1 : 0
+  // All answers start expanded so the full text is visible; visitors can fold any of them.
+  const [openSet, setOpenSet] = useState(() => new Set(faq.map((_, i) => i)))
+  const toggle = (i) =>
+    setOpenSet((prev) => {
+      const next = new Set(prev)
+      if (next.has(i)) next.delete(i)
+      else next.add(i)
+      return next
+    })
+
   return (
     <>
-      <section className="seo-section" id="compare" aria-labelledby="compare-title">
-        <div className="seo-head">
+      <section className="chapter chapter-seo seo-section" id="compare" aria-labelledby="compare-title">
+        <SectionStreamCanvas theme={theme} variant="spotlight" />
+
+        <div className="chapter-head seo-head">
           <p className="seo-kicker">{t('对比', 'Comparison')}</p>
           <h2 id="compare-title">{t('Finder X 与访达、QSpace、ForkLift、Commander One 对比', 'Finder X vs Finder, QSpace, ForkLift and Commander One')}</h2>
           <p className="seo-lead">
@@ -141,7 +155,8 @@ export default function CompareFaq({ language }) {
             )}
           </p>
         </div>
-        <div className="seo-table-wrap" role="region" aria-label={t('文件管理器对比表', 'File manager comparison table')} tabIndex={0}>
+
+        <div className="obsidian-window lit seo-glass seo-table-wrap" role="region" aria-label={t('文件管理器对比表', 'File manager comparison table')} tabIndex={0}>
           <table className="seo-table">
             <thead>
               <tr>
@@ -167,7 +182,7 @@ export default function CompareFaq({ language }) {
             </tbody>
           </table>
         </div>
-        <p className="seo-note">
+        <p className="chapter-footnote seo-note">
           {t(
             'QSpace、ForkLift、Commander One 在远程服务器与云盘连接方面各有专长；Finder X 支持通过 ⌘K 连接 SMB、AFP、NFS、FTP、WebDAV 服务器。',
             'QSpace, ForkLift and Commander One each have strengths in remote server and cloud connections; Finder X can connect to SMB, AFP, NFS, FTP and WebDAV servers with ⌘K.'
@@ -175,25 +190,42 @@ export default function CompareFaq({ language }) {
         </p>
       </section>
 
-      <section className="seo-section seo-faq" id="faq" aria-labelledby="faq-title">
-        <div className="seo-head">
+      <section className="chapter chapter-seo seo-section seo-faq" id="faq" aria-labelledby="faq-title">
+        <SectionStreamCanvas theme={theme} variant="desktop" />
+
+        <div className="chapter-head seo-head">
           <p className="seo-kicker">{t('常见问题', 'FAQ')}</p>
           <h2 id="faq-title">{t('关于 Finder X 的常见问题', 'Frequently asked questions about Finder X')}</h2>
         </div>
-        <div className="seo-faq-list">
-          {faq.map((item) => {
+
+        <div className="obsidian-window lit seo-glass seo-faq-list">
+          {faq.map((item, i) => {
             const [q, a] = en ? item.en : item.zh
+            const open = openSet.has(i)
             return (
-              <details className="seo-faq-item" key={item.en[0]} open>
-                <summary>
-                  <h3>{q}</h3>
-                </summary>
-                <p>{a}</p>
-              </details>
+              <div className={'seo-faq-item' + (open ? ' open' : '')} key={item.en[0]} style={{ '--i': i }}>
+                <h3 className="seo-faq-q">
+                  <button
+                    type="button"
+                    id={`faq-q-${i}`}
+                    aria-expanded={open}
+                    aria-controls={`faq-a-${i}`}
+                    onClick={() => toggle(i)}
+                  >
+                    <span>{q}</span>
+                    <ChevronDown className="seo-faq-chevron" size={16} strokeWidth={1.8} aria-hidden="true" />
+                  </button>
+                </h3>
+                <div className="seo-faq-a" id={`faq-a-${i}`} role="region" aria-labelledby={`faq-q-${i}`} aria-hidden={!open}>
+                  <div className="seo-faq-a-inner">
+                    <p>{a}</p>
+                  </div>
+                </div>
+              </div>
             )
           })}
         </div>
-        <p className="seo-links">
+        <p className="chapter-footnote seo-links">
           <a href={release} target="_blank" rel="noreferrer">{t('免费下载 Finder X', 'Download Finder X free')}</a>
           <span aria-hidden="true">·</span>
           <a href={repo} target="_blank" rel="noreferrer">{t('GitHub 源码', 'Source on GitHub')}</a>

@@ -33,6 +33,10 @@ function App() {
   const [sponsorOpen, setSponsorOpen] = useState(false)
 
   useEffect(() => {
+    document.documentElement.lang = language === 'en' ? 'en' : 'zh-CN'
+  }, [language])
+
+  useEffect(() => {
     document.documentElement.dataset.siteTheme = theme
     const meta = document.querySelector('meta[name="theme-color"]')
     if (meta) meta.setAttribute('content', theme === 'light' ? '#f4f7fb' : '#030305')
@@ -317,7 +321,7 @@ function App() {
         <DesktopChapter language={language} theme={theme} onOpenInHero={openInHero} />
 
         {/* GEO / SEO: comparison table & FAQ */}
-        <CompareFaq language={language} />
+        <CompareFaq language={language} theme={theme} />
 
         {/* Chapter 5: 100vh Monumental Closing Download & Minimal Footer */}
         <DownloadChapter

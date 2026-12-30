@@ -186,7 +186,7 @@ function cubicPtAndNormal(p0, p1, p2, p3, u) {
  * - Ch 4 (desktop):   Upper-Right -> S-curve -> Bottom-Center
  * - Ch 5 (get):       Left -> Right sweeping horizon arch embracing the Download CTA
  */
-function SectionStreamCanvas({ theme, variant = 'spotlight', gain = 1, pulseTime = 0 }) {
+export function SectionStreamCanvas({ theme, variant = 'spotlight', gain = 1, pulseTime = 0 }) {
   const ref = useRef(null)
   const ctrlRef = useRef({ gain, pulseAt: -1e6 })
 
