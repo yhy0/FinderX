@@ -529,6 +529,7 @@ final class SystemMonitorService {
     private var latestDiskHealth: DiskHealthSnapshot?
     private var isSamplingDiskHealth = false
     private var lastLoggedDiskHealthSignature: String?
+    private var forceDiskCapacityRefresh = true
 
     private var hasFullSubscriber: Bool {
         subscribers.values.contains { $0.mode == .full }
@@ -600,6 +601,27 @@ final class SystemMonitorService {
                 if self.hasSamplingDemand { self.sampleNow() }
             }
         }
+        // 挂载或卸载卷时立即标记磁盘容量需要刷新，避免低频缓存滞后。
+        for mountName in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            wnc.addObserver(forName: mountName, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.forceDiskCapacityRefresh = true
+                    if !self.subscribers.isEmpty && !self.isDisplayOrSessionPaused {
+                        self.sampleNow()
+                    }
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reconcileSamplingCadence()
+            }
+        }
     }
 
     @discardableResult
@@ -611,30 +633,39 @@ final class SystemMonitorService {
         if let latest {
             handler(mode == .full ? latest : latest.compactProjection())
         }
+        if mode == .full {
+            forceDiskCapacityRefresh = true
+        }
         if wasEmpty { stopBackgroundFanHeartbeat() }
         if timer == nil {
             startIfNeeded()
-        } else if wasEmpty {
-            // A pressure-only consumer already owns the timer. Promote the
-            // existing sampler immediately, without a second timer.
+        } else if wasEmpty || (!wasFull && mode == .full) {
+            // 完整仪表盘打开或从纯压力订阅升级时，立刻切回对应高频周期并刷新最新数据。
+            reconcileSamplingCadence()
             sampleNow()
-        } else if !wasFull && mode == .full {
-            refreshTopProcessesAsync()
+            if !wasFull && mode == .full {
+                refreshTopProcessesAsync()
+            }
         }
         return token
     }
 
     func unsubscribe(_ token: UUID) {
+        let wasFull = hasFullSubscriber
         subscribers.removeValue(forKey: token)
         if subscribers.isEmpty {
             if pressureSubscribers.isEmpty { stop() }
-            else { clearTelemetryState() } // resident pressure-only mode
+            else {
+                clearTelemetryState() // resident pressure-only mode
+                reconcileSamplingCadence()
+            }
             syncBackgroundFanHeartbeat()
         } else if !hasFullSubscriber {
             // Both the backing array and published snapshot must release the full list.
             latestAllProcesses.removeAll(keepingCapacity: false)
             latest = latest?.compactProjection()
             Self.clearProcessPathCache()
+            if wasFull { reconcileSamplingCadence() }
         }
     }
 
@@ -691,14 +722,17 @@ final class SystemMonitorService {
 
     private func syncBackgroundFanHeartbeat() {
         if subscribers.isEmpty && fanController.mode == .smartCool {
-            guard backgroundFanTimer == nil else { return }
-            backgroundFanTick()
-            let t = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            let interval: TimeInterval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 6.0 : 4.0
+            if let existing = backgroundFanTimer, abs(existing.timeInterval - interval) < 0.05 { return }
+            let isFirstStart = backgroundFanTimer == nil
+            backgroundFanTimer?.invalidate()
+            if isFirstStart { backgroundFanTick() }
+            let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     self?.backgroundFanTick()
                 }
             }
-            t.tolerance = 0.8
+            t.tolerance = interval * 0.25
             backgroundFanTimer = t
         } else {
             stopBackgroundFanHeartbeat()
@@ -746,7 +780,24 @@ final class SystemMonitorService {
     }
 
     func refreshDiskHealthNow() {
+        forceDiskCapacityRefresh = true
         refreshDiskHealthAsync()
+    }
+
+    /// 供控制中心三环点击原地展开温度+风扇微控时按需查询一次当前风扇模式与传感器温度，绝不升格为 .full 常驻订阅。
+    var currentFanControlMode: FanControlMode {
+        fanController.mode
+    }
+
+    func readThermalSnapshotOnce(completion: @escaping @MainActor (Double?, Double?, Int) -> Void) {
+        let sampler = self.sampler
+        sampleQueue.async {
+            let thermal = sampler.readThermalOnly()
+            let rpm = thermal.fans.map(\.actualRPM).max() ?? 0
+            DispatchQueue.main.async {
+                completion(thermal.cpuTempCelsius, thermal.gpuTempCelsius, rpm)
+            }
+        }
     }
 
     func setFanControlMode(_ mode: FanControlMode) {
@@ -789,15 +840,18 @@ final class SystemMonitorService {
 
     @discardableResult
     func refreshFanHelperStatus() -> Bool {
-        let previous = fanController.helperInstalled
-        let installed = fanController.refreshHelperInstalledStatus()
-        if !subscribers.isEmpty {
-            sampleNow()
+        // 避免在主线程同步调用 Process.waitUntilExit() 导致 RunLoop 重入卡顿，改为异步刷新并在变化时通知 UI。
+        let current = fanController.helperInstalled
+        fanController.refreshHelperInstalledStatusAsync { [weak self] installed in
+            guard let self else { return }
+            if !self.subscribers.isEmpty {
+                self.sampleNow()
+            }
+            if installed != current {
+                NotificationCenter.default.post(name: Self.fanHelperStatusDidChange, object: nil)
+            }
         }
-        if installed != previous {
-            NotificationCenter.default.post(name: Self.fanHelperStatusDidChange, object: nil)
-        }
-        return installed
+        return current
     }
 
     func authorizeFanControl(completion: ((Bool) -> Void)? = nil) {
@@ -849,16 +903,48 @@ final class SystemMonitorService {
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
     }
 
+    private func desiredSamplingInterval() -> TimeInterval {
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        // 完整仪表盘前台展示时保持 2.0s 流畅刷帧（低电量 3.0s）；仅桌面小组件或状态栏压力订阅时收紧至 3.0s（低电量 5.0s）。
+        if hasFullSubscriber {
+            return lowPower ? 3.0 : 2.0
+        }
+        return lowPower ? 5.0 : 3.0
+    }
+
+    private func reconcileSamplingCadence() {
+        if timer != nil {
+            let interval = desiredSamplingInterval()
+            if let existing = timer, abs(existing.timeInterval - interval) >= 0.05 {
+                existing.invalidate()
+                let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.sampleNow()
+                    }
+                }
+                t.tolerance = interval * 0.25
+                timer = t
+            }
+        }
+        if backgroundFanTimer != nil {
+            syncBackgroundFanHeartbeat()
+        }
+    }
+
     private func startIfNeeded() {
-        guard timer == nil else { return }
+        guard timer == nil else {
+            reconcileSamplingCadence()
+            return
+        }
         tickCount = 0
         sampleNow()
-        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let interval = desiredSamplingInterval()
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.sampleNow()
             }
         }
-        t.tolerance = 0.3
+        t.tolerance = max(0.3, interval * 0.25)
         timer = t
     }
 
@@ -937,8 +1023,15 @@ final class SystemMonitorService {
                 }
             }
         } else {
+            // 将 CacheDelete 磁盘可清除空间查询与常规 2-3 秒采样解耦：仪表盘前台 30s 刷新一次，仅桌面小组件/后台 60s（低电量 120s）刷新一次。
+            let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            let diskRefreshInterval: TimeInterval = hasFullSubscriber
+                ? (lowPower ? 60.0 : 30.0)
+                : (lowPower ? 120.0 : 60.0)
+            let forceDisk = forceDiskCapacityRefresh
+            forceDiskCapacityRefresh = false
             sampleQueue.async { [weak self] in
-                let raw = sampler.sampleAll()
+                let raw = sampler.sampleAll(diskRefreshInterval: diskRefreshInterval, forceDiskRefresh: forceDisk)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isSamplingTelemetry = false
@@ -1675,13 +1768,27 @@ private final class SystemTelemetrySampler: @unchecked Sendable {
                                     memoryPercent: memoryPercent, gpuPercent: gpu)
     }
 
-    func sampleAll() -> RawTelemetrySample {
+    private var cachedRootDiskCapacity: VolumeCapacityInfo?
+    private var lastDiskCapacityReadAt: TimeInterval = -.infinity
+
+    func sampleAll(diskRefreshInterval: TimeInterval = 60.0, forceDiskRefresh: Bool = false) -> RawTelemetrySample {
         let cpu = readCPU()
         let gpuPct = readGPUUtilization()
         let mem = readMemory()
         let memPressure = readMemoryPressureLevel()
         let swap = readSwap()
-        let disk = VolumeCapacityInfo.read(for: URL(fileURLWithPath: "/"))
+        let now = ProcessInfo.processInfo.systemUptime
+        let disk: VolumeCapacityInfo?
+        if forceDiskRefresh || cachedRootDiskCapacity == nil || (now - lastDiskCapacityReadAt) >= diskRefreshInterval {
+            let fresh = VolumeCapacityInfo.read(for: URL(fileURLWithPath: "/"))
+            if let fresh {
+                cachedRootDiskCapacity = fresh
+                lastDiskCapacityReadAt = now
+            }
+            disk = fresh ?? cachedRootDiskCapacity
+        } else {
+            disk = cachedRootDiskCapacity
+        }
         let diskIO = readDiskIORates()
         let net = readNetworkRates()
         let battery = readBatteryDetails()
@@ -2366,7 +2473,9 @@ private final class FanControlManager {
         FanHelperAuthorizationPolicy.isInstalledAndAuthorized()
     }
 
-    private func refreshHelperInstalledStatusAsync() {
+    private var helperVerificationInFlight = false
+
+    func refreshHelperInstalledStatusAsync(completion: (@MainActor (Bool) -> Void)? = nil) {
         workerQueue.async { [weak self] in
             let installed = Self.checkPersistentHelperInstalled()
             DispatchQueue.main.async {
@@ -2375,18 +2484,16 @@ private final class FanControlManager {
                 if installed {
                     self.authRequired = false
                 }
+                completion?(installed)
             }
         }
     }
 
     @discardableResult
     func refreshHelperInstalledStatus() -> Bool {
-        let installed = Self.checkPersistentHelperInstalled()
-        helperInstalled = installed
-        if installed {
-            authRequired = false
-        }
-        return installed
+        // 不再在主线程同步阻塞等待子进程，立即返回当前缓存状态并触发后台异步核验。
+        refreshHelperInstalledStatusAsync()
+        return helperInstalled
     }
 
     private var helperProcess: Process?
@@ -2416,21 +2523,42 @@ private final class FanControlManager {
         helperRunning = false
     }
 
-    /// Spawns only the authenticated protocol, never legacy setuid helpers.
+    /// 仅拉起已通过协议校验的持久化控速助手；主线程绝不调用 waitUntilExit()。
     private func launchInstalledHelperDaemon(initialCommand: String) -> Bool {
         if let existing = helperProcess, existing.isRunning {
-            guard helperRunning else { return false } // prior helper restoring after EOF
+            guard helperRunning else { return false } // 旧助手正在 EOF 恢复阶段
             return sendHelperCommand(initialCommand)
         }
-        let ticket = authorizationGeneration.current
-        let installed = Self.checkPersistentHelperInstalled()
-        // Process.waitUntilExit may pump the main run loop. A different
-        // mode, stop, or uninstall may have won while authorization ran.
-        guard authorizationGeneration.permits(ticket) else { return false }
-        guard installed else {
+        guard Self.hasPersistentHelperBinary() else {
             helperInstalled = false
             return false
         }
+        // 尚未完成后台签名握手校验时，在后台队列异步校验后再拉起守护进程，避免主线程卡顿与 RunLoop 重入。
+        guard helperInstalled else {
+            let ticket = authorizationGeneration.current
+            guard !helperVerificationInFlight else { return false }
+            helperVerificationInFlight = true
+            workerQueue.async { [weak self] in
+                let installed = Self.checkPersistentHelperInstalled()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.helperVerificationInFlight = false
+                    self.helperInstalled = installed
+                    guard installed, self.authorizationGeneration.permits(ticket) else { return }
+                    self.authRequired = false
+                    if let liveCommand = self.authorizationGeneration.command(
+                        for: ticket, mode: self.mode, fraction: self.lastAppliedFraction
+                    ) {
+                        _ = self.launchInstalledHelperDaemon(initialCommand: liveCommand)
+                    } else {
+                        _ = self.launchInstalledHelperDaemon(initialCommand: initialCommand)
+                    }
+                }
+            }
+            return false
+        }
+        let ticket = authorizationGeneration.current
+        guard authorizationGeneration.permits(ticket) else { return false }
         let pipe = Pipe()
         let writer = pipe.fileHandleForWriting
         let fd = writer.fileDescriptor

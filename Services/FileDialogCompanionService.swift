@@ -28,7 +28,17 @@ final class FileDialogCompanionService {
     private var panel: FileDialogCompanionPanel?
     private var trackingTimer: Timer?
     private var discoveryTimer: Timer?
+    private var discoveryTimerInterval: TimeInterval = 0
+    private var discoveryBurstUntil: TimeInterval = 0
+    private var powerObserver: NSObjectProtocol?
     private var pendingEvalWork: DispatchWorkItem?
+    private var lastIdleFrontSignature: FrontWindowSignature?
+
+    private struct FrontWindowSignature: Equatable, Sendable {
+        let pid: pid_t
+        let windowCount: Int
+        let topWindowID: CGWindowID
+    }
 
     private var targetWindow: AXUIElement?
     private var targetPID: pid_t = 0
@@ -70,7 +80,7 @@ final class FileDialogCompanionService {
         isRunning = true
         installWorkspaceObservers()
         attachObserversForCurrentEnvironment()
-        startDiscoveryTimer()
+        armDiscoveryBurst()
         scheduleEvaluate()
         postStatus()
         DebugLog.info("FileDialog", "FileDialogCompanionService started")
@@ -102,6 +112,13 @@ final class FileDialogCompanionService {
         trackingTimer = nil
         discoveryTimer?.invalidate()
         discoveryTimer = nil
+        discoveryTimerInterval = 0
+        discoveryBurstUntil = 0
+        lastIdleFrontSignature = nil
+        if let powerObserver {
+            NotificationCenter.default.removeObserver(powerObserver)
+            self.powerObserver = nil
+        }
 
         let wsCenter = NSWorkspace.shared.notificationCenter
         for token in workspaceTokens {
@@ -198,15 +215,58 @@ final class FileDialogCompanionService {
         return title.hasPrefix("select ") || title.hasPrefix("choose ") || title.hasPrefix("open ")
     }
 
-    private func startDiscoveryTimer() {
+    private var isDiscoveryBurstActive: Bool {
+        ProcessInfo.processInfo.systemUptime < discoveryBurstUntil
+    }
+
+    /// 应用切换或检测到 XPC 面板服务启动时开启 4 秒短突发兜底窗口，超时无对话框后自动退避至低频静默态。
+    private func armDiscoveryBurst(duration: TimeInterval = 4.0) {
+        let target = ProcessInfo.processInfo.systemUptime + duration
+        if target > discoveryBurstUntil {
+            discoveryBurstUntil = target
+        }
+        lastIdleFrontSignature = nil
+        syncDiscoveryTimerCadence()
+    }
+
+    private func syncDiscoveryTimerCadence() {
+        guard isRunning, !isDisplayOrSessionPaused else {
+            discoveryTimer?.invalidate()
+            discoveryTimer = nil
+            discoveryTimerInterval = 0
+            return
+        }
+        // 已附着活跃文件对话框时由 trackingTimer 独立跟进，无需同时运行兜底发现定时器。
+        guard targetWindow == nil else {
+            discoveryTimer?.invalidate()
+            discoveryTimer = nil
+            discoveryTimerInterval = 0
+            return
+        }
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let desiredInterval: TimeInterval
+        let desiredTolerance: TimeInterval
+        if isDiscoveryBurstActive {
+            desiredInterval = 2.0
+            desiredTolerance = 0.4
+        } else if lowPower {
+            desiredInterval = 30.0
+            desiredTolerance = 8.0
+        } else {
+            desiredInterval = 15.0
+            desiredTolerance = 4.0
+        }
+        guard discoveryTimer == nil || abs(discoveryTimerInterval - desiredInterval) >= 0.05 else { return }
         discoveryTimer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        discoveryTimerInterval = desiredInterval
+        let timer = Timer.scheduledTimer(withTimeInterval: desiredInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isRunning, !self.isDisplayOrSessionPaused, !self.isNavigating, self.targetWindow == nil else { return }
                 self.evaluateActiveDialog(isPeriodicFallback: true)
+                self.syncDiscoveryTimerCadence()
             }
         }
-        timer.tolerance = 0.5
+        timer.tolerance = desiredTolerance
         discoveryTimer = timer
     }
 
@@ -233,6 +293,17 @@ final class FileDialogCompanionService {
             }
             workspaceTokens.append(token)
         }
+        if powerObserver == nil {
+            powerObserver = NotificationCenter.default.addObserver(
+                forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncDiscoveryTimerCadence()
+                }
+            }
+        }
     }
 
     private func handleWorkspaceNotification(_ note: Notification) {
@@ -252,21 +323,15 @@ final class FileDialogCompanionService {
             return
         case NSWorkspace.didWakeNotification:
             isSystemAsleep = false
-            if !isDisplayOrSessionPaused && discoveryTimer == nil {
-                startDiscoveryTimer()
-            }
+            if !isDisplayOrSessionPaused { armDiscoveryBurst() }
         case NSWorkspace.screensDidWakeNotification:
             isScreenAsleep = false
-            if !isDisplayOrSessionPaused && discoveryTimer == nil {
-                startDiscoveryTimer()
-            }
+            if !isDisplayOrSessionPaused { armDiscoveryBurst() }
         case NSWorkspace.sessionDidBecomeActiveNotification:
             isSystemAsleep = false
             isScreenAsleep = false
             isSessionLocked = false
-            if discoveryTimer == nil {
-                startDiscoveryTimer()
-            }
+            armDiscoveryBurst()
         default:
             break
         }
@@ -285,6 +350,9 @@ final class FileDialogCompanionService {
             lastHostAppPID = app.processIdentifier
         }
         attachObserversForCurrentEnvironment()
+        if note.name == NSWorkspace.didActivateApplicationNotification || note.name == NSWorkspace.didLaunchApplicationNotification {
+            armDiscoveryBurst()
+        }
         if !isNavigating {
             scheduleEvaluate()
         }
@@ -295,6 +363,7 @@ final class FileDialogCompanionService {
         pendingEvalWork = nil
         discoveryTimer?.invalidate()
         discoveryTimer = nil
+        discoveryTimerInterval = 0
         hideCompanion()
     }
 
@@ -349,14 +418,13 @@ final class FileDialogCompanionService {
 
             let appElement = Self.makeAXApp(pid)
             let refcon = Unmanaged.passUnretained(selfBox.value).toOpaque()
+            // 仅监听窗口与 Sheet 生命周期通知；移除高频噪声的 kAXUIElementDestroyed / Moved / Resized，
+            // 防止浏览器与 Electron 应用日常 DOM 销毁引发每秒数十次无效 AX 探测风暴（附着后几何追踪由 trackingTimer 负责）。
             let notifications: [String] = [
                 kAXWindowCreatedNotification,
                 kAXFocusedWindowChangedNotification,
                 kAXMainWindowChangedNotification,
-                kAXSheetCreatedNotification,
-                kAXWindowMovedNotification,
-                kAXWindowResizedNotification,
-                kAXUIElementDestroyedNotification
+                kAXSheetCreatedNotification
             ]
             for notif in notifications {
                 AXObserverAddNotification(observer, appElement, notif as CFString, refcon)
@@ -387,7 +455,7 @@ final class FileDialogCompanionService {
             self?.evaluateActiveDialog()
         }
         pendingEvalWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
     }
 
     // MARK: - Dialog Detection
@@ -413,12 +481,14 @@ final class FileDialogCompanionService {
         let currentTargetHostPID: pid_t
         let currentTargetIsXPC: Bool
         let isPeriodicFallback: Bool
+        let previousIdleSignature: FrontWindowSignature?
     }
 
     private struct DialogProbeResult: @unchecked Sendable {
         let detected: DetectedDialog?
         let discoveredXPCPIDs: [pid_t]
         let updatedLastHostPID: pid_t?
+        let idleFrontSignature: FrontWindowSignature?
     }
 
     private func evaluateActiveDialog(isPeriodicFallback: Bool = false) {
@@ -449,7 +519,8 @@ final class FileDialogCompanionService {
             currentTargetPID: targetPID,
             currentTargetHostPID: targetHostPID,
             currentTargetIsXPC: targetIsXPC,
-            isPeriodicFallback: isPeriodicFallback
+            isPeriodicFallback: isPeriodicFallback,
+            previousIdleSignature: lastIdleFrontSignature
         )
 
         Self.axProbeQueue.async { [weak self] in
@@ -465,6 +536,7 @@ final class FileDialogCompanionService {
                     self.ensureObserver(for: xpcPID)
                 }
                 if let detected = result.detected {
+                    self.lastIdleFrontSignature = nil
                     self.showCompanion(
                         for: detected.window,
                         pid: detected.pid,
@@ -473,6 +545,7 @@ final class FileDialogCompanionService {
                         frame: detected.frame
                     )
                 } else {
+                    self.lastIdleFrontSignature = result.idleFrontSignature
                     self.hideCompanion()
                 }
             }
@@ -496,11 +569,11 @@ final class FileDialogCompanionService {
                     isXPC: input.currentTargetIsXPC,
                     frame: frame
                 )
-                return DialogProbeResult(detected: kept, discoveredXPCPIDs: [], updatedLastHostPID: nil)
+                return DialogProbeResult(detected: kept, discoveredXPCPIDs: [], updatedLastHostPID: nil, idleFrontSignature: nil)
             }
         }
 
-        let onScreenSnapshot = onScreenWindowsSnapshot(ownPID: input.ownPID, xpcPIDs: input.xpcRunningPIDs)
+        let onScreenSnapshot = onScreenWindowsSnapshot(ownPID: input.ownPID, xpcPIDs: input.xpcRunningPIDs, frontPID: input.frontPID)
         var discoveredXPCPIDs: [pid_t] = []
         var updatedLastHostPID: pid_t?
 
@@ -545,7 +618,8 @@ final class FileDialogCompanionService {
                     return DialogProbeResult(
                         detected: detected,
                         discoveredXPCPIDs: discoveredXPCPIDs,
-                        updatedLastHostPID: updatedLastHostPID
+                        updatedLastHostPID: updatedLastHostPID,
+                        idleFrontSignature: nil
                     )
                 }
             }
@@ -554,14 +628,27 @@ final class FileDialogCompanionService {
                 return DialogProbeResult(
                     detected: detected,
                     discoveredXPCPIDs: discoveredXPCPIDs,
-                    updatedLastHostPID: updatedLastHostPID
+                    updatedLastHostPID: updatedLastHostPID,
+                    idleFrontSignature: nil
                 )
             }
         }
 
         // 2. Check frontmost application's sheets or focused dialog window
         guard let frontPID = input.frontPID else {
-            return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID)
+            return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID, idleFrontSignature: nil)
+        }
+        // 静默兜底轮询下：若无在屏 XPC 面板且前台应用窗口签名较上次空探测未变化，直接短路跳过跨进程 AX IPC。
+        let currentFrontSig = onScreenSnapshot.frontSignature
+        if input.isPeriodicFallback,
+           let currentFrontSig,
+           input.previousIdleSignature == currentFrontSig {
+            return DialogProbeResult(
+                detected: nil,
+                discoveredXPCPIDs: discoveredXPCPIDs,
+                updatedLastHostPID: updatedLastHostPID,
+                idleFrontSignature: currentFrontSig
+            )
         }
         let frontBundle = input.frontBundle
         let appEl = makeAXApp(frontPID)
@@ -577,7 +664,8 @@ final class FileDialogCompanionService {
                     return DialogProbeResult(
                         detected: detected,
                         discoveredXPCPIDs: discoveredXPCPIDs,
-                        updatedLastHostPID: updatedLastHostPID
+                        updatedLastHostPID: updatedLastHostPID,
+                        idleFrontSignature: nil
                     )
                 }
             }
@@ -590,7 +678,8 @@ final class FileDialogCompanionService {
                         return DialogProbeResult(
                             detected: detected,
                             discoveredXPCPIDs: discoveredXPCPIDs,
-                            updatedLastHostPID: updatedLastHostPID
+                            updatedLastHostPID: updatedLastHostPID,
+                            idleFrontSignature: nil
                         )
                     }
                 }
@@ -609,7 +698,8 @@ final class FileDialogCompanionService {
                 return DialogProbeResult(
                     detected: detected,
                     discoveredXPCPIDs: discoveredXPCPIDs,
-                    updatedLastHostPID: updatedLastHostPID
+                    updatedLastHostPID: updatedLastHostPID,
+                    idleFrontSignature: nil
                 )
             }
         }
@@ -617,7 +707,7 @@ final class FileDialogCompanionService {
         // Skip expensive AXStandardWindow BFS during periodic fallback ticks;
         // event-driven AXObserver / didActivateApplication evaluations still inspect them.
         if input.isPeriodicFallback {
-            return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID)
+            return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID, idleFrontSignature: currentFrontSig)
         }
 
         // 2c. Check focused window and remaining windows (unwrapping any nested AXSheet/AXDialog)
@@ -626,7 +716,8 @@ final class FileDialogCompanionService {
             return DialogProbeResult(
                 detected: detected,
                 discoveredXPCPIDs: discoveredXPCPIDs,
-                updatedLastHostPID: updatedLastHostPID
+                updatedLastHostPID: updatedLastHostPID,
+                idleFrontSignature: nil
             )
         }
         for win in allWindows {
@@ -635,12 +726,13 @@ final class FileDialogCompanionService {
                 return DialogProbeResult(
                     detected: detected,
                     discoveredXPCPIDs: discoveredXPCPIDs,
-                    updatedLastHostPID: updatedLastHostPID
+                    updatedLastHostPID: updatedLastHostPID,
+                    idleFrontSignature: nil
                 )
             }
         }
 
-        return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID)
+        return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID, idleFrontSignature: currentFrontSig)
     }
 
     nonisolated private static func resolveXPCHostPID(
@@ -674,15 +766,18 @@ final class FileDialogCompanionService {
         let largeWindowPIDs: Set<pid_t>
         let xpcDialogFramesByPID: [pid_t: CGRect]
         let topNormalHostPID: pid_t
+        let frontSignature: FrontWindowSignature?
     }
 
-    nonisolated private static func onScreenWindowsSnapshot(ownPID: pid_t, xpcPIDs: Set<pid_t>) -> OnScreenWindowSnapshot {
+    nonisolated private static func onScreenWindowsSnapshot(ownPID: pid_t, xpcPIDs: Set<pid_t>, frontPID: pid_t? = nil) -> OnScreenWindowSnapshot {
         var largePIDs = Set<pid_t>()
         var xpcFrames: [pid_t: CGRect] = [:]
         var topHostPID: pid_t = 0
+        var frontWindowCount = 0
+        var frontTopWindowID: CGWindowID = 0
 
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return OnScreenWindowSnapshot(largeWindowPIDs: largePIDs, xpcDialogFramesByPID: xpcFrames, topNormalHostPID: 0)
+            return OnScreenWindowSnapshot(largeWindowPIDs: largePIDs, xpcDialogFramesByPID: xpcFrames, topNormalHostPID: 0, frontSignature: nil)
         }
 
         for info in list {
@@ -692,6 +787,12 @@ final class FileDialogCompanionService {
             let ownerName = info[kCGWindowOwnerName as String] as? String ?? ""
             let isXPC = xpcPIDs.contains(ownerPID) || isXPCFileDialogOwnerName(ownerName)
             let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if let frontPID, ownerPID == frontPID, layer >= 0, layer < 25 {
+                frontWindowCount += 1
+                if frontTopWindowID == 0, let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value {
+                    frontTopWindowID = wid
+                }
+            }
             if isXPC && (layer < 0 || layer >= 25) { continue }
             if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                let rect = CGRect(dictionaryRepresentation: boundsDict),
@@ -711,7 +812,13 @@ final class FileDialogCompanionService {
                 }
             }
         }
-        return OnScreenWindowSnapshot(largeWindowPIDs: largePIDs, xpcDialogFramesByPID: xpcFrames, topNormalHostPID: topHostPID)
+        let sig = frontPID.map { FrontWindowSignature(pid: $0, windowCount: frontWindowCount, topWindowID: frontTopWindowID) }
+        return OnScreenWindowSnapshot(
+            largeWindowPIDs: largePIDs,
+            xpcDialogFramesByPID: xpcFrames,
+            topNormalHostPID: topHostPID,
+            frontSignature: sig
+        )
     }
 
     private func onScreenWindowsSnapshot() -> OnScreenWindowSnapshot {
@@ -837,6 +944,9 @@ final class FileDialogCompanionService {
         let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
         companion.update(axDialogFrame: frame, openDirectories: openDirs)
 
+        // 附着活跃文件对话框期间暂停发现兜底定时器，交由 trackingTimer 独立维护几何同步。
+        syncDiscoveryTimerCadence()
+
         if trackingTimer == nil {
             trackingTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -914,6 +1024,7 @@ final class FileDialogCompanionService {
     }
 
     private func hideCompanion() {
+        let wasAttached = (targetWindow != nil)
         evalGeneration &+= 1
         trackingTimer?.invalidate()
         trackingTimer = nil
@@ -922,6 +1033,10 @@ final class FileDialogCompanionService {
         targetHostPID = 0
         targetIsXPC = false
         panel?.orderOut(nil)
+        if wasAttached && isRunning && !isDisplayOrSessionPaused {
+            // 对话框关闭后立即回到低频静默兜底态，不再维持高频轮询。
+            syncDiscoveryTimerCadence()
+        }
     }
 
     // MARK: - Navigation Driver (⌘⇧G)

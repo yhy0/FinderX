@@ -297,12 +297,15 @@ private final class SpatialDockTile: NSButton {
             dotLayer.removeAnimation(forKey: "spatialDock.dot")
             return
         }
-        // Only CA transforms during actual pointer motion. Fixed view slots
-        // prevent AppKit layout churn and maintain accessibility identity.
+        // 仅在进入/离开放大或按压回弹时执行短时速度继承弹簧；鼠标连续扫动期间由调用方传 immediate: true 实现零滞后实时贴手跟随。
         func retarget(_ layer: CALayer, key: String, from: CATransform3D, to: CATransform3D) {
-            let animation = CABasicAnimation(keyPath: "transform")
-            animation.fromValue = NSValue(caTransform3D: from); animation.toValue = NSValue(caTransform3D: to)
-            animation.duration = 0.085; animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            let animation = CASpringAnimation(keyPath: "transform")
+            animation.fromValue = NSValue(caTransform3D: from)
+            animation.toValue = NSValue(caTransform3D: to)
+            animation.mass = 0.85
+            animation.stiffness = 420
+            animation.damping = 30
+            animation.duration = min(0.24, animation.settlingDuration)
             layer.add(animation, forKey: key)
         }
         retarget(layer, key: "spatialDock.magnification", from: old, to: transform)
@@ -996,6 +999,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             if magnifying { retractIcons(immediate:true) }
             return
         }
+        let wasMagnifying = magnifying
         if !magnifying && bounds.contains(point) && point.y<=SpatialDockMagnification.baseHeight {
             guard visibleGlassFrame.insetBy(dx:-3,dy:-2).contains(point) || hoveredBeforeLayout != nil else { return }
             retreatWork?.cancel(); retreatWork=nil
@@ -1013,7 +1017,8 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
            let placement=SpatialDockRailLayout.placements(slots,width:bounds.width,pointer:nil,reduced:true).first(where:{$0.id==id}) {
             pointerX=placement.baseCenter
         } else { pointerX=point.x }
-        settle(immediate:false)
+        // 首次进入 Dock 放大时走短时弹簧起跳；已处于放大态的连续横向扫动直接实时插值跟随，消除逐像素重启 85ms 动画的粘滞感。
+        settle(immediate: wasMagnifying)
     }
 
     /// Convert presented icon geometry out of the translated host. Its
@@ -1434,10 +1439,14 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         layer.transform=transform; CATransaction.commit()
         if hostChanged || immediate || FinderMotion.shouldReduceMotion { layer.removeAnimation(forKey:"spatialDock.glassWidth") }
         else {
-            let motion=CABasicAnimation(keyPath:"transform")
-            motion.fromValue=NSValue(caTransform3D:old); motion.toValue=NSValue(caTransform3D:transform)
-            motion.duration=0.085; motion.timingFunction=CAMediaTimingFunction(name:.easeOut)
-            layer.add(motion,forKey:"spatialDock.glassWidth")
+            let motion = CASpringAnimation(keyPath: "transform")
+            motion.fromValue = NSValue(caTransform3D: old)
+            motion.toValue = NSValue(caTransform3D: transform)
+            motion.mass = 0.85
+            motion.stiffness = 420
+            motion.damping = 30
+            motion.duration = min(0.24, motion.settlingDuration)
+            layer.add(motion, forKey: "spatialDock.glassWidth")
         }
     }
 
@@ -1843,6 +1852,8 @@ final class SpatialDockPanel {
     private var edgeMotionActive = false
 
     private var lastNativeRepairAt: TimeInterval = -.infinity
+    /// 停放超期或内存压力下拆壳释放底层 NSPanel 时保留的宿主视图树，复用时由 renewNativeSurface 零重建重挂。
+    private var retainedHostView: NSView?
 
     private static func makeNativePanel(frame: CGRect, fullscreen: Bool) -> NSPanel {
         let panel = NSPanel(contentRect: frame,
@@ -1853,7 +1864,7 @@ final class SpatialDockPanel {
         // producing the hard jagged outline. Keep it disabled permanently;
         // a path-based shadow on just the glass pill supplies the elevation.
         panel.hasShadow = false
-        panel.level = fullscreen ? .statusBar : .floating
+        panel.level = fullscreen ? .statusBar : FinderOverlayLevel.spatialDock
         panel.collectionBehavior = fullscreen
             ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             : [.canJoinAllSpaces, .stationary, .ignoresCycle]
@@ -2097,22 +2108,39 @@ final class SpatialDockPanel {
         renewNativeSurface()
     }
 
-    /// Retain the expensive glass/bar/tile hierarchy, but not a WindowServer
-    /// surface that was parked during a native Space transition. AppKit can
-    /// report isVisible even when that window belongs to no Space at all.
+    /// 停放超期或内存压力告警时卸载底层 NSPanel 释放 WindowServer IOSurface，仅保留 bar 视图树供复用。
+    func releaseBackingForParkedReuse() {
+        edgeMotionGeneration &+= 1; edgeMotionActive = false
+        nativeDockMotionGeneration &+= 1; nativeDockMotionActive = false
+        membershipMotionWork?.cancel(); membershipMotionWork = nil; membershipMotionActive = false
+        shrinkWork?.cancel(); shrinkWork = nil
+        if let host = panel.contentView {
+            retainedHostView = host
+        }
+        panel.orderOut(nil)
+        panel.contentView = nil
+        panel.close()
+        edgeHidden = true
+        lastRenderAvailableFrame = nil
+        syncInputPolicy()
+    }
+
+    /// 保留昂贵的玻璃/图标视图树，重建底层 WindowServer 表面供复用。
     func renewNativeSurface() {
         edgeMotionGeneration &+= 1; edgeMotionActive = false
         nativeDockMotionGeneration &+= 1; nativeDockMotionActive = false
         membershipMotionWork?.cancel(); membershipMotionWork = nil; membershipMotionActive = false
         shrinkWork?.cancel(); shrinkWork = nil
         let old = panel
-        let host = old.contentView
+        let host = old.contentView ?? retainedHostView ?? SpatialDockPanelHost(bar: bar, padding: Self.shadowPadding)
+        retainedHostView = nil
         old.orderOut(nil)
         old.contentView = nil
         old.close()
         panel = Self.makeNativePanel(frame: lastFrame.width > 0 ? lastFrame : old.frame, fullscreen: isFullscreenReveal)
         panel.contentView = host
         panel.alphaValue = 1
+        resetEdgeLayerState()
         edgeHidden = true
         lastRenderAvailableFrame = nil
         syncInputPolicy()
@@ -2138,15 +2166,28 @@ final class SpatialDockPanel {
         return true
     }
 
+    private func resetEdgeLayerState() {
+        bar.wantsLayer = true
+        guard let layer = bar.layer else { return }
+        layer.removeAnimation(forKey: "spatialDock.edgeSlide")
+        layer.removeAnimation(forKey: "spatialDock.edgeFade")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DIdentity
+        layer.opacity = 1
+        CATransaction.commit()
+    }
+
     func showNormally() {
         edgeMotionGeneration &+= 1; edgeMotionActive = false; edgeHidden = false
+        resetEdgeLayerState()
         panel.alphaValue = 1
         if lastFrame.width > 0 { panel.setFrame(lastFrame, display: false) }
         syncInputPolicy()
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
-    /// A small slide/fade on dwell, not a hidden transparent overlay.
+    /// 全屏边缘唤出：窗口一次定位于目标 frame，在内部液态玻璃胶囊图层做上浮+淡入，避免逐帧重排 WindowServer 玻璃框，并在动画后半程提前允许点击图标。
     func showForEdgeDwell() {
         guard !panel.isVisible || edgeHidden else { return }
         edgeMotionGeneration &+= 1
@@ -2155,22 +2196,45 @@ final class SpatialDockPanel {
         guard !FinderMotion.shouldReduceMotion, lastFrame.width > 0 else { showNormally(); return }
         edgeMotionActive = true; syncInputPolicy()
         let target = lastFrame
-        panel.alphaValue = 0
-        panel.setFrame(target.offsetBy(dx: 0, dy: -min(36, target.height * 0.5)), display: false)
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.18
-            context.timingFunction = FinderMotion.Timing.easeOutExpo
-            panel.animator().alphaValue = 1
-            panel.animator().setFrame(target, display: true)
-        }, completionHandler: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.edgeMotionGeneration == generation, !self.edgeHidden else { return }
-                self.edgeMotionActive = false
-                self.panel.setFrame(self.lastFrame, display: false)
-                self.syncInputPolicy()
-            }
-        })
+        panel.alphaValue = 1
+        if panel.frame != target { panel.setFrame(target, display: false) }
+        bar.wantsLayer = true
+        guard let layer = bar.layer else { showNormally(); return }
+        let startY = -min(36, target.height * 0.5)
+        let fromTransform = panel.isVisible
+            ? (layer.presentation()?.transform ?? CATransform3DMakeTranslation(0, startY, 0))
+            : CATransform3DMakeTranslation(0, startY, 0)
+        let fromOpacity: Float = panel.isVisible ? (layer.presentation()?.opacity ?? 0) : 0
+        layer.removeAnimation(forKey: "spatialDock.edgeSlide")
+        layer.removeAnimation(forKey: "spatialDock.edgeFade")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DIdentity
+        layer.opacity = 1
+        CATransaction.commit()
+        if !panel.isVisible { panel.orderFrontRegardless() }
+
+        let slide = CABasicAnimation(keyPath: "transform")
+        slide.fromValue = NSValue(caTransform3D: fromTransform)
+        slide.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        slide.duration = 0.18
+        slide.timingFunction = FinderMotion.Timing.easeOutExpo
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = fromOpacity
+        fade.toValue = 1.0
+        fade.duration = 0.16
+        fade.timingFunction = FinderMotion.Timing.easeOutExpo
+
+        layer.add(slide, forKey: "spatialDock.edgeSlide")
+        layer.add(fade, forKey: "spatialDock.edgeFade")
+
+        // 动画后半程提前放开鼠标命中，让用户无需苦等收尾即可直点图标。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.edgeMotionGeneration == generation, !self.edgeHidden else { return }
+            self.edgeMotionActive = false
+            self.syncInputPolicy()
+        }
     }
 
     // Parked panels are never eligible for input, even if their exit
@@ -2193,23 +2257,47 @@ final class SpatialDockPanel {
         func finish() {
             panel.orderOut(nil)
             panel.alphaValue = 1
+            resetEdgeLayerState()
             if lastFrame.width > 0 { panel.setFrame(lastFrame, display: false) }
             completion?()
         }
         guard animated, panel.isVisible, !FinderMotion.shouldReduceMotion else { finish(); return }
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.15
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
+        bar.wantsLayer = true
+        guard let layer = bar.layer else { finish(); return }
+        let dropY = -min(28, max(16, panel.frame.height * 0.42))
+        let fromTransform = layer.presentation()?.transform ?? layer.transform
+        let toTransform = CATransform3DMakeTranslation(0, dropY, 0)
+        let fromOpacity = layer.presentation()?.opacity ?? layer.opacity
+        layer.removeAnimation(forKey: "spatialDock.edgeSlide")
+        layer.removeAnimation(forKey: "spatialDock.edgeFade")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = toTransform
+        layer.opacity = 0
+        CATransaction.commit()
+
+        let slide = CABasicAnimation(keyPath: "transform")
+        slide.fromValue = NSValue(caTransform3D: fromTransform)
+        slide.toValue = NSValue(caTransform3D: toTransform)
+        slide.duration = 0.14
+        slide.timingFunction = FinderMotion.Timing.exitAccelerate
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = fromOpacity
+        fade.toValue = 0.0
+        fade.duration = 0.14
+        fade.timingFunction = FinderMotion.Timing.exitAccelerate
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.edgeMotionGeneration == generation, self.edgeHidden else { return }
-                self.panel.orderOut(nil)
-                self.panel.alphaValue = 1
-                self.panel.setFrame(self.lastFrame, display: false)
-                completion?()
+                finish()
             }
-        })
+        }
+        layer.add(slide, forKey: "spatialDock.edgeSlide")
+        layer.add(fade, forKey: "spatialDock.edgeFade")
+        CATransaction.commit()
     }
 
     private func syncInputPolicy() {
@@ -2250,6 +2338,7 @@ final class SpatialDockPanel {
         nativeDockMotionGeneration &+= 1; nativeDockMotionActive = false
         membershipMotionWork?.cancel(); membershipMotionWork = nil; membershipMotionActive = false
         scopeInteractionRequested = false
+        retainedHostView = nil
         panel.orderOut(nil)
         bar.releaseResources()
         panel.contentView = nil

@@ -89,8 +89,19 @@ struct MotionLabResourceReport {
 }
 
 @MainActor
+private final class MotionLabDisplayLinkProxy: NSObject {
+    weak var owner: MotionLabFrameMeter?
+    init(owner: MotionLabFrameMeter) { self.owner = owner }
+    @available(macOS 14.0, *)
+    @objc func sample(_ link: CADisplayLink) {
+        if let owner { owner.sample(link) } else { link.invalidate() }
+    }
+}
+
+@MainActor
 final class MotionLabFrameMeter: NSObject {
     private var displayLink: AnyObject?
+    private var displayLinkProxy: MotionLabDisplayLinkProxy?
     private var timestamps: [Double] = []
     private var stopAt: Double = 0
     private var targetFPS = 60
@@ -117,11 +128,13 @@ final class MotionLabFrameMeter: NSObject {
         stopAt = CACurrentMediaTime() + seconds
         self.completion = completion
         self.sampleObserver = onSample
-        let link = view.displayLink(target: self, selector: #selector(sample(_:)))
+        let proxy = MotionLabDisplayLinkProxy(owner: self)
+        let link = view.displayLink(target: proxy, selector: #selector(MotionLabDisplayLinkProxy.sample(_:)))
         // Explicit 60/120 Hz tests request a fixed cadence. Auto may adapt to the screen.
         let minimum = requestedFPS == nil ? min(60, targetFPS) : targetFPS
         link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(minimum),
                                                         maximum: Float(targetFPS), preferred: Float(targetFPS))
+        displayLinkProxy = proxy
         displayLink = link
         link.add(to: .main, forMode: .common)
         // A hidden or offscreen view receives no display callbacks. Resolve with an empty report
@@ -133,7 +146,7 @@ final class MotionLabFrameMeter: NSObject {
     }
 
     @available(macOS 14.0, *)
-    @objc private func sample(_ link: CADisplayLink) {
+    fileprivate func sample(_ link: CADisplayLink) {
         let now = CACurrentMediaTime()
         timestamps.append(now)
         sampleObserver?(now, link.timestamp, link.targetTimestamp)
@@ -159,6 +172,7 @@ final class MotionLabFrameMeter: NSObject {
         timeout = nil
         if #available(macOS 14.0, *), let link = displayLink as? CADisplayLink { link.invalidate() }
         displayLink = nil
+        displayLinkProxy = nil
         completion = nil
         sampleObserver = nil
         timestamps.removeAll(keepingCapacity: true)

@@ -688,6 +688,7 @@ final class PixelPetPanel: NSPanel {
         nc.addObserver(self, selector: #selector(handleJunkCleanExecuted(_:)), name: .finderXPetSkillCleaningExecuted, object: nil)
         nc.addObserver(self, selector: #selector(handlePreviewStageTransition), name: .finderXPetPreviewStageTransition, object: nil)
         nc.addObserver(self, selector: #selector(handleScreensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handlePowerStateChanged), name: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil)
         let wnc = NSWorkspace.shared.notificationCenter
         wnc.addObserver(self, selector: #selector(handleScreenSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         wnc.addObserver(self, selector: #selector(handleSystemSleep), name: NSWorkspace.willSleepNotification, object: nil)
@@ -899,24 +900,37 @@ final class PixelPetPanel: NSPanel {
     private nonisolated static let sleepingCadence: TimeInterval = 0.60   // ~1.67 fps while sleeping
     private nonisolated static let occludedCadence: TimeInterval = 0.75   // ~1.33 fps while hidden/covered
 
+    private var lastRequestedCadence: TimeInterval = PixelPetPanel.activeCadence
+
     private func startAnimationLoop() {
         startAnimationLoopIfNeeded()
     }
 
+    @objc private func handlePowerStateChanged() {
+        guard !isDisplayAsleep, animationTimer != nil else { return }
+        startAnimationLoopIfNeeded(desiredInterval: lastRequestedCadence)
+    }
+
     private func startAnimationLoopIfNeeded(desiredInterval: TimeInterval = PixelPetPanel.activeCadence) {
         guard !isDisplayAsleep else { return }
-        if animationTimer != nil && abs(activeTimerInterval - desiredInterval) < 0.002 {
+        lastRequestedCadence = desiredInterval
+        // 低电量模式下适度放宽桌面宠物渲染帧间隔，降低唤醒频率。
+        let effectiveInterval = ProcessInfo.processInfo.isLowPowerModeEnabled
+            ? min(Self.occludedCadence, desiredInterval * 2.0)
+            : desiredInterval
+        if animationTimer != nil && abs(activeTimerInterval - effectiveInterval) < 0.002 {
             return
         }
         animationTimer?.invalidate()
-        activeTimerInterval = desiredInterval
-        let timer = Timer.scheduledTimer(timeInterval: desiredInterval, target: self, selector: #selector(handleAnimationTimerTick), userInfo: nil, repeats: true)
-        timer.tolerance = desiredInterval * 0.25
+        activeTimerInterval = effectiveInterval
+        let timer = Timer.scheduledTimer(withTimeInterval: effectiveInterval, repeats: true) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self else { t.invalidate(); return }
+                self.tick()
+            }
+        }
+        timer.tolerance = effectiveInterval * 0.25
         animationTimer = timer
-    }
-
-    @objc private func handleAnimationTimerTick() {
-        tick()
     }
 
     private func updateAdaptiveCadence(for interval: TimeInterval) {

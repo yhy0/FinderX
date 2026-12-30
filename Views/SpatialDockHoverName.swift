@@ -79,6 +79,7 @@ private final class SpatialDockHoverBubble:NSView {
     let label=NSTextField(labelWithString:"")
     let subtitle=NSTextField(labelWithString:"")
     private let material=NSVisualEffectView()
+    private let solidBackdrop=CAShapeLayer()
     private let maskShape=CAShapeLayer()
     private let outline=CAShapeLayer()
     private var tailX:CGFloat=32
@@ -87,6 +88,7 @@ private final class SpatialDockHoverBubble:NSView {
         wantsLayer=true
         layer?.masksToBounds=false
         layer?.allowsEdgeAntialiasing=true
+        layer?.addSublayer(solidBackdrop)
         material.wantsLayer=true
         material.material = .toolTip
         material.blendingMode = .behindWindow
@@ -109,8 +111,18 @@ private final class SpatialDockHoverBubble:NSView {
         outline.strokeColor=NSColor.white.withAlphaComponent(0.16).cgColor
         outline.lineWidth=0.6
         layer?.addSublayer(outline)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(accessibilityDisplayOptionsDidChange),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
     }
     required init?(coder:NSCoder){nil}
+    deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+    @objc private func accessibilityDisplayOptionsDidChange() { layoutShape() }
     func setTail(_ value:CGFloat){if abs(tailX-value)>0.25{tailX=value};layoutShape()}
     override func layout(){super.layout();layoutShape()}
     override func viewDidChangeEffectiveAppearance(){super.viewDidChangeEffectiveAppearance();layoutShape()}
@@ -119,11 +131,11 @@ private final class SpatialDockHoverBubble:NSView {
         guard bounds.width>=24,bounds.height>=20 else{return}
         CATransaction.begin();CATransaction.setDisableActions(true)
         material.frame=bounds
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let w=bounds.width,h=bounds.height,r:CGFloat=13,t:CGFloat=6
         let x=min(w-r-6,max(r+6,tailX))
         let p=CGMutablePath()
-        // A single native tooltip silhouette. Add only the height needed for
-        // its secondary status row, and keep the pointer beneath the icon.
+        // 单一原生工具提示气泡轮廓，仅在存在副标题时增高，底部尖角始终对准图标中心。
         p.move(to:CGPoint(x:r,y:t));p.addLine(to:CGPoint(x:x-6,y:t))
         p.addQuadCurve(to:CGPoint(x:x-2,y:1),control:CGPoint(x:x-4,y:t))
         p.addQuadCurve(to:CGPoint(x:x+2,y:1),control:CGPoint(x:x,y:-1))
@@ -137,11 +149,20 @@ private final class SpatialDockHoverBubble:NSView {
         p.addLine(to:CGPoint(x:0,y:t+r))
         p.addQuadCurve(to:CGPoint(x:r,y:t),control:CGPoint(x:0,y:t));p.closeSubpath()
         maskShape.frame=bounds;maskShape.path=p;maskShape.fillColor=NSColor.white.cgColor
+        solidBackdrop.frame=bounds;solidBackdrop.path=p
+        // 正常模式完整保留原生材质；开启「降低透明度」时切换为高对比不透明实底。
+        material.isHidden = reduceTransparency
+        solidBackdrop.isHidden = !reduceTransparency
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            solidBackdrop.fillColor = reduceTransparency ? NSColor.windowBackgroundColor.cgColor : NSColor.clear.cgColor
+            outline.strokeColor = reduceTransparency
+                ? NSColor.separatorColor.cgColor
+                : (isDarkAppearance ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.10)).cgColor
+        }
         outline.frame=bounds;outline.path=p
         let scale=max(1,window?.backingScaleFactor ?? 2)
         outline.lineWidth=1/scale
-        // Shadow is explicitly the rounded tooltip/tail path, with space to
-        // fade out; no WindowServer alpha silhouette or double dark outline.
+        // 阴影绑定圆角气泡路径，避免 WindowServer 半透明轮廓或双重暗边。
         layer?.shadowPath=p
         layer?.shadowColor=NSColor.black.cgColor
         layer?.shadowOpacity=isDarkAppearance ? 0.23:0.13

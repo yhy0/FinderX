@@ -8,7 +8,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
     var onSubmitPath: ((String) -> Void)?
     var onCancelFocus: (() -> Void)?
 
-    private let glassBackdrop = GlassSurfaceView()
+    private let glassBackdrop = GlassSurfaceView(role: .floatingPanel, cornerRadius: 12)
     private let containerStack = NSStackView()
 
     // Row 1: Path Input & Quick Dropdowns
@@ -40,7 +40,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
             backing: .buffered,
             defer: false
         )
-        level = NSWindow.Level(rawValue: NSWindow.Level.modalPanel.rawValue + 2)
+        level = FinderOverlayLevel.fileDialogCompanion
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
         isOpaque = false
         backgroundColor = .clear
@@ -101,23 +101,19 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
 
     private func setupUI() {
         glassBackdrop.translatesAutoresizingMaskIntoConstraints = false
-        glassBackdrop.wantsLayer = true
-        glassBackdrop.layer?.cornerRadius = 12
-        glassBackdrop.layer?.masksToBounds = true
-        glassBackdrop.layer?.borderWidth = 0.75
-        glassBackdrop.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.38).cgColor
 
         let root = NSView()
         root.wantsLayer = true
         contentView = root
         root.addSubview(glassBackdrop)
 
+        // 挂载到 GlassSurfaceView.contentContainer，使 macOS 26+ 原生浮层液态玻璃与深浅色/降低透明度完全统一。
         containerStack.orientation = .vertical
         containerStack.alignment = .leading
         containerStack.spacing = 6
         containerStack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
         containerStack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(containerStack)
+        glassBackdrop.contentContainer.addSubview(containerStack)
 
         // Row 1
         let iconCfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
@@ -233,16 +229,17 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         containerStack.addArrangedSubview(row1)
         containerStack.addArrangedSubview(row2)
 
+        let contentHost = glassBackdrop.contentContainer
         NSLayoutConstraint.activate([
             glassBackdrop.topAnchor.constraint(equalTo: root.topAnchor),
             glassBackdrop.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             glassBackdrop.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             glassBackdrop.trailingAnchor.constraint(equalTo: root.trailingAnchor),
 
-            containerStack.topAnchor.constraint(equalTo: root.topAnchor),
-            containerStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            containerStack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            containerStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            containerStack.topAnchor.constraint(equalTo: contentHost.topAnchor),
+            containerStack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+            containerStack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            containerStack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
 
             row1.widthAnchor.constraint(equalTo: containerStack.widthAnchor, constant: -20),
             row2.widthAnchor.constraint(equalTo: containerStack.widthAnchor, constant: -20),

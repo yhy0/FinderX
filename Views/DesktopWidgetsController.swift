@@ -316,7 +316,12 @@ private final class DesktopWidgetScrimView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func updateStyle(isDark: Bool, usesNativeGlass: Bool) {
+    func updateStyle(isDark: Bool, usesNativeGlass: Bool, reduceTransparency: Bool = false) {
+        if reduceTransparency {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.borderColor = NSColor.separatorColor.cgColor
+            return
+        }
         layer?.backgroundColor = (isDark
             ? NSColor.black.withAlphaComponent(0.36)
             : NSColor.white.withAlphaComponent(0.16)).cgColor
@@ -333,6 +338,7 @@ class DesktopWidgetBasePanel: NSPanel {
     private let scrimView = DesktopWidgetScrimView(cornerRadius: DesktopWidgetBasePanel.widgetCornerRadius)
     private var glassHostView: NSView?
     private var fallbackVisualEffect: NSVisualEffectView?
+    private var accessibilityObserver: NSObjectProtocol?
     private var dragStartMouseLocation: NSPoint?
     private var dragStartWindowOrigin: NSPoint?
     private(set) var isUsingFallbackPosition = false
@@ -345,8 +351,7 @@ class DesktopWidgetBasePanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        let desktopLevel = Int(CGWindowLevelForKey(.desktopIconWindow)) + 1
-        level = NSWindow.Level(rawValue: desktopLevel)
+        level = FinderOverlayLevel.desktopWidget
         collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
@@ -408,7 +413,22 @@ class DesktopWidgetBasePanel: NSPanel {
             ])
             fallbackVisualEffect = visual
         }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateGlassAppearance()
+            }
+        }
         updateGlassAppearance()
+    }
+
+    deinit {
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+        }
     }
 
     // Keep non-activating so clicking the widget never illuminates the glass or washes out dark mode text.
@@ -416,9 +436,16 @@ class DesktopWidgetBasePanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func updateGlassAppearance() {
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = isDarkAppearance
-            scrimView.updateStyle(isDark: isDark, usesNativeGlass: glassHostView != nil)
+            // 正常模式保留原生液态玻璃；系统开启「降低透明度」时以高对比不透明实底替代半透明滤镜。
+            fallbackVisualEffect?.state = reduceTransparency ? .inactive : .active
+            scrimView.updateStyle(
+                isDark: isDark,
+                usesNativeGlass: glassHostView != nil,
+                reduceTransparency: reduceTransparency
+            )
         }
     }
 

@@ -77,34 +77,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         if mainWindowController == nil { setupMainMenu() }
         NSApp.servicesProvider = self
-        FinderRightClickMenu.shared.openPane = { [weak self] directory, selection in
-            self?.openFinderMenuPane(directory: directory, selecting: selection)
-        }
-        FinderRightClickMenu.shared.refresh()
-        Task { await DefaultFileViewer.shared.startCompatibilityRouting() }
-        FileDialogCompanionService.shared.syncRunningState()
-        DockClickMinimizeService.shared.syncRunningState()
-        SpatialNativeDockVisibility.shared.recoverAtStartup()
-        SpatialDockController.shared.syncRunningState()
-        AppInputSourceService.shared.syncRunningState()
-        DesktopWidgetsController.shared.onOpenSpaceCleanup = { [weak self] url in
-            guard let self else { return }
-            self.showMainWorkspace()
-            self.mainWorkspace().tabHostVC.showSpaceTab(for: url)
-        }
-        DesktopWidgetsController.shared.onOpenDirectory = { [weak self] dir, sel in
-            _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
-        }
-        DesktopWidgetsController.shared.refresh()
-        ClipboardDrawerController.shared.onRevealFileInFinderX = { [weak self] dir, sel in
-            _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
-        }
-        FileShelfController.shared.onRevealInFinderX = { [weak self] dir, sel in
-            _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
-        }
-        FileShelfController.shared.startGlobalTriggers()
-        ShelfAutoCaptureService.shared.start()
-        SystemHUDMonitorService.shared.start()
+
+        // 第 1 档（同步立即）：核心菜单、热键、状态栏与系统级监听，确保首帧主窗口零阻塞快速点亮。
         let shelfHotKey = ClipboardShortcut(
             modifiersRawValue: NSEvent.ModifierFlags([.option, .shift]).rawValue,
             keyCode: 1,
@@ -113,22 +87,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         _ = GlobalHotKeyService.shared.register(key: "file_shelf", shortcut: shelfHotKey) {
             FileShelfController.shared.toggle()
         }
-        syncClipboardRuntime()
         syncSpotlightAndWindowRuntime()
-        DeveloperIndexGuardService.shared.syncRunningState()
-        GlobalInputStatsService.shared.syncRunningState()
-        LLMQuotaService.shared.syncRunningState()
-        SystemMonitorService.shared.activateSavedFanControlIfNeeded()
-        BatteryGuardService.shared.start()
-        BluetoothPresenceService.shared.syncRunningState()
         updateStatusItemVisibility()
-        AppUpdater.shared.start()
         installMemoryPressureResponder()
         installSessionStateObservers()
         installTextNavigationKeyMonitor()
         hasFinishedLaunching = true
-        SpatialDockController.shared.runOwnedExternalPinQAIfRequested()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+
+        // 第 2 档（~0.15s 错峰）：拉起高频交互浮层与窗口/桌面增强服务，避开首帧布局争抢主线程。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self else { return }
+            FinderRightClickMenu.shared.openPane = { [weak self] directory, selection in
+                self?.openFinderMenuPane(directory: directory, selecting: selection)
+            }
+            FinderRightClickMenu.shared.refresh()
+            Task { await DefaultFileViewer.shared.startCompatibilityRouting() }
+            FileDialogCompanionService.shared.syncRunningState()
+            DockClickMinimizeService.shared.syncRunningState()
+            SpatialNativeDockVisibility.shared.recoverAtStartup()
+            SpatialDockController.shared.syncRunningState()
+            AppInputSourceService.shared.syncRunningState()
+            DesktopWidgetsController.shared.onOpenSpaceCleanup = { [weak self] url in
+                guard let self else { return }
+                self.showMainWorkspace()
+                self.mainWorkspace().tabHostVC.showSpaceTab(for: url)
+            }
+            DesktopWidgetsController.shared.onOpenDirectory = { [weak self] dir, sel in
+                _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
+            }
+            DesktopWidgetsController.shared.refresh()
+            ClipboardDrawerController.shared.onRevealFileInFinderX = { [weak self] dir, sel in
+                _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
+            }
+            FileShelfController.shared.onRevealInFinderX = { [weak self] dir, sel in
+                _ = self?.openFinderMenuPane(directory: dir, selecting: sel)
+            }
+            FileShelfController.shared.startGlobalTriggers()
+            ShelfAutoCaptureService.shared.start()
+            SystemHUDMonitorService.shared.start()
+            self.syncClipboardRuntime()
+            SpatialDockController.shared.runOwnedExternalPinQAIfRequested()
+        }
+
+        // 第 3 档（~1.0s 错峰）：拉起低优先级后台常驻监控与更新服务，平滑分散冷启动 CPU 峰值。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            DeveloperIndexGuardService.shared.syncRunningState()
+            GlobalInputStatsService.shared.syncRunningState()
+            LLMQuotaService.shared.syncRunningState()
+            SystemMonitorService.shared.activateSavedFanControlIfNeeded()
+            BatteryGuardService.shared.start()
+            BluetoothPresenceService.shared.syncRunningState()
+            AppUpdater.shared.start()
             PermissionManager.checkAndPromptIfStaleAfterUpgrade()
         }
     }
@@ -1004,6 +1013,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func openSettingsMaintenance(_ destination: SettingsMaintenanceDestination) {
         showMainWorkspace()
         mainWorkspace().tabHostVC.showSettingsMaintenance(destination)
+    }
+
+    /// 供控制中心外置磁盘行点击后直接在 Finder X 工作区打开目标目录。
+    func openDirectoryInWorkspace(_ url: URL) {
+        showMainWorkspace()
+        _ = openInMainWorkspace(directory: url, selecting: [], countExplicitDirectoryOpen: true)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func showMainWorkspace() {

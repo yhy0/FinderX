@@ -487,25 +487,57 @@ final class PixelPetWorldCanvasView: NSView {
         setupSceneryAndActors()
     }
 
+    private var powerStateObserver: NSObjectProtocol?
+
     required init?(coder: NSCoder) { nil }
+
+    deinit {
+        timer?.invalidate()
+        if let powerStateObserver {
+            NotificationCenter.default.removeObserver(powerStateObserver)
+        }
+    }
 
     func startWorld() {
         guard timer == nil else { return }
         pregenerateBackdropIfNeeded(width: bounds.width, height: bounds.height)
         lastTickTimestamp = CACurrentMediaTime()
-        // ~20 Hz dt-normalized animation cadence to keep main-thread CPU low
-        let t = Timer.scheduledTimer(timeInterval: 0.05, target: self, selector: #selector(handleWorldTimerTick), userInfo: nil, repeats: true)
-        t.tolerance = 0.012
-        timer = t
+        if powerStateObserver == nil {
+            powerStateObserver = NotificationCenter.default.addObserver(
+                forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleWorldTimer()
+                }
+            }
+        }
+        scheduleWorldTimer()
     }
 
-    @objc private func handleWorldTimerTick() {
-        stepWorld()
+    private func scheduleWorldTimer() {
+        guard powerStateObserver != nil else { return }
+        timer?.invalidate()
+        // 正常模式约 20Hz，低电量模式下自动降频至 10Hz 以降低主线程唤醒。
+        let interval: TimeInterval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 0.10 : 0.05
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] current in
+            MainActor.assumeIsolated {
+                guard let self else { current.invalidate(); return }
+                self.stepWorld()
+            }
+        }
+        t.tolerance = interval * 0.25
+        timer = t
     }
 
     func stopWorld() {
         timer?.invalidate()
         timer = nil
+        if let powerStateObserver {
+            NotificationCenter.default.removeObserver(powerStateObserver)
+            self.powerStateObserver = nil
+        }
         cachedBackdropImage = nil
         cachedBackdropSize = .zero
         isGeneratingBackdrop = false
@@ -643,6 +675,12 @@ final class PixelPetWorldCanvasView: NSView {
     // MARK: - Simulation Step (20 Hz)
 
     func stepWorld() {
+        // 窗口隐藏或被完全遮挡时暂停推进动画帧，仅重置时间戳防止恢复时步长跳变。
+        if let win = window, !isScreenSaverMode, !isPreview,
+           (!win.isVisible || !win.occlusionState.contains(.visible)) {
+            lastTickTimestamp = CACurrentMediaTime()
+            return
+        }
         tickCount &+= 1
         let nowMedia = CACurrentMediaTime()
         let rawDt = lastTickTimestamp > 0 ? (nowMedia - lastTickTimestamp) : 0.05

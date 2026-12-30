@@ -50,6 +50,9 @@ final class SpatialDockController {
     private var dragStart: NSPoint?
     private var refreshTimer: Timer?
     private var spaceIdentityTimer: Timer?
+    private var identityBurstUntil: TimeInterval = 0
+    private var identityTimerInterval: TimeInterval = 0
+    private var refreshTimerInterval: TimeInterval = 0
     private lazy var attentionReader = SpatialDockAttentionReader()
     private let nativeTileReader = SpatialDockNativeTileReader()
     private var nativeTileSnapshot = SpatialDockNativeTileSnapshot.empty
@@ -89,9 +92,10 @@ final class SpatialDockController {
     private var edgeDwellWork: DispatchWorkItem?
     private var edgeRetreatWork: DispatchWorkItem?
     private var lastEdgeRevealDiagnostic: String?
-    // A hidden, noninteractive panel is retained per physical display. It is
-    // not part of active rails, activity refreshes, or the native lease proof.
+    private var lastLoggedUnifiedTopology: Bool?
+    // 每个物理屏至多保留一块隐藏的非交互停放面板；超期 30 秒或触发内存压力时自动卸壳释放 IOSurface。
     private var parkedPanels: [CGDirectDisplayID: SpatialDockPanel] = [:]
+    private var parkedReleaseWorks: [CGDirectDisplayID: DispatchWorkItem] = [:]
 
     private init() {}
 
@@ -249,6 +253,16 @@ final class SpatialDockController {
             MainActor.assumeIsolated { self?.reloadActivities() }
         }
         observerTokens.append((nc, activityToken))
+        let powerToken = nc.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+                                        object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.syncPollingCadence() }
+        }
+        observerTokens.append((nc, powerToken))
+        let memoryToken = nc.addObserver(forName: .finderXReclaimTransientMemory,
+                                         object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.reclaimTransientMemory() }
+        }
+        observerTokens.append((nc, memoryToken))
         for (name, value) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
             let token = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.locked = value; self?.reconcileRuntime() }
@@ -267,14 +281,19 @@ final class SpatialDockController {
         case NSWorkspace.sessionDidBecomeActiveNotification: sessionInactive = false
         case NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification:
             trashMonitor.refresh()
+            armIdentityBurst()
             requestRefresh()
             return
         case NSWorkspace.activeSpaceDidChangeNotification:
             beginSpaceTransition()
             return
-        default: requestRefresh();return
+        default:
+            armIdentityBurst()
+            requestRefresh()
+            return
         }
         reconcileRuntime()
+        armIdentityBurst()
         requestRefresh()
     }
 
@@ -303,6 +322,7 @@ final class SpatialDockController {
         cancelPendingRefresh()
         scanning = false; rescanQueued = false; spaceSerialFallbackInFlight = false
         spaceTransition = SpatialDockSpaceTransition(startedAt: notifiedAt, trigger: trigger, allowsMatchingAuthoritative: allowsMatching)
+        armIdentityBurst()
         for panel in panels.values {
             panel.setScopeInteractionEnabled(false,preserveViewport:AppSettings.shared.spatialDockMode == .unified)
         }
@@ -360,6 +380,7 @@ final class SpatialDockController {
         if SpatialDockDisplay.samePhysicalGeometry(geometry, lastDisplayGeometry) {
             let insetChanged = geometry != lastDisplayGeometry
             lastDisplayGeometry = geometry
+            armIdentityBurst()
             requestRefresh(delay: insetChanged ? 0 : 0.12);return
         }
         lastDisplayGeometry=geometry
@@ -391,7 +412,91 @@ final class SpatialDockController {
         let active = SpatialNativeDockVisibility.shared.active
         if !active { stopEdgeReveal(restoreOrdinary: true); SpatialDockWorkArea.shared.clear() }
         for panel in panels.values { panel.setNativeDockSuppressed(active) }
+        armIdentityBurst()
         requestRefresh()
+    }
+
+    private var isIdentityBurstActive: Bool {
+        spaceTransition != nil || ProcessInfo.processInfo.systemUptime < identityBurstUntil
+    }
+
+    private var hasVisiblePanel: Bool {
+        panels.values.contains { $0.panel.isVisible && !$0.edgeHidden }
+    }
+
+    /// 触发空间身份高频突发探测窗口；窗口结束后若空间稳定则自动降频至低频宽容差兜底。
+    private func armIdentityBurst(duration: TimeInterval = SpatialDockSpaceTransition.identityBurstWindow) {
+        let target = ProcessInfo.processInfo.systemUptime + duration
+        if target > identityBurstUntil {
+            identityBurstUntil = target
+        }
+        syncPollingCadence()
+    }
+
+    /// 按当前是否处于空间切换/交互突发窗口以及系统低电量状态，动态调整轮询频率与容差。
+    private func syncPollingCadence() {
+        guard shouldRun, refreshTimer != nil || spaceIdentityTimer != nil else { return }
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let burst = isIdentityBurstActive
+
+        let desiredRefreshInterval: TimeInterval
+        let desiredRefreshTolerance: TimeInterval
+        if burst {
+            desiredRefreshInterval = SpatialDockSpaceTransition.activeRefreshInterval
+            desiredRefreshTolerance = 0.4
+        } else if lowPower {
+            desiredRefreshInterval = SpatialDockSpaceTransition.lowPowerIdleRefreshInterval
+            desiredRefreshTolerance = 2.5
+        } else {
+            desiredRefreshInterval = SpatialDockSpaceTransition.idleRefreshInterval
+            desiredRefreshTolerance = 1.5
+        }
+
+        if refreshTimer == nil || abs(refreshTimerInterval - desiredRefreshInterval) >= 0.01 {
+            refreshTimer?.invalidate()
+            refreshTimerInterval = desiredRefreshInterval
+            let timer = Timer.scheduledTimer(withTimeInterval: desiredRefreshInterval, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.shouldRun else { return }
+                    self.trashMonitor.refresh()
+                    if self.refreshWork == nil { self.refresh() }
+                    self.syncPollingCadence()
+                }
+            }
+            timer.tolerance = desiredRefreshTolerance
+            refreshTimer = timer
+        }
+
+        let desiredIdentityInterval: TimeInterval
+        let desiredIdentityTolerance: TimeInterval
+        if burst {
+            desiredIdentityInterval = SpatialDockSpaceTransition.identityWatchInterval
+            desiredIdentityTolerance = 0.03
+        } else if lowPower {
+            desiredIdentityInterval = SpatialDockSpaceTransition.lowPowerIdleIdentityWatchInterval
+            desiredIdentityTolerance = 1.2
+        } else {
+            desiredIdentityInterval = SpatialDockSpaceTransition.idleIdentityWatchInterval
+            desiredIdentityTolerance = 0.8
+        }
+
+        if spaceIdentityTimer == nil || abs(identityTimerInterval - desiredIdentityInterval) >= 0.01 {
+            spaceIdentityTimer?.invalidate()
+            identityTimerInterval = desiredIdentityInterval
+            let identityTimer = Timer(timeInterval: desiredIdentityInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.probeSpaceIdentity()
+                    self.probeAttention()
+                    self.probeNativeTiles()
+                    // 突发窗口到期且空间已稳定时自动回落至静默低频兜底，消除空闲 6.25Hz 空转。
+                    self.syncPollingCadence()
+                }
+            }
+            identityTimer.tolerance = desiredIdentityTolerance
+            RunLoop.main.add(identityTimer, forMode: .common)
+            spaceIdentityTimer = identityTimer
+        }
     }
 
     private func reconcileRuntime() {
@@ -424,28 +529,15 @@ final class SpatialDockController {
         if !providersRunning {startActivities()}
         SpatialDockWorkArea.shared.onGeometryChange = { [weak self] in self?.requestRefresh(delay: 0) }
         if refreshTimer == nil {
-            let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self, self.shouldRun else { return }
-                    self.trashMonitor.refresh()
-                    if self.refreshWork == nil { self.refresh() }
-                }
-            }
-            timer.tolerance = 0.35
-            refreshTimer = timer
-            let identityTimer = Timer(timeInterval: SpatialDockSpaceTransition.identityWatchInterval, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.probeSpaceIdentity()
-                    self?.probeAttention()
-                    self?.probeNativeTiles()
-                }
-            }
-            identityTimer.tolerance = 0.03
-            RunLoop.main.add(identityTimer, forMode: .common)
-            spaceIdentityTimer = identityTimer
-            // Only completed pointer drags justify a window-membership
-            // refresh. Ordinary clicks already emit app activation/hide events;
-            // querying WindowServer on every mouse-up wastes work.
+            identityBurstUntil = ProcessInfo.processInfo.systemUptime + SpatialDockSpaceTransition.identityBurstWindow
+            // 通过统一的动态节拍调度同时初始化 refreshTimer 与 spaceIdentityTimer，
+            // 启动期进入 2 秒高频突发探测窗口，稳定后自动降频至低频宽容差兜底。
+            let placeholder = Timer(timeInterval: SpatialDockSpaceTransition.activeRefreshInterval, repeats: false) { _ in }
+            refreshTimer = placeholder
+            refreshTimerInterval = -1
+            identityTimerInterval = -1
+            syncPollingCadence()
+            // 仅在完整拖拽结束后触发窗口成员刷新；普通点击已有应用激活/隐藏通知。
             globalMouseUp = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
                 let down=event.type == .leftMouseDown
                 let point=NSEvent.mouseLocation
@@ -458,7 +550,10 @@ final class SpatialDockController {
                 return event
             }
             refresh()
-        } else { requestRefresh() }
+        } else {
+            armIdentityBurst()
+            requestRefresh()
+        }
     }
 
     private func startActivities() {
@@ -581,6 +676,7 @@ final class SpatialDockController {
         if down {dragStart=point;return}
         defer{dragStart=nil}
         guard let start=dragStart, hypot(point.x-start.x,point.y-start.y)>=12 else{return}
+        armIdentityBurst()
         requestRefresh()
     }
 
@@ -602,6 +698,9 @@ final class SpatialDockController {
         dragStart=nil
         refreshTimer?.invalidate(); refreshTimer = nil
         spaceIdentityTimer?.invalidate(); spaceIdentityTimer = nil
+        identityBurstUntil = 0
+        identityTimerInterval = 0
+        refreshTimerInterval = 0
         if let mediaToken { SpatialDockMediaService.shared.unsubscribe(mediaToken); self.mediaToken=nil }
         mediaTrack=nil;mediaIdleSource=nil;stopActivities()
         if let globalMouseUp { NSEvent.removeMonitor(globalMouseUp); self.globalMouseUp = nil }
@@ -677,9 +776,36 @@ final class SpatialDockController {
     /// cancels it before new geometry or input can be published.
     private func parkPanel(display id: CGDirectDisplayID, animated: Bool = false) {
         guard let item = panels.removeValue(forKey: id) else { return }
+        parkedReleaseWorks.removeValue(forKey: id)?.cancel()
         parkedPanels.removeValue(forKey: id)?.close()
         parkedPanels[id] = item
         item.parkForReuse(animated: animated)
+        // 停放超 30 秒仍未复用时拆壳释放底层 NSPanel 显存，保留 bar 层级供后续 renewNativeSurface 零重建复用。
+        let work = DispatchWorkItem { [weak self, weak item] in
+            MainActor.assumeIsolated {
+                guard let self, let item, self.parkedPanels[id] === item else { return }
+                self.parkedReleaseWorks.removeValue(forKey: id)
+                item.releaseBackingForParkedReuse()
+            }
+        }
+        parkedReleaseWorks[id] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30.0, execute: work)
+    }
+
+    /// 响应系统内存压力通知：立即卸壳停放面板并裁剪非活跃光栅图标缓存。
+    private func reclaimTransientMemory() {
+        for (id, panel) in parkedPanels {
+            parkedReleaseWorks.removeValue(forKey: id)?.cancel()
+            panel.releaseBackingForParkedReuse()
+        }
+        let activePIDs = Set(appIdentities.keys)
+        if !icons.isEmpty {
+            icons = icons.filter { activePIDs.contains($0.key) }
+        }
+        let activePinPaths = Set((pins ?? []).map(\.path))
+        if !pinIcons.isEmpty {
+            pinIcons = pinIcons.filter { activePinPaths.contains($0.key) }
+        }
     }
 
     private func stopEdgeReveal(restoreOrdinary: Bool, discardParked: Bool = false) {
@@ -694,6 +820,8 @@ final class SpatialDockController {
                     !SpatialDockWorkArea.shared.shouldRetreat(displayID: id) { panel.showNormally() }
         }
         if discardParked {
+            for work in parkedReleaseWorks.values { work.cancel() }
+            parkedReleaseWorks.removeAll()
             for panel in parkedPanels.values { panel.close() }
             parkedPanels.removeAll()
         } else {
@@ -769,6 +897,7 @@ final class SpatialDockController {
             }
             panel.setScopeInteractionEnabled(true)
             panel.showForEdgeDwell()
+            self.armIdentityBurst()
             DebugLog.info("SpatialDock", "edgeRevealPresented display=\(target) fullscreen=\(isFullscreen) visible=\(panel.panel.isVisible) elapsedMs=\(Int((ProcessInfo.processInfo.systemUptime-dwellStarted)*1000))")
             DynamicIslandHUD.shared.setDockTransferVisible(self.isShowingActivity(.transfer) && self.activitySnapshots[.transfer]?.active == true)
             DynamicIslandHUD.shared.setDockMusicVisible(self.isShowingActivity(.music))
@@ -932,7 +1061,7 @@ final class SpatialDockController {
             let diagnostic: (@MainActor @Sendable (SpatialDockUnifiedProbeTiming) -> Void)?
             if diagnosticUnified {
                 diagnostic = { timing in
-                    if transitioning || timing.totalMs >= 80 || timing.stale {
+                    if transitioning || timing.totalMs >= 200 || timing.stale {
                         DebugLog.info("SpatialDock", "spaceProbeStages path=unified gen=\(current) attempt=\(attempt) \(timing.stages)")
                     }
                 }
@@ -944,7 +1073,13 @@ final class SpatialDockController {
                 guard let self,self.lifecycle==current else{return}
                 if sample != nil, let inventory { self.applyApplicationInventory(inventory) }
                 if DebugLog.isEnabled {
-                    DebugLog.info("SpatialDock","unifiedProbe ms=\(Int((ProcessInfo.processInfo.systemUptime-started)*1000)) topology=\(sample?.unifiedTopology == true) gen=\(current)")
+                    let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                    let topology = sample?.unifiedTopology == true
+                    // 仅在拓扑状态变化、空间切换中或慢耗时异常（>= 200ms）时记日志，彻底消除 2 秒无条件刷屏
+                    if transitioning || elapsedMs >= 200 || self.lastLoggedUnifiedTopology != topology {
+                        self.lastLoggedUnifiedTopology = topology
+                        DebugLog.info("SpatialDock", "unifiedProbe ms=\(elapsedMs) topology=\(topology) gen=\(current)")
+                    }
                 }
                 finish(sample,false)
             }
@@ -1227,11 +1362,20 @@ final class SpatialDockController {
     }
 
     private func probeNativeTiles() {
-        // Reuse the existing session watchdog. Bounded AX IPC is on its own
-        // utility queue, never the Space/window probe or main render path.
+        // 复用现有节拍并在独立 utility 队列执行有界 AX IPC；空闲或面板隐藏时大幅降低唤醒频率。
         let now = ProcessInfo.processInfo.systemUptime
+        let burst = isIdentityBurstActive
+        let minInterval: TimeInterval
+        if burst {
+            minInterval = 0.75
+        } else if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            minInterval = 5.0
+        } else {
+            minInterval = 3.0
+        }
         guard refreshTimer != nil, shouldRun, !nativeTileProbeInFlight,
-              now-nativeTileLastProbe >= 0.75 else { return }
+              hasVisiblePanel || burst,
+              now - nativeTileLastProbe >= minInterval else { return }
         nativeTileProbeInFlight = true
         nativeTileLastProbe = now
         let generation = nativeTileGeneration
@@ -1261,13 +1405,21 @@ final class SpatialDockController {
     }
 
     private func probeAttention() {
-        // Reuse the existing active-session Space watchdog cadence. No new
-        // timer and no runningApplications enumeration; sampled LS calls stay
-        // off-main and updates only render when a real flag changes.
-        let now=ProcessInfo.processInfo.systemUptime
-        guard refreshTimer != nil,shouldRun,!attentionProbeInFlight,
-              now-attentionLastProbe >= 0.24,!appIdentities.isEmpty,
-              let reader=attentionReader else{return}
+        // 复用现有空间探测节拍；活跃/突发窗口维持 0.24s 高敏度，空闲或低电量时自动降频且面板全隐藏时跳过。
+        let now = ProcessInfo.processInfo.systemUptime
+        let burst = isIdentityBurstActive
+        let minInterval: TimeInterval
+        if burst {
+            minInterval = 0.24
+        } else if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            minInterval = 5.0
+        } else {
+            minInterval = 3.0
+        }
+        guard refreshTimer != nil, shouldRun, !attentionProbeInFlight,
+              hasVisiblePanel || burst,
+              now - attentionLastProbe >= minInterval, !appIdentities.isEmpty,
+              let reader = attentionReader else { return }
         attentionProbeInFlight=true
         attentionLastProbe=now
         let generation=attentionRuntimeGeneration
@@ -1340,6 +1492,7 @@ final class SpatialDockController {
         }
         for id in Array(parkedPanels.keys) where !screenIDs.contains(id) {
             trace?.advance("panelClose")
+            parkedReleaseWorks.removeValue(forKey: id)?.cancel()
             parkedPanels.removeValue(forKey: id)?.close()
         }
         for (screen, visibleFrame) in screenFrames {
@@ -1374,6 +1527,7 @@ final class SpatialDockController {
             let reusedParked: Bool
             if let existing = panels[id] { item = existing; reusedParked = false }
             else if let parked = parkedPanels.removeValue(forKey: id) {
+                parkedReleaseWorks.removeValue(forKey: id)?.cancel()
                 trace?.advance("panelReuse")
                 if parked.panel.isVisible { parked.parkForReuse(animated: false) }
                 item = parked; panels[id] = item; reusedParked = true

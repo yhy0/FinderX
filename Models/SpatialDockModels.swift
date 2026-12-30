@@ -135,6 +135,16 @@ struct SpatialDockSpaceTransition {
     static let confirmationInterval: TimeInterval = 0.10
     static let retryInterval: TimeInterval = 0.12
     static let identityWatchInterval: TimeInterval = 0.16
+    /// 空间切换/活跃交互后的高频突发探测窗口时长（秒）。
+    static let identityBurstWindow: TimeInterval = 2.0
+    /// 空间身份稳定后的静默低频兜底探测间隔（秒）。
+    static let idleIdentityWatchInterval: TimeInterval = 3.0
+    /// 低电量模式下静默兜底探测间隔（秒）。
+    static let lowPowerIdleIdentityWatchInterval: TimeInterval = 5.0
+    /// 活跃态与静默空闲态下的窗口索引刷新间隔（秒）。
+    static let activeRefreshInterval: TimeInterval = 2.0
+    static let idleRefreshInterval: TimeInterval = 6.0
+    static let lowPowerIdleRefreshInterval: TimeInterval = 10.0
     static let stalePresentationTimeout: TimeInterval = 1.2
 
     /// Space notifications may arrive during the compositor slide. Probe

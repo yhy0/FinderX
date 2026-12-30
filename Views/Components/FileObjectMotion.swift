@@ -61,6 +61,15 @@ enum FileObjectMotion {
 final class FileObjectFrameClock {
     static let shared = FileObjectFrameClock()
 
+    @MainActor private final class DisplayLinkProxy: NSObject {
+        weak var pump: Pump?
+        init(pump: Pump) { self.pump = pump }
+        @available(macOS 14, *)
+        @objc func frame(_ link: CADisplayLink) {
+            if let pump { pump.tick(now: CACurrentMediaTime()) } else { link.invalidate() }
+        }
+    }
+
     @MainActor private final class Pump: NSObject {
         struct Track {
             let callback: @MainActor (CFTimeInterval) -> Bool
@@ -68,28 +77,32 @@ final class FileObjectFrameClock {
         }
         var tracks: [UUID: Track] = [:]
         var link: AnyObject?
+        var linkProxy: DisplayLinkProxy?
         var timer: Timer?
         var onEmpty: (() -> Void)?
 
         func start(screen: NSScreen?) {
             guard link == nil, timer == nil else { return }
             if #available(macOS 14, *), let screen {
-                let displayLink = screen.displayLink(target: self, selector: #selector(frame(_:)))
+                let proxy = DisplayLinkProxy(pump: self)
+                let displayLink = screen.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.frame(_:)))
                 let maxFPS = max(1, screen.maximumFramesPerSecond)
                 displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(60, maxFPS)), maximum: Float(maxFPS), preferred: Float(maxFPS))
+                linkProxy = proxy
                 link = displayLink
                 displayLink.add(to: .main, forMode: .common)
             } else {
-                // Older systems have no AppKit display-link API. This fallback exists only
-                // while tracks are active, and is time-based (never claimed to be measured FPS).
-                let fallback = Timer(timeInterval: 1.0 / 60, target: self, selector: #selector(fallbackFrame(_:)), userInfo: nil, repeats: true)
+                // 旧版系统无 AppKit displayLink API，仅在存在活跃轨道时启用按时间推进的回退定时器。
+                let fallback = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] t in
+                    MainActor.assumeIsolated {
+                        guard let self else { t.invalidate(); return }
+                        self.tick(now: CACurrentMediaTime())
+                    }
+                }
                 timer = fallback
                 RunLoop.main.add(fallback, forMode: .common)
             }
         }
-
-        @available(macOS 14, *) @objc private func frame(_ link: CADisplayLink) { tick(now: CACurrentMediaTime()) }
-        @objc private func fallbackFrame(_ timer: Timer) { tick(now: CACurrentMediaTime()) }
 
         func tick(now: CFTimeInterval) {
             for id in Array(tracks.keys) {
@@ -110,6 +123,7 @@ final class FileObjectFrameClock {
             if tracks.isEmpty {
                 if #available(macOS 14, *), let displayLink = link as? CADisplayLink { displayLink.invalidate() }
                 link = nil
+                linkProxy = nil
                 timer?.invalidate(); timer = nil
                 onEmpty?()
             }

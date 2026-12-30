@@ -1135,7 +1135,12 @@ final class StatusGraphMotionClock: NSObject {
     func register(_ owner: AnyObject, _ step: @escaping () -> Bool) {
         callbacks[ObjectIdentifier(owner)] = step
         guard timer == nil else { return }
-        let next = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        let next = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            MainActor.assumeIsolated {
+                guard let self else { t.invalidate(); return }
+                self.tick()
+            }
+        }
         next.tolerance = 0.001
         RunLoop.main.add(next, forMode: .common)
         timer = next

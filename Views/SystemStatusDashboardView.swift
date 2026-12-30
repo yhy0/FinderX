@@ -441,6 +441,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         batteryBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
         batteryCard.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(batteryCardClicked)))
         batteryCard.toolTip = L("点击打开智能电池寿命守护与防休眠设置", "Click to open Smart Battery Guard & Keep-Awake controls")
+        batteryCard.setAccessibilityRole(.button)
+        batteryCard.setAccessibilityHelp(L("点击打开智能电池寿命守护与防休眠设置", "Click to open Smart Battery Guard & Keep-Awake controls"))
 
         configureMetricCard(
             card: diskCard,
@@ -454,6 +456,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         diskBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
         diskCard.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(diskCardClicked)))
         diskCard.toolTip = L("点击查看硬盘 S.M.A.R.T. 健康详情", "Click to view Disk S.M.A.R.T. health details")
+        diskCard.setAccessibilityRole(.button)
+        diskCard.setAccessibilityHelp(L("点击查看硬盘 S.M.A.R.T. 健康详情", "Click to view Disk S.M.A.R.T. health details"))
 
         netSparkline.lineColor = .controlAccentColor
         netSparkline.maxValue = nil
@@ -481,6 +485,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         fanBar.heightAnchor.constraint(equalToConstant: 6).isActive = true
         fanCard.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(fanCardClicked)))
         fanCard.toolTip = L("点击开启智能温控或切换散热模式", "Click to configure smart temperature-based fan cooling")
+        fanCard.setAccessibilityRole(.button)
+        fanCard.setAccessibilityHelp(L("点击开启智能温控或切换散热模式", "Click to configure smart temperature-based fan cooling"))
 
         // Exactly one native card view per metric; lay out the document
         // explicitly (no row's intrinsic width can force four columns).
@@ -640,6 +646,11 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         titleLbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         titleLbl.lineBreakMode = .byTruncatingTail
 
+        // 为每张核心状态卡片及其主读数设置无障碍语义标识，方便辅助技术定位。
+        card.setAccessibilityRole(.group)
+        card.setAccessibilityLabel(title)
+        bigLabel.setAccessibilityLabel(L("\(title)当前读数", "\(title) current reading"))
+
         rightLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         rightLabel.textColor = LiquidGlassTokens.readableSecondaryText
         rightLabel.alignment = .right
@@ -710,6 +721,8 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             guard let mode = TableMode(rawValue: idx) else { return }
             self?.switchTableMode(mode, animated: true)
         }
+        modeTabBar.setAccessibilityRole(.tabGroup)
+        modeTabBar.setAccessibilityLabel(L("系统状态明细视图切换", "System status detail view switcher"))
 
         procHeaderLabel.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         procHeaderLabel.textColor = .secondaryLabelColor
@@ -717,9 +730,11 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
         activityBtn.target = self
         activityBtn.action = #selector(openActivityMonitorClicked)
+        activityBtn.setAccessibilityLabel(L("打开系统活动监视器", "Open Activity Monitor"))
 
         portsRefreshBtn.target = self
         portsRefreshBtn.action = #selector(refreshPortsClicked)
+        portsRefreshBtn.setAccessibilityLabel(L("刷新监听端口列表", "Refresh listening ports"))
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -2429,6 +2444,7 @@ final class FanControlPopoverController: NSViewController {
         modeSwitch.selectedSegment = 0
         modeSwitch.target = self
         modeSwitch.action = #selector(modeChanged)
+        modeSwitch.setAccessibilityLabel(L("散热模式切换", "Cooling mode selector"))
 
         modeDescLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         modeDescLabel.textColor = .secondaryLabelColor
@@ -2447,6 +2463,7 @@ final class FanControlPopoverController: NSViewController {
         authButton.target = self
         authButton.action = #selector(authorizeClicked)
         authButton.setContentHuggingPriority(.required, for: .horizontal)
+        authButton.setAccessibilityLabel(L("授权并安装风扇控速助手", "Authorize and install fan control helper"))
         authButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         authRow.orientation = .horizontal
@@ -2743,6 +2760,7 @@ private final class BatteryGuardPopoverController: NSViewController {
         keepAwakeSwitch.controlSize = .small
         keepAwakeSwitch.target = self
         keepAwakeSwitch.action = #selector(keepAwakeChanged)
+        keepAwakeSwitch.setAccessibilityLabel(L("防休眠开关", "Keep awake switch"))
         let keepAwakeRow = makeToggleRow(
             title: L("防休眠（保持 Mac 运行）", "Keep Awake (Prevent Idle Sleep)"),
             subtitle: L("适合后台任务、下载或合盖/插电常驻场景", "Keeps Mac awake for background tasks or plugged-in runs"),
@@ -2752,9 +2770,11 @@ private final class BatteryGuardPopoverController: NSViewController {
         lowProtectSwitch.controlSize = .small
         lowProtectSwitch.target = self
         lowProtectSwitch.action = #selector(lowProtectChanged)
+        lowProtectSwitch.setAccessibilityLabel(L("低电量自动休眠保护开关", "Low-battery sleep protection switch"))
         lowThresholdPopup.controlSize = .small
         lowThresholdPopup.target = self
         lowThresholdPopup.action = #selector(lowThresholdChanged)
+        lowThresholdPopup.setAccessibilityLabel(L("低电量保护阈值选择", "Low-battery protection threshold"))
         for t in lowThresholds {
             lowThresholdPopup.addItem(withTitle: "\(t)%")
         }
@@ -2768,6 +2788,7 @@ private final class BatteryGuardPopoverController: NSViewController {
         alertsSwitch.controlSize = .small
         alertsSwitch.target = self
         alertsSwitch.action = #selector(alertsChanged)
+        alertsSwitch.setAccessibilityLabel(L("断电与低电量系统提醒开关", "Power and low-battery alerts switch"))
         let alertsRow = makeToggleRow(
             title: L("断电 / 低电量系统提醒", "Power & Low-Battery Alerts"),
             subtitle: L("拔电切换至电池或触发低电保护时发送系统通知", "Notify when AC power disconnects, restores, or low-battery triggers"),
@@ -2779,9 +2800,11 @@ private final class BatteryGuardPopoverController: NSViewController {
         chargeLimitSwitch.controlSize = .small
         chargeLimitSwitch.target = self
         chargeLimitSwitch.action = #selector(chargeLimitChanged)
+        chargeLimitSwitch.setAccessibilityLabel(L("插电限充守护开关", "Charge limit guard switch"))
         chargeLimitPopup.controlSize = .small
         chargeLimitPopup.target = self
         chargeLimitPopup.action = #selector(chargeLimitPercentChanged)
+        chargeLimitPopup.setAccessibilityLabel(L("充电上限百分比选择", "Charge limit percentage"))
         for lim in chargeLimits {
             chargeLimitPopup.addItem(withTitle: "\(lim)%")
         }
@@ -2801,6 +2824,7 @@ private final class BatteryGuardPopoverController: NSViewController {
         helperActionBtn.controlSize = .small
         helperActionBtn.target = self
         helperActionBtn.action = #selector(authorizeHelperClicked)
+        helperActionBtn.setAccessibilityLabel(L("安装或升级特权 SMC 助手", "Install or update privileged SMC helper"))
 
         let helperHint = NSTextField(labelWithString: L("复用风扇特权助手，不修改 sudoers", "Reuses Fan Helper (no sudoers edits)"))
         helperHint.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)

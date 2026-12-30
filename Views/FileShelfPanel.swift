@@ -649,7 +649,7 @@ private final class ShelfEdgeMagnetPreview {
         if let panel { return panel }
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 60, height: 60),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        p.level = .floating
+        p.level = FinderOverlayLevel.fileShelf
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false
         p.ignoresMouseEvents = true; p.hidesOnDeactivate = false; p.isReleasedWhenClosed = false
@@ -699,22 +699,14 @@ private final class FileShelfGlobalTriggerMonitor {
     private var approachVisible = false
 
     func start() {
-        guard globalDragMonitor == nil else { return }
+        guard globalDownMonitor == nil else { return }
         dragBaselineChangeCount = NSPasteboard(name: .drag).changeCount
+        // 仅常驻轻量的按下/抬起监听；全局鼠标拖拽监听延迟至左键按下后按需挂载，抬起即卸，避免空闲常驻全局拖拽钩子。
         globalDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleMouseDown() }
         }
         localDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
             self?.handleMouseDown()
-            return event
-        }
-        globalDragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged]) { [weak self] _ in
-            // AppKit global monitor callbacks run on the main thread. Keep the latest pointer
-            // there, rather than creating an unbounded Task queue for high-rate drag events.
-            MainActor.assumeIsolated { self?.handleMouseDragged() }
-        }
-        localDragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged]) { [weak self] event in
-            self?.handleMouseDragged()
             return event
         }
         globalUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
@@ -726,11 +718,26 @@ private final class FileShelfGlobalTriggerMonitor {
         }
     }
 
+    private func installDragMonitorsIfNeeded() {
+        guard globalDragMonitor == nil, globalDownMonitor != nil else { return }
+        globalDragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged]) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleMouseDragged() }
+        }
+        localDragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged]) { [weak self] event in
+            self?.handleMouseDragged()
+            return event
+        }
+    }
+
+    private func removeDragMonitors() {
+        if let m = globalDragMonitor { NSEvent.removeMonitor(m); globalDragMonitor = nil }
+        if let m = localDragMonitor { NSEvent.removeMonitor(m); localDragMonitor = nil }
+    }
+
     func stop() {
         if let m = globalDownMonitor { NSEvent.removeMonitor(m); globalDownMonitor = nil }
         if let m = localDownMonitor { NSEvent.removeMonitor(m); localDownMonitor = nil }
-        if let m = globalDragMonitor { NSEvent.removeMonitor(m); globalDragMonitor = nil }
-        if let m = localDragMonitor { NSEvent.removeMonitor(m); localDragMonitor = nil }
+        removeDragMonitors()
         if let m = globalUpMonitor { NSEvent.removeMonitor(m); globalUpMonitor = nil }
         if let m = localUpMonitor { NSEvent.removeMonitor(m); localUpMonitor = nil }
         nativeFileDrag = nil
@@ -738,9 +745,7 @@ private final class FileShelfGlobalTriggerMonitor {
         resetTracking()
     }
 
-    /// AppKit's drag tracking loop can consume local mouseDragged events before
-    /// NSEvent monitors see them. Own file sources provide an authoritative drag
-    /// session, while monitors continue to support external applications.
+    /// AppKit 的原生拖拽跟踪循环可能先消费本地 mouseDragged 事件，本应用内拖拽会话提供权威状态。
     func beginNativeFileDrag(_ session: NSDraggingSession) {
         guard nativeFileDrag != ObjectIdentifier(session) else { return }
         nativeFileDrag = ObjectIdentifier(session)
@@ -764,9 +769,11 @@ private final class FileShelfGlobalTriggerMonitor {
         dragBaselineChangeCount = NSPasteboard(name: .drag).changeCount
         shake.reset()
         resetTracking()
+        installDragMonitorsIfNeeded()
     }
 
     private func handleMouseUp() {
+        removeDragMonitors()
         nativeFileDrag = nil
         dragBaselineChangeCount = NSPasteboard(name: .drag).changeCount
         shake.reset()
@@ -796,18 +803,18 @@ private final class FileShelfGlobalTriggerMonitor {
     }
 
     private func handleMouseDragged() {
+        guard !shake.activated else { return }
         if isSuppressed?() == true {
-            if !shake.activated { shake.reset() }
+            shake.reset()
             resetTracking()
             return
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        guard !shake.activated else { return }
         guard nativeFileDrag != nil || currentDragHasFileURLs() else {
             shake.reset()
             resetTracking()
             return
         }
+        let now = ProcessInfo.processInfo.systemUptime
 
         let mouse = NSEvent.mouseLocation
         let screens = NSScreen.screens
@@ -846,10 +853,21 @@ private final class FileShelfGlobalTriggerMonitor {
             onEdgeTrigger?(.right, mouse.y, screen)
             return
         }
+        // 拖动文件逼近屏幕顶部中央热区：优先展开顶部灵动岛三区拖放靶区（暂存架 / 隔空投送 / 快转压缩），未开启时回退原有逻辑。
+        let topHotBand: CGFloat
+        let topHotMinX: CGFloat
+        let topHotMaxX: CGFloat
         if #available(macOS 12.0, *), screen.safeAreaInsets.top > 0,
-           let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
-           mouse.y >= screen.frame.maxY - screen.safeAreaInsets.top,
-           mouse.x >= left.maxX, mouse.x <= right.minX {
+           let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+            topHotBand = max(screen.safeAreaInsets.top + 28, 60)
+            topHotMinX = left.maxX - 36
+            topHotMaxX = right.minX + 36
+        } else {
+            topHotBand = 52
+            topHotMinX = screen.frame.midX - 150
+            topHotMaxX = screen.frame.midX + 150
+        }
+        if mouse.y >= screen.frame.maxY - topHotBand, mouse.x >= topHotMinX, mouse.x <= topHotMaxX {
             shake.activate()
             resetTracking()
             onTopNotchTrigger?(screen)
@@ -1203,6 +1221,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private let frameStorageKey = "FinderX.FileShelfPanelFrame.v1"
     private var panel: FileShelfKeyPanel?
     private weak var rootDropView: ShelfDropContainerView?
+    private var retainedRootView: ShelfDropContainerView?
+    private var backingReleaseWork: DispatchWorkItem?
     private let glassBackdrop = GlassSurfaceView(
         role: .floatingPanel,
         cornerRadius: 16,
@@ -1412,6 +1432,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
         globalTriggerMonitor.onTopNotchTrigger = { [weak self] screen in
             FinderHaptics.alignment()
+            if AppSettings.shared.dynamicIslandHUDEnabled && AppSettings.shared.notchDropZoneEnabled {
+                DynamicIslandHUD.shared.beginNotchDropZone(on: screen)
+                return
+            }
             let anchor = NSPoint(x: screen.frame.midX, y: screen.visibleFrame.maxY - 170)
             if FileShelfService.shared.isEmpty { self?.armDropTarget(near: anchor, on: screen) }
             else { self?.show(nearPoint: anchor) }
@@ -1420,6 +1444,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             self?.handleRecognizedShake(point)
         }
         globalTriggerMonitor.onDragFinished = { [weak self] in
+            DynamicIslandHUD.shared.notifyExternalFileDragEnded()
             guard let self, self.isArmedDropTarget else { return }
             let generation = self.armedGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -1583,11 +1608,31 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     }
 
     private func cancelPendingHide() {
+        backingReleaseWork?.cancel()
+        backingReleaseWork = nil
         hideGeneration &+= 1
         if isHidingAnimated {
             isHidingAnimated = false
             glassBackdrop.layer?.removeAnimation(forKey: "finderx.shelf.shrink")
         }
+    }
+
+    /// 隐藏超过 18 秒后拆掉底层 NSPanel 释放 WindowServer IOSurface 显存，同时完整保留含 GlassSurfaceView 的视图树供下次零重建重挂。
+    private func scheduleBackingRelease() {
+        backingReleaseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.isHidingAnimated, let p = self.panel, !p.isVisible else { return }
+                self.backingReleaseWork = nil
+                self.retainedRootView?.removeFromSuperview()
+                p.delegate = nil
+                p.contentView = nil
+                p.close()
+                self.panel = nil
+            }
+        }
+        backingReleaseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 18.0, execute: work)
     }
 
     func hide() {
@@ -1625,6 +1670,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             if self.isCollapsedToPill || interruptedMorph {
                 self.restoreExpandedStateImmediately()
             }
+            self.scheduleBackingRelease()
         }
 
         #if DEBUG
@@ -2103,6 +2149,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     // MARK: - Panel Setup
 
     private func ensurePanel() {
+        backingReleaseWork?.cancel()
+        backingReleaseWork = nil
         guard panel == nil else { return }
 
         let initialRect = restoredOrDefaultFrame()
@@ -2117,7 +2165,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             backing: .buffered,
             defer: false
         )
-        p.level = .floating
+        p.level = FinderOverlayLevel.fileShelf
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isOpaque = false
         p.backgroundColor = .clear
@@ -2128,6 +2176,16 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         p.minSize = NSSize(width: 286, height: 220)
         p.maxSize = NSSize(width: 520, height: 760)
         p.delegate = self
+
+        // 若此前已因隐藏超时卸壳，直接重挂已构建的视图树（含液态玻璃与表格），实现零重建秒开且首帧无闪烁。
+        if let existingRoot = retainedRootView {
+            existingRoot.frame = NSRect(origin: .zero, size: initialRect.size)
+            p.contentView = existingRoot
+            self.rootDropView = existingRoot
+            self.panel = p
+            glassBackdrop.applyCurrentSettings()
+            return
+        }
 
         let root = ShelfDropContainerView(frame: NSRect(origin: .zero, size: initialRect.size))
         root.wantsLayer = true
@@ -2200,6 +2258,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         }
         p.contentView = root
         self.rootDropView = root
+        self.retainedRootView = root
 
         glassBackdrop.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(glassBackdrop)
