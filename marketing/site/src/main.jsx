@@ -5,6 +5,7 @@ import Demo, { iconMap } from './Demo.jsx'
 import OpticalStage from './OpticalStage.jsx'
 import {
   ChapterWayfinder,
+  ClipboardChapter,
   DesktopChapter,
   DownloadChapter,
   DynamicIsland,
@@ -314,16 +315,19 @@ function App() {
         {/* Chapter 2: 100vh Handy Workflows — Folder Diff, Smart Cleanup & Zero-Extract Archive */}
         <StorageChapter language={language} theme={theme} onOpenInHero={openInHero} />
 
-        {/* Chapter 3: 100vh Spotlight, File Shelf & Clipboard Flow */}
+        {/* Chapter 3: 100vh Spotlight, Preview & File Shelf */}
         <SpotlightChapter language={language} theme={theme} onOpenInHero={openInHero} />
 
-        {/* Chapter 4: 100vh Monolithic System Telemetry, Agent Hub & Spatial Dock */}
+        {/* Chapter 4: 100vh Clipboard History — Rich Cards & OCR Search */}
+        <ClipboardChapter language={language} theme={theme} onOpenInHero={openInHero} />
+
+        {/* Chapter 5: 100vh Monolithic System Telemetry, Agent Hub & Spatial Dock */}
         <DesktopChapter language={language} theme={theme} onOpenInHero={openInHero} />
 
         {/* GEO / SEO: comparison table & FAQ */}
         <CompareFaq language={language} theme={theme} />
 
-        {/* Chapter 5: 100vh Monumental Closing Download & Minimal Footer */}
+        {/* Chapter 6: 100vh Monumental Closing Download & Minimal Footer */}
         <DownloadChapter
           language={language}
           theme={theme}

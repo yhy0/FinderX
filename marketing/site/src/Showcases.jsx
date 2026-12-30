@@ -15,21 +15,27 @@ import {
   Cpu,
   Download,
   Fan,
+  FileText,
   Folder,
   GitCompare,
   HardDrive,
+  Image as ImageIcon,
   Heart,
   Keyboard,
   LayoutGrid,
+  Link2,
   Lock,
   MemoryStick,
   Monitor,
+  Palette,
   Pause,
   Play,
   RotateCcw,
+  ScanText,
   Search,
   Sparkles,
   Star,
+  Type,
   Volume2,
   X,
 } from 'lucide-react'
@@ -922,14 +928,13 @@ export function StorageChapter({ language, theme, onOpenInHero }) {
 }
 
 /**
- * Chapter 3 (100vh): Instant Global Spotlight, File Shelf & Clipboard Flow
+ * Chapter 3 (100vh): Instant Global Spotlight, Preview & File Shelf
  */
 export function SpotlightChapter({ language, theme, onOpenInHero }) {
   const t = (zh, en) => (language === 'en' ? en : zh)
   const [sub, setSub] = useState('spotlight')
   const [query, setQuery] = useState('Brand')
   const [activeIdx, setActiveIdx] = useState(0)
-  const [copiedId, setCopiedId] = useState(null)
   const [qlIdx, setQlIdx] = useState(0)
   const [qlView, setQlView] = useState('rendered')
   const [ctxTags, setCtxTags] = useState(['#007aff'])
@@ -1098,45 +1103,6 @@ export function SpotlightChapter({ language, theme, onOpenInHero }) {
           <div className="prism-foot">
             <span>{t('暂存架仅保存引用，不移动原文件', 'Shelf holds references only — originals untouched')}</span>
             <span>⌥ ⇧ S</span>
-          </div>
-        </div>
-      )}
-
-      {sub === 'clipboard' && (
-        <div className="obsidian-window flow-stage lit">
-          <div className="flow-grid">
-            {clipItems.slice(0, 4).map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                className={`flow-card clip ${copiedId === c.id ? 'copied' : ''}`}
-                onClick={() => {
-                  setCopiedId(c.id)
-                  setTimeout(() => setCopiedId(null), 1400)
-                }}
-              >
-                <div className="flow-clip-meta">
-                  <span>{c.source}</span>
-                  <span>{copiedId === c.id ? <Check size={13} className="accent" /> : <Star size={12} />}</span>
-                </div>
-                <div className="flow-clip-body">
-                  {c.visual ? (
-                    <Artwork variant={c.visual} />
-                  ) : c.type === 'color' ? (
-                    <div className="flow-swatch" style={{ background: c.content }}>
-                      {c.title}
-                    </div>
-                  ) : (
-                    <p>{c.content || c.title}</p>
-                  )}
-                </div>
-                <footer>{copiedId === c.id ? t('已复制复用', 'Reused') : `${c.time} · ${c.type}`}</footer>
-              </button>
-            ))}
-          </div>
-          <div className="prism-foot">
-            <span>{t('文本、图片、路径与色值即时检索', 'Search text, images, files & hex colors')}</span>
-            <span>⌘ ⇧ V</span>
           </div>
         </div>
       )}
@@ -1362,14 +1328,299 @@ export function SpotlightChapter({ language, theme, onOpenInHero }) {
           {t('暂存架', 'File Shelf')}
         </button>
         <span>·</span>
-        <button type="button" className={sub === 'clipboard' ? 'active' : ''} onClick={() => setSub('clipboard')}>
-          {t('剪贴板历史', 'Clipboard')}
-        </button>
-        <span>·</span>
         <button type="button" onClick={() => onOpenInHero(['quicklook', 'context'].includes(sub) ? 'workspace' : sub)}>
           {t('在顶部完整体验', 'Try in top sandbox')} ↗
         </button>
       </div>
+    </section>
+  )
+}
+
+/**
+ * Chapter 4 (100vh): Standalone Clipboard History — Rich Cards & OCR Search
+ */
+export function ClipboardChapter({ language, theme, onOpenInHero }) {
+  const t = (zh, en) => (language === 'en' ? en : zh)
+  const [filter, setFilter] = useState('all')
+  const [query, setQuery] = useState('')
+  const [stars, setStars] = useState(['c3'])
+  const [feedback, setFeedback] = useState(null)
+  const timer = useRef(null)
+
+  useEffect(() => () => clearTimeout(timer.current), [])
+  useEffect(() => setQuery(''), [language])
+
+  const types = {
+    text: { label: t('文本', 'Text'), Icon: Type },
+    image: { label: t('图片', 'Image'), Icon: ImageIcon },
+    file: { label: t('文件', 'File'), Icon: FileText },
+    link: { label: t('链接', 'Link'), Icon: Link2 },
+    color: { label: t('颜色', 'Color'), Icon: Palette },
+  }
+  const ocrKeyword = t('山间徒步', 'Alpine trail')
+  const items = [
+    {
+      ...clipItems[0],
+      app: 'chatgpt',
+      title: t('让应用成为主角。', clipItems[0].title),
+      content: t('让应用成为主角。展示真实的界面，而不是装饰性的效果图。', clipItems[0].content),
+    },
+    {
+      ...clipItems[1],
+      app: 'photos',
+      source: t('预览', 'Preview'),
+      title: t('高山参考图.jpg', clipItems[1].title),
+      ocr: t('山间徒步 · 周末路线', 'Alpine trail · Weekend route'),
+    },
+    {
+      ...clipItems[2],
+      app: 'finder',
+    },
+    {
+      id: 'c6',
+      type: 'link',
+      app: 'chrome',
+      source: 'Chrome',
+      title: 'Finder X',
+      content: 'https://finderx.fireline.fun/',
+      description: t('原生 macOS 多分区文件工作空间', 'A native multi-pane file workspace for macOS'),
+      time: '09:12',
+    },
+    {
+      ...clipItems[3],
+      app: 'settings',
+      source: t('设计', 'Design'),
+      title: t('主题蓝', 'Theme blue'),
+      content: t('主题蓝', 'Theme blue'),
+    },
+  ]
+
+  const filters = [
+    ['all', t('全部', 'All')],
+    ['text', t('文本', 'Text')],
+    ['image', t('图片', 'Images')],
+    ['file', t('文件', 'Files')],
+    ['link', t('链接', 'Links')],
+    ['color', t('颜色', 'Colors')],
+    ['star', t('收藏', 'Starred')],
+  ]
+  const q = query.trim().toLowerCase()
+  const shown = items.filter(
+    (item) =>
+      (filter === 'all' || (filter === 'star' ? stars.includes(item.id) : item.type === filter)) &&
+      [item.title, item.content, item.source, item.ocr, item.description, types[item.type].label]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+  )
+
+  const notify = (next) => {
+    clearTimeout(timer.current)
+    setFeedback(next)
+    timer.current = setTimeout(() => setFeedback(null), 2400)
+  }
+  const reuse = (item) => notify({ kind: 'copy', id: item.id })
+  const toggleStar = (item) => {
+    const starred = stars.includes(item.id)
+    setStars((prev) => (prev.includes(item.id) ? prev.filter((id) => id !== item.id) : [...prev, item.id]))
+    notify({ kind: starred ? 'unstar' : 'star', id: item.id })
+  }
+  const reset = () => {
+    setFilter('all')
+    setQuery('')
+  }
+  const feedbackItem = feedback && items.find((item) => item.id === feedback.id)
+  const status = feedbackItem
+    ? feedback.kind === 'copy'
+      ? t(`已复用到演示剪贴板：${feedbackItem.title}`, `Reused in demo clipboard: ${feedbackItem.title}`)
+      : feedback.kind === 'star'
+        ? t(`已收藏：${feedbackItem.title}`, `Starred: ${feedbackItem.title}`)
+        : t(`已取消收藏：${feedbackItem.title}`, `Removed from starred: ${feedbackItem.title}`)
+    : t(`显示 ${shown.length} / ${items.length} 条示例记录`, `Showing ${shown.length} of ${items.length} sample items`)
+
+  return (
+    <section className="chapter chapter-clipboard" id="clipboard" aria-labelledby="clipboard-title">
+      <SectionStreamCanvas theme={theme} variant="clipboard" />
+
+      <div className="chapter-head clipbook-heading">
+        <p className="clipbook-kicker">
+          <kbd>⌘⇧V</kbd>
+          <span>{t('剪贴板历史', 'Clipboard History')}</span>
+        </p>
+        <h2 id="clipboard-title">{t('复制过的一切，随时找回', 'Everything you copy, always within reach')}</h2>
+        <p className="clipbook-lead">
+          {t(
+            '文本、图片、文件、链接与颜色，都以卡片形式留在底部液态玻璃抽屉中。按 ⌘⇧V 唤出，连图片里的文字也能通过 OCR 搜到。',
+            'Text, images, files, links and colors stay as rich cards in a Liquid Glass drawer. Press ⌘⇧V to bring it up, and use OCR to find text inside images too.'
+          )}
+        </p>
+      </div>
+
+      <div className="obsidian-window lit clipbook-window">
+        <div className="clipbook-bar">
+          <div className="clipbook-title">
+            <span className="obsidian-dots" aria-hidden="true"><i /><i /><i /></span>
+            <strong>{t('剪贴板历史', 'Clipboard History')}</strong>
+          </div>
+          <div className="clipbook-search">
+            <Search size={15} aria-hidden="true" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t('搜索内容或图片中的文字…', 'Search content or text in images…')}
+              aria-label={t('搜索剪贴板历史', 'Search clipboard history')}
+            />
+            {query && (
+              <button type="button" onClick={() => setQuery('')} aria-label={t('清除搜索', 'Clear search')}>
+                <X size={13} />
+              </button>
+            )}
+          </div>
+          <kbd className="clipbook-shortcut">⌘⇧V</kbd>
+        </div>
+
+        <div className="clipbook-filter-row">
+          <div className="clipbook-filters" role="group" aria-label={t('按类型筛选剪贴板', 'Filter clipboard by type')}>
+            {filters.map(([id, label]) => {
+              const Icon = id === 'all' ? LayoutGrid : id === 'star' ? Star : types[id].Icon
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  data-clip-filter={id}
+                  aria-pressed={filter === id}
+                  className={filter === id ? 'active' : ''}
+                  onClick={() => setFilter(id)}
+                >
+                  <Icon size={13} aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              )
+            })}
+          </div>
+          <button
+            type="button"
+            className="clipbook-ocr-try"
+            onClick={() => {
+              setFilter('all')
+              setQuery(ocrKeyword)
+            }}
+          >
+            <ScanText size={14} aria-hidden="true" />
+            <span>{t(`试试 OCR：${ocrKeyword}`, `Try OCR: ${ocrKeyword}`)}</span>
+          </button>
+        </div>
+
+        <div className="clipbook-cards" key={filter}>
+          {shown.map((item, idx) => {
+            const { Icon, label } = types[item.type]
+            const starred = stars.includes(item.id)
+            const copied = feedback?.kind === 'copy' && feedback.id === item.id
+            const ocrMatch = Boolean(q && item.ocr && item.ocr.toLowerCase().includes(q))
+            return (
+              <article
+                key={item.id}
+                className={`clipbook-card clipbook-${item.type}${copied ? ' copied' : ''}${ocrMatch ? ' ocr-match' : ''}`}
+                data-clip-type={item.type}
+                style={{ '--i': idx }}
+              >
+                <div className="clipbook-card-head">
+                  <span className="clip-app-mini" aria-hidden="true"><MacAppArtwork id={item.app} /></span>
+                  <span className="clipbook-source">
+                    <b>{item.source}</b>
+                    <small>{item.time}</small>
+                  </span>
+                  <button
+                    type="button"
+                    className={'clipbook-star' + (starred ? ' starred' : '')}
+                    aria-pressed={starred}
+                    aria-label={t(`收藏 ${item.title}`, `Star ${item.title}`)}
+                    title={starred ? t('取消收藏', 'Remove star') : t('收藏', 'Star')}
+                    onClick={() => toggleStar(item)}
+                  >
+                    <Star size={15} fill={starred ? 'currentColor' : 'none'} />
+                  </button>
+                </div>
+
+                <div className="clipbook-card-body">
+                  {item.type === 'image' ? (
+                    <>
+                      <Artwork variant={item.visual} />
+                      <div className="clipbook-ocr">
+                        <span><ScanText size={12} aria-hidden="true" /> OCR</span>
+                        <p>{item.ocr}</p>
+                      </div>
+                    </>
+                  ) : item.type === 'color' ? (
+                    <div className="clipbook-swatch">
+                      <Palette size={30} strokeWidth={1.4} aria-hidden="true" />
+                      <strong>{item.content}</strong>
+                    </div>
+                  ) : item.type === 'file' ? (
+                    <div className="clipbook-preview-file">
+                      <FileGlyph file={{ name: item.title, type: 'md' }} large />
+                      <strong>{item.title}</strong>
+                      <small>~/Documents/<wbr />Studio/<wbr />Project roadmap.md</small>
+                    </div>
+                  ) : item.type === 'link' ? (
+                    <div className="clipbook-preview-link">
+                      <span className="clipbook-link-icon"><Link2 size={25} strokeWidth={1.5} aria-hidden="true" /></span>
+                      <strong>{item.title}</strong>
+                      <p>{item.description}</p>
+                      <small>finderx.fireline.fun</small>
+                    </div>
+                  ) : (
+                    <p className="clipbook-text">{item.content}</p>
+                  )}
+                </div>
+
+                <div className="clipbook-card-foot">
+                  <span className="clipbook-type"><Icon size={12} aria-hidden="true" />{label}</span>
+                  <button
+                    type="button"
+                    className={'clipbook-copy' + (copied ? ' copied' : '')}
+                    onClick={() => reuse(item)}
+                    aria-label={t(`复用 ${item.title}`, `Reuse ${item.title}`)}
+                  >
+                    {copied ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{copied ? t('已复用', 'Reused') : t('复用', 'Reuse')}</span>
+                  </button>
+                </div>
+              </article>
+            )
+          })}
+          {!shown.length && (
+            <div className="clipbook-empty">
+              <Search size={22} aria-hidden="true" />
+              <p>{filter === 'star' && !q ? t('还没有收藏的记录，点击卡片上的星标即可收藏', 'No starred items yet. Use the star on a card to save it.') : t('没有匹配的记录，试试其他关键词', 'No matching items. Try another keyword.')}</p>
+              <button type="button" onClick={reset}>{t('查看全部记录', 'Show all items')}</button>
+            </div>
+          )}
+        </div>
+
+        <div className="clipbook-bottom">
+          <span role="status" aria-live="polite" className={feedback ? 'clipbook-feedback' : ''}>
+            {feedback && <Check size={13} aria-hidden="true" />}
+            {status}
+          </span>
+          <span className="clipbook-privacy"><Lock size={12} aria-hidden="true" />{t('本地存储 · 自动跳过密码管理器内容', 'Stored locally · skips password-manager content')}</span>
+        </div>
+      </div>
+
+      <div className="chapter-quiet-switch clipbook-actions">
+        <button type="button" className="clipbook-hero-link" onClick={() => onOpenInHero('clipboard')}>
+          {t('在顶部完整体验', 'Try in top sandbox')} <ArrowUpRight size={14} aria-hidden="true" />
+        </button>
+      </div>
+      <p className="chapter-footnote">
+        {t(
+          '这里使用的是示例数据，不会读取或修改你的系统剪贴板。',
+          'This demo uses sample data and does not read or change your system clipboard.'
+        )}
+        <span className="clipbook-swipe-hint">{t('左右滑动卡片可查看全部类型。', 'Swipe the cards sideways to see every type.')}</span>
+      </p>
     </section>
   )
 }
@@ -1478,10 +1729,11 @@ export function ChapterWayfinder({ language }) {
     { id: 'experience', num: '01', label: t('工作区', 'Workspace') },
     { id: 'storage', num: '02', label: t('空间与对比', 'Space & Diff') },
     { id: 'spotlight', num: '03', label: t('聚焦与预览', 'Search & Look') },
-    { id: 'desktop', num: '04', label: t('桌面与增强', 'Desktop & More') },
-    { id: 'compare', num: '05', label: t('对比', 'Compare') },
-    { id: 'faq', num: '06', label: t('常见问题', 'FAQ') },
-    { id: 'download', num: '07', label: t('下载', 'Download') },
+    { id: 'clipboard', num: '04', label: t('剪贴板历史', 'Clipboard History') },
+    { id: 'desktop', num: '05', label: t('桌面与增强', 'Desktop & More') },
+    { id: 'compare', num: '06', label: t('对比', 'Compare') },
+    { id: 'faq', num: '07', label: t('常见问题', 'FAQ') },
+    { id: 'download', num: '08', label: t('下载', 'Download') },
   ]
 
   useEffect(() => {
@@ -1510,8 +1762,13 @@ export function ChapterWayfinder({ language }) {
           className={activeId === c.id ? 'active' : ''}
           onClick={(e) => {
             e.preventDefault()
-            document.getElementById(c.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+            document.getElementById(c.id)?.scrollIntoView({
+              behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+              block: 'start',
+            })
+            setActiveId(c.id)
           }}
+          aria-current={activeId === c.id ? 'location' : undefined}
         >
           <span className="wf-label">{c.num} {c.label}</span>
           <i className="wf-pip" />
@@ -1522,7 +1779,7 @@ export function ChapterWayfinder({ language }) {
 }
 
 /**
- * Chapter 4 (100vh): Complete macOS Ecosystem — 4 Quiet Visual Tabs
+ * Chapter 5 (100vh): Complete macOS Ecosystem — 4 Quiet Visual Tabs
  */
 export function DesktopChapter({ language, theme, onOpenInHero }) {
   const t = (zh, en) => (language === 'en' ? en : zh)
@@ -1982,7 +2239,7 @@ export function DesktopChapter({ language, theme, onOpenInHero }) {
 }
 
 /**
- * Chapter 5 (100vh): Monumental Closing Download Section (Arke .get inspired)
+ * Chapter 6 (100vh): Monumental Closing Download Section (Arke .get inspired)
  */
 export function DownloadChapter({
   language,
