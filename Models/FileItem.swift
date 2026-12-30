@@ -127,10 +127,42 @@ struct FileItem: Equatable, Hashable {
         }
     }
 
-    static func sort(_ items: [FileItem], by column: FileSortColumn, ascending: Bool, foldersFirst: Bool = true) -> [FileItem] {
-        items.sorted { lhs, rhs in
+    static func sort(
+        _ items: [FileItem],
+        by column: FileSortColumn,
+        ascending: Bool,
+        foldersFirst: Bool = true,
+        sizeResolver: ((FileItem) -> Int64?)? = nil
+    ) -> [FileItem] {
+        // 预先解析待排序字节数，避免排序比较器内对同一条目重复查询缓存加锁。
+        let resolvedSizes: [URL: Int64]? = (column == .size && sizeResolver != nil)
+            ? Dictionary(uniqueKeysWithValues: items.compactMap { item in
+                guard let bytes = sizeResolver?(item) ?? item.fileSize else { return nil }
+                return (item.url.standardizedFileURL, bytes)
+            })
+            : nil
+
+        return items.sorted { lhs, rhs in
             if foldersFirst && lhs.isNavigableFolder != rhs.isNavigableFolder {
                 return lhs.isNavigableFolder
+            }
+            if column == .size {
+                let s1 = resolvedSizes?[lhs.url.standardizedFileURL] ?? lhs.fileSize
+                let s2 = resolvedSizes?[rhs.url.standardizedFileURL] ?? rhs.fileSize
+                switch (s1, s2) {
+                case let (v1?, v2?):
+                    if v1 != v2 {
+                        return ascending ? (v1 < v2) : (v1 > v2)
+                    }
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                case (_?, nil):
+                    // 无论升序还是降序，已算出真实大小的条目始终排在尚未算出或无大小的条目之前。
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                }
             }
             let result: ComparisonResult
             switch column {
@@ -141,13 +173,7 @@ struct FileItem: Equatable, Hashable {
                 let d2 = rhs.modificationDate ?? .distantPast
                 result = d1.compare(d2)
             case .size:
-                let s1 = lhs.fileSize ?? -1
-                let s2 = rhs.fileSize ?? -1
-                if s1 == s2 {
-                    result = lhs.name.localizedStandardCompare(rhs.name)
-                } else {
-                    result = s1 < s2 ? .orderedAscending : .orderedDescending
-                }
+                result = .orderedSame
             case .kind:
                 let cmp = lhs.kindDescription.localizedStandardCompare(rhs.kindDescription)
                 result = (cmp == .orderedSame) ? lhs.name.localizedStandardCompare(rhs.name) : cmp

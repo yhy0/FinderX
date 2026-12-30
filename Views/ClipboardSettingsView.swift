@@ -555,13 +555,15 @@ final class ClipboardSettingsView: NSView {
         alert.addButton(withTitle: L("取消", "Cancel"))
         let res = alert.runModal()
         if res == .alertFirstButtonReturn {
-            ClipboardDatabase.shared.clearAll(keepPinned: true)
-            NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
-            syncFromSettings()
+            ClipboardDatabase.shared.clearAllAsync(keepPinned: true) { [weak self] in
+                NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
+                self?.syncFromSettings()
+            }
         } else if res == .alertSecondButtonReturn {
-            ClipboardDatabase.shared.clearAll(keepPinned: false)
-            NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
-            syncFromSettings()
+            ClipboardDatabase.shared.clearAllAsync(keepPinned: false) { [weak self] in
+                NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
+                self?.syncFromSettings()
+            }
         }
     }
 

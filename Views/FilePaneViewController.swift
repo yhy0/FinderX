@@ -348,6 +348,8 @@ final class FilePaneViewController: NSViewController,
     private let folderSizesEnabled: () -> Bool
     private var folderSizeDemandPaths: Set<String> = []
     private var folderSizeDemandWork: DispatchWorkItem?
+    private var sizeSortDebounceWork: DispatchWorkItem?
+    private static let maxSizeSortPrewarmFolders = 120
     private var allItems: [FileItem] = [] {
         didSet { sortedNodes = nil }
     }
@@ -550,6 +552,7 @@ final class FilePaneViewController: NSViewController,
         }
         let sizeOwner = folderSizeSubscriber
         folderSizeDemandWork?.cancel()
+        sizeSortDebounceWork?.cancel()
         folderSizes.unsubscribe(sizeOwner)
         let sizeCalculator = folderSizes
         Task { @MainActor in sizeCalculator.releaseWatch(owner: sizeOwner) }
@@ -1113,6 +1116,9 @@ final class FilePaneViewController: NSViewController,
             self.focusTable()
         }
         outlineView.onFileCommand = { [weak self] command in self?.runFileCommand(command) }
+        // 挂载表头后立即触发一次排版，确保 contentView.contentInsets.top 已计入悬浮路径栏与表头高度
+        scrollView.tile()
+        scrollListToTop()
     }
 
     private func runFileCommand(_ command: FileOutlineView.FileCommand) {
@@ -1162,6 +1168,44 @@ final class FilePaneViewController: NSViewController,
         guard (note.object as? FolderSizeCalculator) === folderSizes,
               let paths = note.userInfo?["paths"] as? Set<String> else { return }
         reloadVisibleFolderSizes(paths: paths)
+        if sortColumn == .size {
+            scheduleSizeSortReapply()
+        }
+    }
+
+    /// 解析用于「按大小排序」的真实字节数：普通文件直接用 fileSize，目录/包合并 FolderSizeCalculator 异步缓存值。
+    private func resolvedSizeForSort(_ item: FileItem) -> Int64? {
+        if let direct = item.fileSize, !sizeEligible(item) {
+            return direct
+        }
+        guard sizeEligible(item), folderSizesEnabled(), !isCurrentDirectoryRemote else {
+            return item.fileSize
+        }
+        if let cached = folderSizes.cachedMeasurement(for: item.url, modifiedAt: item.modificationDate),
+           cached.state != .unavailable {
+            return cached.bytes
+        }
+        if let stale = folderSizes.lastMeasurement(for: item.url), stale.state != .unavailable {
+            return stale.bytes
+        }
+        if let progress = folderSizes.inFlightProgress(for: item.url) {
+            return progress
+        }
+        return nil
+    }
+
+    /// 按大小排序期间，异步目录体积陆续回写时以 180ms 防抖批量重排，避免每算完一个目录即全表闪跳。
+    private func scheduleSizeSortReapply() {
+        guard sortColumn == .size, !updatesPaused, presentationActive else { return }
+        sizeSortDebounceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.sortColumn == .size, !self.updatesPaused, self.presentationActive else { return }
+            self.sizeSortDebounceWork = nil
+            self.sortedNodes = nil
+            self.applyFilterAndSort(preserveSelection: true)
+        }
+        sizeSortDebounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
     }
 
     private var canShowFolderSizes: Bool {
@@ -1193,6 +1237,8 @@ final class FilePaneViewController: NSViewController,
     private func detachFolderSizeDemand() {
         folderSizeDemandWork?.cancel()
         folderSizeDemandWork = nil
+        sizeSortDebounceWork?.cancel()
+        sizeSortDebounceWork = nil
         folderSizeDemandPaths.removeAll()
         folderSizes.unsubscribe(folderSizeSubscriber)
     }
@@ -1211,17 +1257,49 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func syncFolderSizeDemand() {
-        let visiblePaths = Set(visibleFolderSizeRows().compactMap { row -> String? in
-            guard let node = outlineView.item(atRow: row) as? FileNode,
-                  sizeEligible(node.item) else { return nil }
-            return node.item.url.standardizedFileURL.path
-        })
-        let entered = visiblePaths.subtracting(folderSizeDemandPaths)
-        folderSizeDemandPaths = visiblePaths
-        folderSizes.unsubscribe(folderSizeSubscriber, keepingPaths: visiblePaths)
-        // A recycled/prefetched cell may exist before its row becomes visible.
-        // Refresh those newly visible rows once; same-path requests coalesce.
-        if !entered.isEmpty { reloadVisibleFolderSizes(paths: entered) }
+        var desiredPaths = Set<String>()
+        if canShowFolderSizes {
+            for row in visibleFolderSizeRows() {
+                if let node = outlineView.item(atRow: row) as? FileNode, sizeEligible(node.item) {
+                    desiredPaths.insert(node.item.url.standardizedFileURL.path)
+                }
+            }
+        }
+
+        // 按大小排序时（含列表与缩略图模式），有界预热当前目录待算文件夹，确保大体积目录纳入真实大小排序。
+        var sortPrewarmItems: [FileItem] = []
+        if sortColumn == .size, !updatesPaused, presentationActive, folderSizesEnabled(), !isCurrentDirectoryRemote {
+            for node in rootNodes where sizeEligible(node.item) {
+                let path = node.item.url.standardizedFileURL.path
+                desiredPaths.insert(path)
+                if folderSizes.cachedMeasurement(for: node.item.url, modifiedAt: node.item.modificationDate) == nil {
+                    sortPrewarmItems.append(node.item)
+                }
+                if sortPrewarmItems.count >= Self.maxSizeSortPrewarmFolders { break }
+            }
+        }
+
+        let entered = desiredPaths.subtracting(folderSizeDemandPaths)
+        folderSizeDemandPaths = desiredPaths
+        folderSizes.unsubscribe(folderSizeSubscriber, keepingPaths: desiredPaths)
+        if canShowFolderSizes, !entered.isEmpty { reloadVisibleFolderSizes(paths: entered) }
+        for item in sortPrewarmItems {
+            let targetURL = item.url
+            let modDate = item.modificationDate
+            folderSizes.calculateSize(
+                for: targetURL,
+                modifiedAt: modDate,
+                subscriber: folderSizeSubscriber,
+                onProgress: nil,
+                completion: { [weak self] url, _ in
+                    guard let self, self.sortColumn == .size else { return }
+                    if self.canShowFolderSizes {
+                        self.reloadVisibleFolderSizes(paths: [url.standardizedFileURL.path])
+                    }
+                    self.scheduleSizeSortReapply()
+                }
+            )
+        }
     }
 
     private func reloadVisibleFolderSizes(paths: Set<String>? = nil) {
@@ -1628,7 +1706,7 @@ final class FilePaneViewController: NSViewController,
         // or previous tag while the new metadata query has no results yet.
         pendingArrivalHighlightURLs.removeAll()
         allItems = []
-        applyFilterAndSort(preserveSelection: false)
+        applyFilterAndSort(preserveSelection: false, resetScrollToTop: true)
     }
 
     private func startVirtualQuery(_ query: NSMetadataQuery) {
@@ -1683,8 +1761,9 @@ final class FilePaneViewController: NSViewController,
                 items.append(fileItem)
             }
         }
+        let wasEmpty = allItems.isEmpty
         self.allItems = items
-        applyFilterAndSort()
+        applyFilterAndSort(preserveSelection: !wasEmpty, resetScrollToTop: wasEmpty)
     }
 
     private func loadDirectory(_ url: URL, pushHistory: Bool, selecting selection: [URL] = [],
@@ -1727,7 +1806,7 @@ final class FilePaneViewController: NSViewController,
         directoryError = nil
         isLoadingDirectory = true
         allItems = []
-        applyFilterAndSort(preserveSelection: false)
+        applyFilterAndSort(preserveSelection: false, resetScrollToTop: true)
         // A cached DirectoryContents snapshot may arrive synchronously; install the
         // intent first. The real content animates only after the actual result arrives.
         pendingDirectoryMotion = previous.map { (target, $0, direction) }
@@ -1885,17 +1964,19 @@ final class FilePaneViewController: NSViewController,
         let expansion = pendingExpansion
         pendingSelection = nil
         pendingExpansion = []
-        applyFilterAndSort(selecting: selection, expanding: expansion)
+        let hasSuspendedScroll = suspendedBrowsingState?.url == currentDirectory
+        applyFilterAndSort(
+            preserveSelection: previouslyLoaded,
+            selecting: selection,
+            expanding: expansion,
+            resetScrollToTop: !previouslyLoaded && selection == nil && !hasSuspendedScroll
+        )
         if let state = suspendedBrowsingState, state.url == currentDirectory {
             suspendedBrowsingState = nil
-            func restoreScroll(_ scroll: NSScrollView, origin: NSPoint) {
-                let clip = scroll.contentView
-                let proposed = CGRect(origin: origin, size: clip.bounds.size)
-                clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
-                scroll.reflectScrolledClipView(clip)
+            restoreScrollOrigin(state.listOrigin, in: scrollView)
+            if let thumbnail = thumbnails, let origin = state.gridOrigin {
+                restoreScrollOrigin(origin, in: thumbnail)
             }
-            restoreScroll(scrollView, origin: state.listOrigin)
-            if let thumbnail = thumbnails, let origin = state.gridOrigin { restoreScroll(thumbnail, origin: origin) }
         }
         if let pending = pendingDirectoryMotion, pending.url == currentDirectory {
             pendingDirectoryMotion = nil
@@ -1905,23 +1986,45 @@ final class FilePaneViewController: NSViewController,
         }
     }
 
-    private func applyFilterAndSort(preserveSelection: Bool = true, selecting selection: [URL]? = nil, expanding expansion: [URL] = []) {
+    /// 将滚动视图约束到指定原点（完整尊重顶部悬浮路径栏/表头与底部状态栏的 contentInsets）
+    private func restoreScrollOrigin(_ origin: NSPoint, in scroll: NSScrollView) {
+        let clip = scroll.contentView
+        let proposed = CGRect(origin: origin, size: clip.bounds.size)
+        clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    /// 将列表滚回真实顶部（位于悬浮路径栏与表头正下方，而非 y = 0）
+    private func scrollListToTop() {
+        let clip = scrollView.contentView
+        let topOrigin = NSPoint(x: -clip.contentInsets.left, y: -clip.contentInsets.top)
+        restoreScrollOrigin(topOrigin, in: scrollView)
+    }
+
+    private func applyFilterAndSort(
+        preserveSelection: Bool = true,
+        selecting selection: [URL]? = nil,
+        expanding expansion: [URL] = [],
+        resetScrollToTop: Bool = false
+    ) {
         let sorted: [FileNode]
         if let sortedNodes {
             sorted = sortedNodes
         } else {
             let items = showHiddenFiles ? allItems : allItems.filter { !$0.isHidden }
-            sorted = FileItem.sort(items, by: sortColumn, ascending: sortAscending).map(FileNode.init(item:))
+            let resolver: ((FileItem) -> Int64?)? = (sortColumn == .size) ? { [weak self] in self?.resolvedSizeForSort($0) } : nil
+            sorted = FileItem.sort(items, by: sortColumn, ascending: sortAscending, sizeResolver: resolver).map(FileNode.init(item:))
             sortedNodes = sorted
         }
         let filter = filterText.lowercased()
         let visible = filter.isEmpty ? sorted : sorted.filter { $0.lowercaseName.contains(filter) }
-        if preserveSelection, selection == nil, expansion.isEmpty,
+        if preserveSelection, selection == nil, expansion.isEmpty, !resetScrollToTop,
            visible.elementsEqual(rootNodes, by: { $0 === $1 }) {
             updateStatusBar()
             settlePendingFileArrivals()
             return
         }
+        let savedScrollOrigin = scrollView.contentView.bounds.origin
         let selected = selection ?? (preserveSelection ? selectedOutlineItems().map(\.url) : [])
         let thumbnailSelection = selection ?? (preserveSelection ? thumbnails?.selectedItems.map(\.url) ?? [] : [])
         let expanded: [URL] = preserveSelection ? (0..<outlineView.numberOfRows).compactMap { row in
@@ -1941,6 +2044,12 @@ final class FilePaneViewController: NSViewController,
         }
         isRestoringOutlineExpansion = false
         selectURLs(selected, scroll: selection != nil)
+        if resetScrollToTop {
+            scrollListToTop()
+        } else if preserveSelection && selection == nil && expansion.isEmpty {
+            // 使用 constrainBoundsRect 保留顶部悬浮栏+表头及底部状态栏的完整内边距，禁止用 max(0, y) 覆盖负起点
+            restoreScrollOrigin(savedScrollOrigin, in: scrollView)
+        }
         if browsingMode == .thumbnails {
             thumbnails?.display(visible.map(\.item), selection: thumbnailSelection, scrollToSelection: selection != nil)
         }
@@ -3139,6 +3248,10 @@ final class FilePaneViewController: NSViewController,
         if sortColumn != column || sortAscending != ascending { sortedNodes = nil }
         sortColumn = column
         sortAscending = ascending
+        if column != .size {
+            sizeSortDebounceWork?.cancel()
+            sizeSortDebounceWork = nil
+        }
         AppStorage.filePaneSortColumnRaw = column.rawValue
         AppStorage.filePaneSortAscending = ascending
         let desired = NSSortDescriptor(key: column.rawValue, ascending: ascending)
@@ -3147,6 +3260,9 @@ final class FilePaneViewController: NSViewController,
             return
         }
         applyFilterAndSort()
+        if column == .size {
+            syncFolderSizeDemand()
+        }
     }
 
     func toggleHiddenFiles() {
@@ -3226,7 +3342,8 @@ final class FilePaneViewController: NSViewController,
     private func readOutlineChildrenSynchronously(_ node: FileNode) {
         do {
             let items = try DirectoryReader.items(at: node.item.url).filter { showHiddenFiles || !$0.isHidden }
-            node.children = FileItem.sort(items, by: sortColumn, ascending: sortAscending, foldersFirst: true).map(FileNode.init(item:))
+            let resolver: ((FileItem) -> Int64?)? = (sortColumn == .size) ? { [weak self] in self?.resolvedSizeForSort($0) } : nil
+            node.children = FileItem.sort(items, by: sortColumn, ascending: sortAscending, foldersFirst: true, sizeResolver: resolver).map(FileNode.init(item:))
             node.childrenError = nil
         } catch {
             node.children = []
@@ -3241,6 +3358,8 @@ final class FilePaneViewController: NSViewController,
         guard node.children == nil, node.childrenLoadOperation == nil, node.item.isNavigableFolder else { return }
         let id = UUID(), url = node.item.url, directory = currentDirectory
         let hidden = showHiddenFiles, column = sortColumn, ascending = sortAscending
+        let sizes = folderSizes
+        let useFolderSizes = column == .size && folderSizesEnabled() && !isCurrentDirectoryRemote
         let operation = BlockOperation()
         node.childrenLoadID = id
         node.childrenLoadOperation = operation
@@ -3248,7 +3367,17 @@ final class FilePaneViewController: NSViewController,
             guard operation?.isCancelled == false, node != nil else { return }
             let result = Result { () -> [FileItem] in
                 let items = try DirectoryReader.items(at: url).filter { hidden || !$0.isHidden }
-                return FileItem.sort(items, by: column, ascending: ascending, foldersFirst: true)
+                let resolver: ((FileItem) -> Int64?)? = useFolderSizes ? { item in
+                    if let direct = item.fileSize, !(item.isNavigableFolder || (item.isDirectory && item.isPackage)) { return direct }
+                    if let cached = sizes.cachedMeasurement(for: item.url, modifiedAt: item.modificationDate), cached.state != .unavailable {
+                        return cached.bytes
+                    }
+                    if let stale = sizes.lastMeasurement(for: item.url), stale.state != .unavailable {
+                        return stale.bytes
+                    }
+                    return item.fileSize
+                } : nil
+                return FileItem.sort(items, by: column, ascending: ascending, foldersFirst: true, sizeResolver: resolver)
             }
             guard operation?.isCancelled == false else { return }
             DispatchQueue.main.async { [weak self, weak node] in
@@ -3673,6 +3802,9 @@ final class FilePaneViewController: NSViewController,
                                     if self.outlineView.selectedRowIndexes.contains(row) {
                                         self.updateStatusBar()
                                         self.onInspectionChanged?(self)
+                                    }
+                                    if self.sortColumn == .size {
+                                        self.scheduleSizeSortReapply()
                                     }
                                 }
                             )

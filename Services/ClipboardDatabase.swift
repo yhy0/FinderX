@@ -57,10 +57,29 @@ final class ClipboardDatabase: @unchecked Sendable {
 
     // MARK: - Open & Schema Migration
 
+    /// 收紧剪贴板目录 POSIX 权限为 0o700，仅允许当前用户访问。
+    private static func enforceDirectoryPermissions(_ url: URL) {
+        _ = Darwin.chmod(url.path, mode_t(0o700))
+    }
+
+    /// 收紧单个文件 POSIX 权限为 0o600，防止同机其他账户读取明文剪贴板或附件。
+    private static func enforceFilePermissions(_ url: URL) {
+        _ = Darwin.chmod(url.path, mode_t(0o600))
+    }
+
+    /// 统一收紧 SQLite 主库及 WAL/SHM 附属文件权限为 0o600。
+    private func enforceDatabaseFilePermissions() {
+        Self.enforceFilePermissions(databaseURL)
+        Self.enforceFilePermissions(URL(fileURLWithPath: databaseURL.path + "-wal"))
+        Self.enforceFilePermissions(URL(fileURLWithPath: databaseURL.path + "-shm"))
+    }
+
     private func openAndMigrate() {
         let fm = FileManager.default
         try? fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         try? fm.createDirectory(at: contentsDirectory, withIntermediateDirectories: true)
+        Self.enforceDirectoryPermissions(storageDirectory)
+        Self.enforceDirectoryPermissions(contentsDirectory)
 
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
@@ -77,6 +96,7 @@ final class ClipboardDatabase: @unchecked Sendable {
         execute("PRAGMA foreign_keys = ON;")
         execute("PRAGMA cache_size = -512;")
         execute("PRAGMA temp_store = MEMORY;")
+        enforceDatabaseFilePermissions()
 
         execute("""
         CREATE TABLE IF NOT EXISTS contents (
@@ -115,6 +135,7 @@ final class ClipboardDatabase: @unchecked Sendable {
 
         execute("CREATE INDEX IF NOT EXISTS idx_events_created ON content_events(created_at DESC);")
         execute("CREATE INDEX IF NOT EXISTS idx_events_pinned_created ON content_events(pinned DESC, created_at DESC);")
+        execute("CREATE INDEX IF NOT EXISTS idx_events_content_id ON content_events(content_id);")
         execute("CREATE INDEX IF NOT EXISTS idx_contents_hash ON contents(unique_hash);")
     }
 
@@ -152,17 +173,39 @@ final class ClipboardDatabase: @unchecked Sendable {
 
     // MARK: - Write Operations
 
-    /// Inserts a newly captured clipboard event. Deduplicates `contents` by `uniqueHash`.
-    /// Returns `(eventID, contentID, needsOCR, savedFilePath)` if inserted.
+    /// 写入新捕获的剪贴板记录；大附件落盘移出串行 SQLite 队列，避免占用数据库锁阻塞前台查询。
     func insertCapture(_ payload: CapturePayload) -> (eventID: String, contentID: String, savedFilePath: String?)? {
-        queue.sync {
-            guard let db else { return nil }
+        let isFileBacked = payload.kind == .image || payload.rawData.count > Self.inlineMaxBytes
+            || (payload.kind == .richText && payload.rawData.count > Self.inlineRichTextMaxBytes)
+        let candidateContentID = UUID().uuidString
+        var prewrittenFileURL: URL?
+
+        // 在进入串行 SQLite 队列前完成大附件磁盘写入与 0o600 权限收紧；若后续命中去重或写入失败则立即清理孤儿文件。
+        if isFileBacked {
+            let ext = payload.fileExtension ?? (payload.kind == .image ? "png" : "dat")
+            let dest = contentsDirectory.appendingPathComponent("\(candidateContentID).\(ext)")
+            do {
+                try payload.rawData.write(to: dest, options: .atomic)
+                Self.enforceFilePermissions(dest)
+                prewrittenFileURL = dest
+            } catch {
+                DebugLog.error("Clipboard", "Failed to write blob \(dest.lastPathComponent): \(error.localizedDescription)")
+                return nil
+            }
+        }
+
+        var cleanupUnusedBlob = false
+        let result: (eventID: String, contentID: String, savedFilePath: String?)? = queue.sync {
+            guard let db else {
+                cleanupUnusedBlob = (prewrittenFileURL != nil)
+                return nil
+            }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
             var contentID: String?
             var savedFilePath: String?
 
-            // 1. Check if content with identical hash already exists
+            // 1. 按哈希查找是否已有去重内容记录
             let findSQL = "SELECT id, file_path FROM contents WHERE unique_hash = ? LIMIT 1;"
             var findStmt: OpaquePointer?
             if sqlite3_prepare_v2(db, findSQL, -1, &findStmt, nil) == SQLITE_OK {
@@ -175,6 +218,7 @@ final class ClipboardDatabase: @unchecked Sendable {
             sqlite3_finalize(findStmt)
 
             if let existingID = contentID {
+                cleanupUnusedBlob = (prewrittenFileURL != nil)
                 let updSQL = "UPDATE contents SET updated_at = ? WHERE id = ?;"
                 var updStmt: OpaquePointer?
                 if sqlite3_prepare_v2(db, updSQL, -1, &updStmt, nil) == SQLITE_OK {
@@ -184,27 +228,10 @@ final class ClipboardDatabase: @unchecked Sendable {
                 }
                 sqlite3_finalize(updStmt)
             } else {
-                let newContentID = UUID().uuidString
-                let isFileBacked = payload.kind == .image || payload.rawData.count > Self.inlineMaxBytes
-                    || (payload.kind == .richText && payload.rawData.count > Self.inlineRichTextMaxBytes)
                 let storageKind: ClipboardStorageKind = isFileBacked ? .file : .inline
-                var filePath: String?
-                var inlineText: String?
-
-                if isFileBacked {
-                    let ext = payload.fileExtension ?? (payload.kind == .image ? "png" : "dat")
-                    let dest = contentsDirectory.appendingPathComponent("\(newContentID).\(ext)")
-                    do {
-                        try payload.rawData.write(to: dest, options: .atomic)
-                        filePath = dest.path
-                        savedFilePath = dest.path
-                    } catch {
-                        DebugLog.error("Clipboard", "Failed to write blob \(dest.lastPathComponent): \(error.localizedDescription)")
-                        return nil
-                    }
-                } else {
-                    inlineText = payload.inlineText
-                }
+                let filePath: String? = prewrittenFileURL?.path
+                let inlineText: String? = isFileBacked ? nil : payload.inlineText
+                savedFilePath = filePath
 
                 let insContentSQL = """
                 INSERT INTO contents (
@@ -215,7 +242,7 @@ final class ClipboardDatabase: @unchecked Sendable {
                 """
                 var stmt: OpaquePointer?
                 if sqlite3_prepare_v2(db, insContentSQL, -1, &stmt, nil) == SQLITE_OK {
-                    sqlite3_bind_text(stmt, 1, newContentID, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 1, candidateContentID, -1, Self.sqliteTransient)
                     sqlite3_bind_text(stmt, 2, payload.uniqueHash, -1, Self.sqliteTransient)
                     sqlite3_bind_text(stmt, 3, payload.kind.rawValue, -1, Self.sqliteTransient)
                     sqlite3_bind_text(stmt, 4, payload.pasteboardTypeRaw, -1, Self.sqliteTransient)
@@ -228,16 +255,18 @@ final class ClipboardDatabase: @unchecked Sendable {
                     sqlite3_bind_int64(stmt, 11, nowMs)
                     sqlite3_bind_int64(stmt, 12, nowMs)
                     if sqlite3_step(stmt) == SQLITE_DONE {
-                        contentID = newContentID
+                        contentID = candidateContentID
                     }
                 }
                 sqlite3_finalize(stmt)
+                if contentID == nil {
+                    cleanupUnusedBlob = (prewrittenFileURL != nil)
+                }
             }
 
             guard let finalContentID = contentID else { return nil }
 
-            // Deduplicate consecutive identical copies regardless of elapsed time.
-            // If any different item was copied in between, `lastCID` differs and a new event is inserted.
+            // 连续重复复制相同条目时不重复插入事件行
             let dupSQL = "SELECT id, content_id, created_at FROM content_events ORDER BY created_at DESC LIMIT 1;"
             var dupStmt: OpaquePointer?
             if sqlite3_prepare_v2(db, dupSQL, -1, &dupStmt, nil) == SQLITE_OK {
@@ -251,7 +280,7 @@ final class ClipboardDatabase: @unchecked Sendable {
             }
             sqlite3_finalize(dupStmt)
 
-            // 2. Insert new event row
+            // 2. 插入新的事件记录
             let eventID = UUID().uuidString
             let insEventSQL = """
             INSERT INTO content_events (
@@ -270,8 +299,16 @@ final class ClipboardDatabase: @unchecked Sendable {
                 ok = (sqlite3_step(evStmt) == SQLITE_DONE)
             }
             sqlite3_finalize(evStmt)
+            enforceDatabaseFilePermissions()
             return ok ? (eventID, finalContentID, savedFilePath) : nil
         }
+
+        if cleanupUnusedBlob, let unused = prewrittenFileURL {
+            DispatchQueue.global(qos: .utility).async {
+                try? FileManager.default.removeItem(at: unused)
+            }
+        }
+        return result
     }
 
     func updateOCRText(contentID: String, ocrText: String) {
@@ -288,65 +325,111 @@ final class ClipboardDatabase: @unchecked Sendable {
         }
     }
 
-    func togglePin(eventID: String) -> Bool {
-        queue.sync {
-            guard let db else { return false }
-            let sql = "UPDATE content_events SET pinned = CASE WHEN pinned = 1 THEN 0 ELSE 1 END WHERE id = ?;"
-            var stmt: OpaquePointer?
-            var changed = false
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(stmt, 1, eventID, -1, Self.sqliteTransient)
-                changed = (sqlite3_step(stmt) == SQLITE_DONE)
-            }
-            sqlite3_finalize(stmt)
-            return changed
+    private func togglePinLocked(eventID: String) -> Bool {
+        guard let db else { return false }
+        let sql = "UPDATE content_events SET pinned = CASE WHEN pinned = 1 THEN 0 ELSE 1 END WHERE id = ?;"
+        var stmt: OpaquePointer?
+        var changed = false
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, eventID, -1, Self.sqliteTransient)
+            changed = (sqlite3_step(stmt) == SQLITE_DONE)
         }
+        sqlite3_finalize(stmt)
+        return changed
+    }
+
+    func togglePin(eventID: String) -> Bool {
+        queue.sync { togglePinLocked(eventID: eventID) }
+    }
+
+    func togglePinAsync(eventID: String, completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
+        queue.async { [weak self] in
+            let changed = self?.togglePinLocked(eventID: eventID) ?? false
+            if let completion {
+                DispatchQueue.main.async { completion(changed) }
+            }
+        }
+    }
+
+    private func updateCustomTitleLocked(eventID: String, title: String) -> Bool {
+        guard let db else { return false }
+        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sql = "UPDATE content_events SET custom_title = ? WHERE id = ?;"
+        var stmt: OpaquePointer?
+        var changed = false
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, cleaned, -1, Self.sqliteTransient)
+            sqlite3_bind_text(stmt, 2, eventID, -1, Self.sqliteTransient)
+            changed = (sqlite3_step(stmt) == SQLITE_DONE)
+        }
+        sqlite3_finalize(stmt)
+        return changed
     }
 
     @discardableResult
     func updateCustomTitle(eventID: String, title: String) -> Bool {
-        queue.sync {
-            guard let db else { return false }
-            let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let sql = "UPDATE content_events SET custom_title = ? WHERE id = ?;"
-            var stmt: OpaquePointer?
-            var changed = false
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(stmt, 1, cleaned, -1, Self.sqliteTransient)
-                sqlite3_bind_text(stmt, 2, eventID, -1, Self.sqliteTransient)
-                changed = (sqlite3_step(stmt) == SQLITE_DONE)
+        queue.sync { updateCustomTitleLocked(eventID: eventID, title: title) }
+    }
+
+    func updateCustomTitleAsync(eventID: String, title: String, completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
+        queue.async { [weak self] in
+            let changed = self?.updateCustomTitleLocked(eventID: eventID, title: title) ?? false
+            if let completion {
+                DispatchQueue.main.async { completion(changed) }
             }
-            sqlite3_finalize(stmt)
-            return changed
         }
+    }
+
+    private func bumpEventToTopLocked(eventID: String) {
+        guard let db else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let sql = "UPDATE content_events SET created_at = ? WHERE id = ?;"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_int64(stmt, 1, nowMs)
+            sqlite3_bind_text(stmt, 2, eventID, -1, Self.sqliteTransient)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
     }
 
     func bumpEventToTop(eventID: String) {
-        queue.sync {
-            guard let db else { return }
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            let sql = "UPDATE content_events SET created_at = ? WHERE id = ?;"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                sqlite3_bind_int64(stmt, 1, nowMs)
-                sqlite3_bind_text(stmt, 2, eventID, -1, Self.sqliteTransient)
-                sqlite3_step(stmt)
+        queue.sync { bumpEventToTopLocked(eventID: eventID) }
+    }
+
+    func bumpEventToTopAsync(eventID: String, completion: (@MainActor @Sendable () -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.bumpEventToTopLocked(eventID: eventID)
+            if let completion {
+                DispatchQueue.main.async { completion() }
             }
-            sqlite3_finalize(stmt)
         }
     }
 
-    func deleteEvent(eventID: String) {
-        queue.sync {
-            guard let db else { return }
-            let sql = "DELETE FROM content_events WHERE id = ?;"
+    private func deleteEventsLocked(eventIDs: [String]) {
+        guard let db, !eventIDs.isEmpty else { return }
+        let sql = "DELETE FROM content_events WHERE id = ?;"
+        for eventID in eventIDs {
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 sqlite3_bind_text(stmt, 1, eventID, -1, Self.sqliteTransient)
                 sqlite3_step(stmt)
             }
             sqlite3_finalize(stmt)
-            cleanupOrphanContentsLocked()
+        }
+        cleanupOrphanContentsLocked()
+    }
+
+    func deleteEvent(eventID: String) {
+        queue.sync { deleteEventsLocked(eventIDs: [eventID]) }
+    }
+
+    func deleteEventsAsync(eventIDs: [String], completion: (@MainActor @Sendable () -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.deleteEventsLocked(eventIDs: eventIDs)
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
         }
     }
 
@@ -367,31 +450,55 @@ final class ClipboardDatabase: @unchecked Sendable {
         }
     }
 
-    func clearAll(keepPinned: Bool = false) {
-        queue.sync {
-            guard db != nil else { return }
-            if keepPinned {
-                execute("DELETE FROM content_events WHERE pinned = 0;")
-                cleanupOrphanContentsLocked()
-            } else {
-                execute("DELETE FROM content_events;")
-                execute("DELETE FROM contents;")
-                if let files = try? FileManager.default.contentsOfDirectory(at: contentsDirectory, includingPropertiesForKeys: nil) {
+    private func clearAllLocked(keepPinned: Bool, runVacuumAsync: Bool) {
+        guard db != nil else { return }
+        if keepPinned {
+            execute("DELETE FROM content_events WHERE pinned = 0;")
+            cleanupOrphanContentsLocked()
+        } else {
+            execute("DELETE FROM content_events;")
+            execute("DELETE FROM contents;")
+            let dir = contentsDirectory
+            DispatchQueue.global(qos: .utility).async {
+                if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
                     for f in files {
                         try? FileManager.default.removeItem(at: f)
                     }
                 }
             }
+        }
+        if runVacuumAsync {
+            queue.async { [weak self] in
+                guard let self, self.db != nil else { return }
+                self.execute("VACUUM;")
+                self.enforceDatabaseFilePermissions()
+            }
+        } else {
             execute("VACUUM;")
+            enforceDatabaseFilePermissions()
+        }
+    }
+
+    func clearAll(keepPinned: Bool = false) {
+        queue.sync { clearAllLocked(keepPinned: keepPinned, runVacuumAsync: false) }
+    }
+
+    /// 供 UI 调用的异步清空接口：表清理、附件删除与 VACUUM 均在后台执行，不阻塞主线程。
+    func clearAllAsync(keepPinned: Bool = false, completion: (@MainActor @Sendable () -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.clearAllLocked(keepPinned: keepPinned, runVacuumAsync: true)
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
         }
     }
 
     private func cleanupOrphanContentsLocked() {
         guard let db else { return }
-        // Collect file paths of unreferenced contents first
+        // 使用基于 idx_events_content_id 的 NOT EXISTS 替代两遍全表 NOT IN 子查询。
         let selectSQL = """
-        SELECT id, file_path FROM contents
-        WHERE id NOT IN (SELECT DISTINCT content_id FROM content_events);
+        SELECT c.id, c.file_path FROM contents c
+        WHERE NOT EXISTS (SELECT 1 FROM content_events e WHERE e.content_id = c.id);
         """
         var stmt: OpaquePointer?
         var pathsToRemove: [String] = []
@@ -404,7 +511,7 @@ final class ClipboardDatabase: @unchecked Sendable {
         }
         sqlite3_finalize(stmt)
 
-        execute("DELETE FROM contents WHERE id NOT IN (SELECT DISTINCT content_id FROM content_events);")
+        execute("DELETE FROM contents WHERE NOT EXISTS (SELECT 1 FROM content_events e WHERE e.content_id = contents.id);")
         if !pathsToRemove.isEmpty {
             DispatchQueue.global(qos: .utility).async {
                 let fm = FileManager.default
@@ -464,6 +571,19 @@ final class ClipboardDatabase: @unchecked Sendable {
         search: String? = nil
     ) -> Int {
         queue.sync { countItemsLocked(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search) }
+    }
+
+    func countItemsAsync(
+        kind: ClipboardContentKind? = nil,
+        pinnedOnly: Bool = false,
+        sourceAppName: String? = nil,
+        search: String? = nil,
+        completion: @escaping @MainActor @Sendable (Int) -> Void
+    ) {
+        queue.async { [weak self] in
+            let count = self?.countItemsLocked(kind: kind, pinnedOnly: pinnedOnly, sourceAppName: sourceAppName, search: search) ?? 0
+            DispatchQueue.main.async { completion(count) }
+        }
     }
 
     private func countItemsLocked(kind: ClipboardContentKind?, pinnedOnly: Bool, sourceAppName: String?, search: String?) -> Int {

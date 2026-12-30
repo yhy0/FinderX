@@ -568,6 +568,66 @@ final class FolderSizeCalculatorTests: XCTestCase {
         XCTAssertTrue(waitForSize(8192), "File in-place growth should update the direct list without a manual refresh")
     }
 
+    @MainActor
+    func testEnteringDirectoryKeepsFirstRowBelowFloatingHeaderWithoutOverlap() throws {
+        _ = NSApplication.shared
+        let parentDir = try makeDirectory()
+        let childDir = try makeDirectory(in: parentDir)
+        defer { try? FileManager.default.removeItem(at: parentDir) }
+        for idx in 0..<25 {
+            try Data(count: 64).write(to: parentDir.appendingPathComponent(String(format: "parent-%02d.txt", idx)))
+        }
+        for name in ["references", ".bsk-source", ".bsk.lock", "SKILL.md"] {
+            try Data(count: 64).write(to: childDir.appendingPathComponent(name))
+        }
+
+        let pane = FilePaneViewController(paneIndex: 0, initialURL: parentDir, folderSizes: FolderSizeCalculator(), folderSizesEnabled: { true })
+        pane.setBrowsingMode(.list, persist: false)
+        let panel = NSPanel(
+            contentRect: NSRect(x: -10000, y: -10000, width: 640, height: 420),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isReleasedWhenClosed = false
+        panel.contentViewController = pane
+        panel.layoutIfNeeded()
+        defer { panel.orderOut(nil); panel.contentViewController = nil }
+
+        func findScrollAndOutline(in root: NSView) -> (NSScrollView, NSOutlineView)? {
+            if let sv = root as? NSScrollView, let ov = sv.documentView as? NSOutlineView {
+                return (sv, ov)
+            }
+            for sub in root.subviews {
+                if let found = findScrollAndOutline(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let (scrollView, outlineView) = try XCTUnwrap(findScrollAndOutline(in: pane.view))
+        func waitUntil(timeout: TimeInterval = 3.0, _ cond: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !cond(), Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            return cond()
+        }
+
+        XCTAssertTrue(waitUntil { outlineView.numberOfRows >= 25 })
+        // 进入子目录后验证：第 1 行必须稳稳位于悬浮路径栏与表头正下方，绝不能被 y=0 截断导致重叠
+        pane.navigate(to: childDir)
+        XCTAssertTrue(waitUntil { outlineView.numberOfRows >= 2 })
+        panel.layoutIfNeeded()
+
+        let clip = scrollView.contentView
+        XCTAssertGreaterThan(clip.contentInsets.top, 42, "clipView 顶部内边距必须同时包含悬浮路径栏与表头高度")
+        XCTAssertEqual(clip.bounds.origin.y, -clip.contentInsets.top, accuracy: 1.0, "进入子目录后列表原点必须对齐真实顶部 (-contentInsets.top)，禁止夹断为 0")
+        let headerView: NSTableHeaderView = try XCTUnwrap(outlineView.headerView)
+        let firstRowInPane = pane.view.convert(outlineView.rect(ofRow: 0), from: outlineView)
+        let headerMinYInPane = pane.view.convert(headerView.bounds, from: headerView).minY
+        XCTAssertLessThanOrEqual(firstRowInPane.maxY, headerMinYInPane + 1.0, "第 1 行顶边不可侵入表头或悬浮路径栏区域")
+    }
+
     func testFolderSizeCachePerformance() async throws {
         guard ProcessInfo.processInfo.environment["FINDERX_FOLDER_SIZE_BENCHMARK"] == "1" else {
             throw XCTSkip("Opt-in 10,000-file cache benchmark")

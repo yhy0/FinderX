@@ -458,6 +458,28 @@ struct ClipboardIgnoredApp: Codable, Hashable, Identifiable {
         self.id = bundleIdentifier ?? path
     }
 
+    /// 内置主流密码管理器 Bundle ID 集合，默认配合「忽略敏感内容」策略拦截，不依赖首次启动时是否刚好装在 /Applications。
+    static let builtInPasswordManagerBundleIDs: Set<String> = [
+        "com.apple.keychainaccess",
+        "com.apple.Passwords",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.agilebits.onepassword-osx",
+        "2BUA8C4S2C.com.agilebits.onepassword4-helper",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.strongboxsafe.strongbox",
+        "com.strongboxsafe.strongbox.pro",
+        "in.sinew.Enpass-Desktop",
+        "io.enpass.Enpass",
+        "ch.protonmail.pass",
+        "me.proton.pass.electron",
+        "com.dashlane.Dashlane",
+        "com.dashlane.dashlanephonefinal",
+        "com.keepersecurity.passwordkeeper",
+        "com.lastpass.LastPass"
+    ]
+
     static var defaultApps: [ClipboardIgnoredApp] {
         var list: [ClipboardIgnoredApp] = [
             ClipboardIgnoredApp(
@@ -473,7 +495,13 @@ struct ClipboardIgnoredApp: Codable, Hashable, Identifiable {
         ]
         let optionalManagers: [(String, String, String)] = [
             ("1Password", "com.1password.1password", "/Applications/1Password.app"),
-            ("Bitwarden", "com.bitwarden.desktop", "/Applications/Bitwarden.app")
+            ("1Password 7", "com.agilebits.onepassword7", "/Applications/1Password 7.app"),
+            ("Bitwarden", "com.bitwarden.desktop", "/Applications/Bitwarden.app"),
+            ("KeePassXC", "org.keepassxc.keepassxc", "/Applications/KeePassXC.app"),
+            ("Strongbox", "com.strongboxsafe.strongbox", "/Applications/Strongbox.app"),
+            ("Enpass", "in.sinew.Enpass-Desktop", "/Applications/Enpass.app"),
+            ("Proton Pass", "me.proton.pass.electron", "/Applications/Proton Pass.app"),
+            ("Dashlane", "com.dashlane.Dashlane", "/Applications/Dashlane.app")
         ]
         for (name, bid, path) in optionalManagers where FileManager.default.fileExists(atPath: path) {
             list.append(ClipboardIgnoredApp(name: name, bundleIdentifier: bid, path: path))

@@ -193,7 +193,12 @@ final class ClipboardMonitorService {
         let context = ClipboardReadContext(sourceAppName: frontApp?.localizedName ?? "",
             sourceBundleID: frontApp?.bundleIdentifier ?? "", sourceAppPath: frontApp?.bundleURL?.path ?? "")
         let settings = AppSettings.shared
-        // Skip excluded apps before triggering any promised data provider.
+        // 提前跳过用户忽略列表以及开启敏感过滤时的内置主流密码管理器，避免触发承诺数据提供者或明文落盘。
+        if settings.clipboardIgnoreSensitive,
+           !context.sourceBundleID.isEmpty,
+           ClipboardIgnoredApp.builtInPasswordManagerBundleIDs.contains(context.sourceBundleID) {
+            return
+        }
         guard !settings.clipboardIgnoredApps.contains(where: {
             (!context.sourceBundleID.isEmpty && $0.bundleIdentifier == context.sourceBundleID) ||
             (!context.sourceAppPath.isEmpty && $0.path == context.sourceAppPath)

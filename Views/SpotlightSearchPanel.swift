@@ -53,7 +53,7 @@ private enum CommandPaletteMode: Int, CaseIterable {
     var placeholder: String {
         switch self {
         case .all:
-            return L("聚焦搜索 · 文件、应用、算式、快捷网页搜索…", "Spotlight Search · files, apps, math, web search…")
+            return L("聚焦搜索 · 文件、应用、目录路径、网址、算式…", "Spotlight Search · files, apps, paths, URLs, math…")
         case .apps:
             return L("搜索应用程序…", "Search applications…")
         case .files:
@@ -67,6 +67,8 @@ private enum CommandPaletteMode: Int, CaseIterable {
 }
 
 private enum CommandResultItem: Equatable {
+    case directDirectory(SpotlightDirectDirectory)
+    case directURL(SpotlightDirectURL)
     case calculator(InlineCalculator.CalcResult)
     case app(InstalledAppEntry)
     case port(ListeningPortEntry)
@@ -75,8 +77,18 @@ private enum CommandResultItem: Equatable {
     case webSearch(SpotlightWebQuickSearch)
     case file(FileItem)
 
+    /// 是否为置顶直达动作（本地目录或网址链接），用于防止异步搜索结果回写抢占默认第 1 条选中态。
+    var isDirectAction: Bool {
+        switch self {
+        case .directDirectory, .directURL: return true
+        default: return false
+        }
+    }
+
     var stableID: String {
         switch self {
+        case .directDirectory(let dir): return "directDir:\(dir.url.standardizedFileURL.path)"
+        case .directURL(let target): return "directURL:\(target.url.absoluteString)"
         case .calculator(let calc): return "calc:\(calc.expression):\(calc.copyValue)"
         case .app(let app): return "app:\(app.url.standardizedFileURL.path)"
         case .port(let port):
@@ -103,6 +115,8 @@ private enum CommandResultItem: Equatable {
 
     var categoryTitle: String {
         switch self {
+        case .directDirectory: return L("直达目录", "Go to Folder")
+        case .directURL: return L("直达网页", "Open URL")
         case .calculator: return L("计算与换算", "Calculator & Converter")
         case .port, .process: return L("进程与监听端口", "Processes & Listening Ports")
         case .windowAction: return L("窗口管理", "Window Management")
@@ -537,6 +551,31 @@ private final class SpotlightResultRowView: NSView {
             subtitleLabel.stringValue = action.subtitle
             badgeLabel.stringValue = AppSettings.shared.windowManagementShortcut(for: action).displayString
             trailingLabel.stringValue = L("↩ 执行", "↩ Snap")
+
+        case .directDirectory(let dir):
+            if dir.url.path == "/" || dir.url.deletingLastPathComponent().path == "/Volumes" {
+                SpotlightIconHydrator.shared.show(path: dir.url.path, size: 32, folder: true, in: iconView)
+            } else {
+                SpotlightIconHydrator.shared.show(path: dir.url.path, key: "__folder__", size: 32, folder: true, in: iconView)
+            }
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            titleLabel.stringValue = L("打开目录：\(dir.displayName)", "Open Folder: \(dir.displayName)")
+            subtitleLabel.stringValue = dir.displayPath
+            subtitleLabel.toolTip = dir.url.path
+            badgeLabel.stringValue = L("直达目录", "Folder")
+            trailingLabel.stringValue = L("↩ 进入", "↩ Open")
+
+        case .directURL(let target):
+            let cfg = NSImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+            iconView.image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            iconView.contentTintColor = .controlAccentColor
+            iconContainer.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.13).cgColor
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            titleLabel.stringValue = L("打开链接：\(target.hostDisplay)", "Open URL: \(target.hostDisplay)")
+            subtitleLabel.stringValue = target.displayURL
+            subtitleLabel.toolTip = target.url.absoluteString
+            badgeLabel.stringValue = L("网页链接", "URL")
+            trailingLabel.stringValue = L("↩ 打开", "↩ Open")
 
         case .webSearch(let target):
             let cfg=NSImage.SymbolConfiguration(pointSize:18,weight:.medium)
@@ -1107,6 +1146,30 @@ private final class SpotlightPreviewPaneView: NSView {
                 thumbImageView.contentTintColor = .systemOrange
             }
 
+        case .directDirectory(let dir):
+            currentPathToken = dir.url.path
+            titleLabel.stringValue = dir.displayName
+            kindBadge.stringValue = " \(L("直达目录", "Folder")) "
+            metaLabel.stringValue = L("在 Finder X 中直接进入该目录", "Open this folder directly in Finder X")
+            pathLabel.stringValue = dir.displayPath
+            openBtn.title = L("进入目录", "Open Folder")
+            revealBtn.isHidden = true
+            copyBtn.isHidden = false
+            loadPreviewThumbnail(for: dir.url, isDirectory: true)
+
+        case .directURL(let target):
+            currentPathToken = nil
+            titleLabel.stringValue = target.hostDisplay
+            kindBadge.stringValue = " \(L("网页链接", "URL")) "
+            metaLabel.stringValue = L("使用默认浏览器打开链接", "Open link in default browser")
+            pathLabel.stringValue = target.url.absoluteString
+            openBtn.title = L("打开链接", "Open URL")
+            revealBtn.isHidden = true
+            copyBtn.isHidden = false
+            let cfg = NSImage.SymbolConfiguration(pointSize: 44, weight: .medium)
+            thumbImageView.image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            thumbImageView.contentTintColor = .controlAccentColor
+
         case .webSearch(let target):
             currentPathToken=nil
             titleLabel.stringValue=target.query
@@ -1189,6 +1252,29 @@ final class SpotlightSearchPanel: NSPanel,
         return SpotlightWebQuickSearch.parse(keyword,
             githubAlias:AppSettings.shared.spotlightGitHubSearchAlias,
             googleAlias:AppSettings.shared.spotlightGoogleSearchAlias)
+    }
+
+    /// 统一解析聚焦搜索直达目标，严格遵循优先级：
+    /// 1) 显式 `http://` / `https://` 网址优先按链接处理；
+    /// 2) `/` 或 `~` 开头的输入优先按本地目录路径检测；
+    /// 3) 其余无协议输入在排除快捷网页搜索别名后再按严格网址规则校验。
+    private func directAction(for keyword: String) -> CommandResultItem? {
+        guard currentMode == .all || currentMode == .files, !keyword.isEmpty else { return nil }
+        if currentMode == .all, SpotlightDirectURL.hasExplicitHTTPProtocol(keyword),
+           let target = SpotlightDirectURL.parse(keyword) {
+            return .directURL(target)
+        }
+        if SpotlightDirectDirectory.looksLikeLocalPath(keyword) {
+            if let dir = SpotlightDirectDirectory.parse(keyword) {
+                return .directDirectory(dir)
+            }
+            return nil
+        }
+        guard currentMode == .all, webSearch(for: keyword) == nil else { return nil }
+        if let target = SpotlightDirectURL.parse(keyword) {
+            return .directURL(target)
+        }
+        return nil
     }
 
     // Layout geometry constants
@@ -1307,6 +1393,9 @@ final class SpotlightSearchPanel: NSPanel,
     private let mainGlass = GlassSurfaceView(role: .floatingPanel, cornerRadius: 28, enablesRimGlint: true, allowsNonKeyGlint: true)
     private var mainGlassWidthConstraint: NSLayoutConstraint!
     private var mainGlassHeightConstraint: NSLayoutConstraint!
+    private var backingReleaseWork: DispatchWorkItem?
+    private var dismissGeneration: UInt64 = 0
+    private var isDismissingAnimated = false
 
     // Trailing circular action bubbles (visible in collapsed mode)
     private let bubblesStack = NSStackView()
@@ -1391,7 +1480,7 @@ final class SpotlightSearchPanel: NSPanel,
             defer: false
         )
         isFloatingPanel = true
-        level = .floating
+        level = FinderOverlayLevel.spotlight
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
@@ -1685,6 +1774,8 @@ final class SpotlightSearchPanel: NSPanel,
         defaultScopeIndex: Int = 0,
         centerOnMouseScreen: Bool = false
     ) {
+        cancelBackingReleaseAndRestoreIfNeeded()
+        cancelPendingDismiss()
         beginPresentationLifetime()
         #if DEBUG
         windowCommandDeliveryFixture = nil
@@ -1832,7 +1923,7 @@ final class SpotlightSearchPanel: NSPanel,
                 guard let self, self.presentationLifetime == lifetime else { return event }
                 let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
                 if self.shouldDismissForOutsideClick(at: point, eventWindow: event.window) {
-                    self.orderOut(nil)
+                    self.dismissAnimated()
                 }
                 return event
             }
@@ -1851,7 +1942,118 @@ final class SpotlightSearchPanel: NSPanel,
 
     private func applyOutsideClick(point: NSPoint, lifetime: UInt64) {
         guard isVisible, presentationLifetime == lifetime else { return }
-        if shouldDismissForOutsideClick(at: point, eventWindow: nil) { orderOut(nil) }
+        if shouldDismissForOutsideClick(at: point, eventWindow: nil) { dismissAnimated() }
+    }
+
+    /// 取消延迟显存释放并按需重挂保留的完整液态玻璃视图树，实现零重建秒开。
+    private func cancelBackingReleaseAndRestoreIfNeeded() {
+        backingReleaseWork?.cancel()
+        backingReleaseWork = nil
+        if contentView == nil {
+            contentView = rootContainer
+            mainGlass.applyCurrentSettings()
+        }
+    }
+
+    private func releaseNativeBackingNow() {
+        guard !isVisible, !isDismissingAnimated else { return }
+        backingReleaseWork = nil
+        contentView = nil
+        super.close()
+    }
+
+    private func finishAnimatedDismiss(generation: UInt64, layer: CALayer) {
+        guard isDismissingAnimated, dismissGeneration == generation else { return }
+        isDismissingAnimated = false
+        super.orderOut(nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DIdentity
+        layer.opacity = 1
+        CATransaction.commit()
+        alphaValue = 1
+        scheduleBackingRelease()
+    }
+
+    /// 隐藏 16 秒后卸下底层 NSPanel backing store 释放 WindowServer IOSurface 显存，同时保留视图树供下次秒开。
+    private func scheduleBackingRelease() {
+        backingReleaseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.releaseNativeBackingNow()
+            }
+        }
+        backingReleaseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 16.0, execute: work)
+    }
+
+    private func cancelPendingDismiss() {
+        dismissGeneration &+= 1
+        guard isDismissingAnimated else { return }
+        isDismissingAnimated = false
+        mainGlass.layer?.removeAnimation(forKey: "finderx.spotlight.exitScale")
+        mainGlass.layer?.removeAnimation(forKey: "finderx.spotlight.exitOpacity")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mainGlass.layer?.transform = CATransform3DIdentity
+        mainGlass.layer?.opacity = 1
+        CATransaction.commit()
+        alphaValue = 1
+    }
+
+    /// 110ms 可中断缩放淡出退场，途中再次按下热键可直接反向弹回，避免硬切消失。
+    func dismissAnimated() {
+        guard isVisible else { return }
+        guard !isDismissingAnimated else { return }
+        if FinderMotion.shouldReduceMotion {
+            orderOut(nil)
+            return
+        }
+        endPresentation()
+        dismissGeneration &+= 1
+        let generation = dismissGeneration
+        isDismissingAnimated = true
+        mainGlass.wantsLayer = true
+        if let layer = mainGlass.layer {
+            let bounds = layer.bounds
+            var toT = CATransform3DMakeTranslation(bounds.midX, bounds.midY, 0)
+            toT = CATransform3DScale(toT, 0.98, 0.98, 1)
+            toT = CATransform3DTranslate(toT, -bounds.midX, -bounds.midY, 0)
+            let fromT = layer.presentation()?.transform ?? layer.transform
+            let fromOpacity = layer.presentation()?.opacity ?? layer.opacity
+
+            let scale = CABasicAnimation(keyPath: "transform")
+            scale.fromValue = NSValue(caTransform3D: fromT)
+            scale.toValue = NSValue(caTransform3D: toT)
+            scale.duration = 0.11
+            scale.timingFunction = FinderMotion.Timing.exitAccelerate
+
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = fromOpacity
+            fade.toValue = 0.0
+            fade.duration = 0.11
+            fade.timingFunction = FinderMotion.Timing.exitAccelerate
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = toT
+            layer.opacity = 0
+            CATransaction.commit()
+
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.finishAnimatedDismiss(generation: generation, layer: layer)
+                }
+            }
+            layer.add(scale, forKey: "finderx.spotlight.exitScale")
+            layer.add(fade, forKey: "finderx.spotlight.exitOpacity")
+            CATransaction.commit()
+        } else {
+            isDismissingAnimated = false
+            super.orderOut(nil)
+            scheduleBackingRelease()
+        }
     }
 
     private func endPresentation() {
@@ -1884,11 +2086,16 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     override func orderOut(_ sender: Any?) {
+        cancelPendingDismiss()
         endPresentation()
         super.orderOut(sender)
+        scheduleBackingRelease()
     }
 
     override func close() {
+        cancelPendingDismiss()
+        backingReleaseWork?.cancel()
+        backingReleaseWork = nil
         endPresentation()
         super.close()
     }
@@ -1896,21 +2103,21 @@ final class SpotlightSearchPanel: NSPanel,
     override func resignKey() {
         super.resignKey()
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isVisible, !self.isKeyWindow, !self.isConfirmingTermination,
+            guard let self, self.isVisible, !self.isDismissingAnimated, !self.isKeyWindow, !self.isConfirmingTermination,
                   !FilePreviewController.shared.isPreviewWindow(NSApp.keyWindow, openedFrom: self) else { return }
-            self.orderOut(nil)
+            self.dismissAnimated()
         }
     }
 
     @objc private func applicationDidResignActive() {
-        if isVisible { orderOut(nil) }
+        if isVisible && !isDismissingAnimated { dismissAnimated() }
     }
 
     override func cancelOperation(_ sender: Any?) {
         if isExpanded {
             returnToCollapsedBar()
         } else {
-            orderOut(nil)
+            dismissAnimated()
         }
     }
 
@@ -2145,9 +2352,19 @@ final class SpotlightSearchPanel: NSPanel,
             }
         }
         previewPane.onCopyPath = { [weak self] in
-            guard let self, self.selectedIndex >= 0, self.selectedIndex < self.displayItems.count,
-                  let file = self.displayItems[self.selectedIndex].fileItem else { return }
-            if let msg = FileActions.copyPaths([file.url]) { self.flashStatus(msg) }
+            guard let self, self.selectedIndex >= 0, self.selectedIndex < self.displayItems.count else { return }
+            switch self.displayItems[self.selectedIndex] {
+            case .file(let file):
+                if let msg = FileActions.copyPaths([file.url]) { self.flashStatus(msg) }
+            case .directDirectory(let dir):
+                if let msg = FileActions.copyPaths([dir.url]) { self.flashStatus(msg) }
+            case .directURL(let target):
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(target.url.absoluteString, forType: .string)
+                self.flashStatus(L("已复制链接", "Copied URL"))
+            default:
+                break
+            }
         }
 
         emptyLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
@@ -2942,6 +3159,11 @@ final class SpotlightSearchPanel: NSPanel,
             refreshSystemDataIfNeeded(force: cachedPorts.isEmpty && cachedProcesses.isEmpty)
             return
         case .all:
+            if case .directURL = directAction(for: keyword) {
+                fileResults = []
+                rebuildDisplayItems()
+                return
+            }
             if webSearch(for:keyword) != nil {
                 fileResults=[]
                 rebuildDisplayItems()
@@ -2952,7 +3174,14 @@ final class SpotlightSearchPanel: NSPanel,
                 refreshSystemDataIfNeeded(force: cachedPorts.isEmpty && cachedProcesses.isEmpty)
                 return
             }
+            // 命中本地目录直达时先同步渲染并锁定第 1 条，避免后续异步文件检索启动前出现短暂闪空。
+            if case .directDirectory = directAction(for: keyword) {
+                rebuildDisplayItems()
+            }
         case .files:
+            if case .directDirectory = directAction(for: keyword) {
+                rebuildDisplayItems()
+            }
             break
         }
 
@@ -3201,12 +3430,29 @@ final class SpotlightSearchPanel: NSPanel,
             items = buildSystemItems(query: lower, includePorts: true, includeProcesses: true)
 
         case .files:
-            items = fileResults.map { .file($0) }
+            let direct = directAction(for: keyword)
+            var directDirPath: String?
+            if case .directDirectory(let dir) = direct {
+                items.append(.directDirectory(dir))
+                directDirPath = dir.url.standardizedFileURL.path
+            }
+            items.append(contentsOf: fileResults.compactMap { file in
+                if let directDirPath, file.url.standardizedFileURL.path == directDirPath { return nil }
+                return .file(file)
+            })
 
         case .all:
-            if let target=webSearch(for:keyword) {
-                items=[.webSearch(target)]
+            let direct = directAction(for: keyword)
+            if case .directURL(let target) = direct {
+                items = [.directURL(target)]
+            } else if let target = webSearch(for: keyword) {
+                items = [.webSearch(target)]
             } else if !keyword.isEmpty {
+                var directDirPath: String?
+                if case .directDirectory(let dir) = direct {
+                    items.append(.directDirectory(dir))
+                    directDirPath = dir.url.standardizedFileURL.path
+                }
                 if let calc = InlineCalculator.evaluate(keyword) {
                     items.append(.calculator(calc))
                 }
@@ -3219,21 +3465,24 @@ final class SpotlightSearchPanel: NSPanel,
                 } else {
                     let winMatches = matchingWindowActions(for: lower)
                     let appMatches = InstalledAppsIndex.shared.search(keyword, limit: 6)
+                    let filteredFiles = directDirPath == nil
+                        ? fileResults
+                        : fileResults.filter { $0.url.standardizedFileURL.path != directDirPath }
                     // A literal folder name can precede fuzzy actions/apps.
                     // Exact app launches, calculator and command syntax keep
                     // their established priority.
-                    let exactFolder=fileResults.first.map{
-                        $0.isNavigableFolder && DirectoryUsageSnapshot.nameTier($0.name,keyword:keyword,isFolder:true)==4
+                    let exactFolder = filteredFiles.first.map {
+                        $0.isNavigableFolder && DirectoryUsageSnapshot.nameTier($0.name, keyword: keyword, isFolder: true) == 4
                     } == true && (searchNameEnabled || diskMode)
-                    let exactApp=appMatches.contains{
-                        DirectoryUsageSnapshot.nameTier($0.displayName,keyword:keyword,isFolder:true)==4 ||
-                        DirectoryUsageSnapshot.nameTier($0.rawName,keyword:keyword,isFolder:true)==4
+                    let exactApp = appMatches.contains {
+                        DirectoryUsageSnapshot.nameTier($0.displayName, keyword: keyword, isFolder: true) == 4 ||
+                        DirectoryUsageSnapshot.nameTier($0.rawName, keyword: keyword, isFolder: true) == 4
                     }
-                    let filesFirst=items.isEmpty && exactFolder && !exactApp
-                    if filesFirst {items.append(contentsOf:fileResults.map{.file($0)})}
-                    items.append(contentsOf:winMatches.prefix(4).map{.windowAction($0)})
-                    items.append(contentsOf:appMatches.map{.app($0)})
-                    if !filesFirst {items.append(contentsOf:fileResults.map{.file($0)})}
+                    let filesFirst = items.isEmpty && exactFolder && !exactApp
+                    if filesFirst { items.append(contentsOf: filteredFiles.map { .file($0) }) }
+                    items.append(contentsOf: winMatches.prefix(4).map { .windowAction($0) })
+                    items.append(contentsOf: appMatches.map { .app($0) })
+                    if !filesFirst { items.append(contentsOf: filteredFiles.map { .file($0) }) }
                 }
             }
         }
@@ -3245,9 +3494,20 @@ final class SpotlightSearchPanel: NSPanel,
         displayItems = items.filter { seen.insert($0.stableID).inserted }
         if displayItems.isEmpty {
             selectedIndex = -1
+        } else if displayItems[0].isDirectAction && !isNavigatingResults {
+            // 直达目录/网址置顶时始终保持默认选中第 1 条，防止异步文件索引回写抢走或清空选中态。
+            selectedIndex = 0
+            selectionLost = false
         } else if let previousID, currentMode == .apps || isNavigatingResults || selectionLost {
             selectedIndex = displayItems.firstIndex(where: { $0.stableID == previousID }) ?? -1
-            if selectedIndex < 0 { selectionLost = true }
+            if selectedIndex < 0 {
+                if displayItems[0].isDirectAction {
+                    selectedIndex = 0
+                    selectionLost = false
+                } else {
+                    selectionLost = true
+                }
+            }
         } else {
             selectedIndex = selectionLost ? -1 : 0
         }
@@ -3652,6 +3912,15 @@ final class SpotlightSearchPanel: NSPanel,
         case .windowAction(let action):
             submitWindowCommand(action)
 
+        case .directDirectory(let dir):
+            orderOut(nil)
+            onNavigateToURL?(dir.url, true)
+
+        case .directURL(let target):
+            // 仅在用户主动回车或点击时调用默认浏览器打开，输入与预览阶段绝不发起网络请求。
+            if webSearchOpener(target.url) { orderOut(nil) }
+            else { flashStatus(L("无法打开默认浏览器", "Could not open the default browser")) }
+
         case .webSearch(let target):
             // The selected row is an explicit request. Typing and previewing
             // never touch the network or another application's state.
@@ -3802,6 +4071,32 @@ final class SpotlightSearchPanel: NSPanel,
             forceKill.target = self
             menu.addItem(forceKill)
 
+        case .directDirectory:
+            let openDir = NSMenuItem(title: L("在 Finder X 中进入目录", "Open Folder in Finder X"), action: #selector(ctxActivateSelected), keyEquivalent: "")
+            openDir.target = self
+            menu.addItem(openDir)
+
+            let copyPath = NSMenuItem(title: L("复制路径 (Copy Path)", "Copy Path"), action: #selector(ctxCopyPath), keyEquivalent: "")
+            copyPath.target = self
+            menu.addItem(copyPath)
+
+            let term = NSMenuItem(title: L("在终端中打开此目录", "Open Folder in Terminal"), action: #selector(ctxOpenTerminal), keyEquivalent: "")
+            term.target = self
+            menu.addItem(term)
+
+            let finder = NSMenuItem(title: L("在访达中显示", "Reveal in Finder"), action: #selector(ctxRevealFinder), keyEquivalent: "")
+            finder.target = self
+            menu.addItem(finder)
+
+        case .directURL:
+            let openLink = NSMenuItem(title: L("在默认浏览器中打开", "Open in Default Browser"), action: #selector(ctxActivateSelected), keyEquivalent: "")
+            openLink.target = self
+            menu.addItem(openLink)
+
+            let copyLink = NSMenuItem(title: L("复制链接", "Copy URL"), action: #selector(ctxCopyPath), keyEquivalent: "")
+            copyLink.target = self
+            menu.addItem(copyLink)
+
         case .webSearch(let target):
             let open=NSMenuItem(title:L("在 \(target.provider.name) 中搜索","Search \(target.provider.name)"),
                 action:#selector(ctxActivateSelected),keyEquivalent:"")
@@ -3875,20 +4170,42 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     @objc private func ctxCopyPath() {
-        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count,
-              let file = displayItems[contextMenuIndex].fileItem else { return }
-        if let message = FileActions.copyPaths([file.url]) { flashStatus(message) }
+        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count else { return }
+        switch displayItems[contextMenuIndex] {
+        case .file(let file):
+            if let message = FileActions.copyPaths([file.url]) { flashStatus(message) }
+        case .directDirectory(let dir):
+            if let message = FileActions.copyPaths([dir.url]) { flashStatus(message) }
+        case .directURL(let target):
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(target.url.absoluteString, forType: .string)
+            flashStatus(L("已复制链接", "Copied URL"))
+        default:
+            break
+        }
     }
 
     @objc private func ctxOpenTerminal() {
-        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count,
-              let file = displayItems[contextMenuIndex].fileItem else { return }
-        FileActions.openTerminal(for: file, fallback: file.url.deletingLastPathComponent())
+        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count else { return }
+        switch displayItems[contextMenuIndex] {
+        case .file(let file):
+            FileActions.openTerminal(for: file, fallback: file.url.deletingLastPathComponent())
+        case .directDirectory(let dir):
+            FileOperations.openInTerminal(directory: dir.url)
+        default:
+            break
+        }
     }
 
     @objc private func ctxRevealFinder() {
-        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count,
-              let file = displayItems[contextMenuIndex].fileItem else { return }
-        FileActions.revealInFinder([file.url])
+        guard contextMenuIndex >= 0 && contextMenuIndex < displayItems.count else { return }
+        switch displayItems[contextMenuIndex] {
+        case .file(let file):
+            FileActions.revealInFinder([file.url])
+        case .directDirectory(let dir):
+            FileActions.revealInFinder([dir.url])
+        default:
+            break
+        }
     }
 }

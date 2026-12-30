@@ -74,7 +74,7 @@ private final class TransferScrollView: GlassScrollView {
 }
 
 @MainActor
-final class TransferWindowController: NSWindowController {
+final class TransferWindowController: NSWindowController, NSWindowDelegate {
     static let shared = TransferWindowController()
     // Passive reminders can check this without instantiating the transfer panel.
     private(set) static var hasActiveTransfers = false
@@ -106,6 +106,7 @@ final class TransferWindowController: NSWindowController {
         let hudActivityID = UUID().uuidString
         private let publishesProgressHUD: Bool
         fileprivate var onLayoutChange: (() -> Void)?
+        fileprivate var onCancelRequested: (() -> Void)?
         private var lastMeasuredDetailHeight: CGFloat?
         private var lastHUDUpdateTime: CFAbsoluteTime = 0
         private var hudDetail = L("等待开始…", "Queued…")
@@ -170,6 +171,7 @@ final class TransferWindowController: NSWindowController {
             cancel.isEnabled = false
             detail.stringValue = L("正在取消…", "Cancelling…")
             updateLayoutIfHeightChanged()
+            onCancelRequested?()
             NotificationCenter.default.post(name: TransferWindowController.activityDidChange, object: self)
             restoreProgressHUD()
         }
@@ -307,6 +309,8 @@ final class TransferWindowController: NSWindowController {
     private let auraView = SemanticAuraView()
     private var rows: [Row] = []
     private var batchOutcome = TransferBatchOutcome()
+    private var pendingConflicts: [(conflict: FileConflict, row: Row, gate: ConflictDecisionGate)] = []
+    private var activeConflict: (row: Row, alert: NSAlert, gate: ConflictDecisionGate)?
 
     init() {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 270),
@@ -318,6 +322,7 @@ final class TransferWindowController: NSWindowController {
         panel.isReleasedWhenClosed = false
         panel.center()
         super.init(window: panel)
+        panel.delegate = self
 
         let root = NSView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -381,6 +386,10 @@ final class TransferWindowController: NSWindowController {
         list.insertArrangedSubview(row, at: 0)
         row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
         row.onLayoutChange = { [weak self] in self?.layoutRows() }
+        row.onCancelRequested = { [weak self, weak row] in
+            guard let self, let row else { return }
+            self.cancelConflicts(for: row)
+        }
         layoutRows()
     }
 
@@ -484,20 +493,40 @@ final class TransferWindowController: NSWindowController {
     }
 
     nonisolated func resolve(_ conflict: FileConflict, for row: Row) -> FileConflictChoice {
-        let response = DispatchSemaphore(value: 0)
-        let decision = ConflictResponse()
+        let gate = ConflictDecisionGate()
         DispatchQueue.main.async {
-            self.present(conflict, for: row) {
-                decision.choice = $0
-                response.signal()
-            }
+            self.enqueueConflict(conflict, for: row, gate: gate)
         }
-        response.wait()
-        return decision.choice
+        return gate.wait()
     }
 
-    private final class ConflictResponse: @unchecked Sendable {
-        var choice = FileConflictChoice.cancel
+    /// 线程安全的一次性防重信号门，保证每个阻塞工作线程的信号量恰好被唤醒一次，防止取消/关窗时挂起。
+    private final class ConflictDecisionGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private let semaphore = DispatchSemaphore(value: 0)
+        private var resolved = false
+        private var choice: FileConflictChoice = .cancel
+
+        func resolve(_ value: FileConflictChoice) {
+            lock.lock()
+            let shouldSignal = !resolved
+            if shouldSignal {
+                resolved = true
+                choice = value
+            }
+            lock.unlock()
+            if shouldSignal {
+                semaphore.signal()
+            }
+        }
+
+        func wait() -> FileConflictChoice {
+            semaphore.wait()
+            lock.lock()
+            let value = choice
+            lock.unlock()
+            return value
+        }
     }
 
     static func conflictAlert(_ conflict: FileConflict) -> NSAlert {
@@ -517,30 +546,106 @@ final class TransferWindowController: NSWindowController {
         return alert
     }
 
-    private func present(_ conflict: FileConflict, for row: Row, answer: @escaping (FileConflictChoice) -> Void) {
-        guard !row.control.isCancelled, let window else {
-            answer(.cancel)
+    private func enqueueConflict(_ conflict: FileConflict, for row: Row, gate: ConflictDecisionGate) {
+        if row.control.isCancelled || window == nil {
+            gate.resolve(.cancel)
             return
         }
         if let choice = row.conflictChoice {
-            answer(choice)
+            gate.resolve(choice)
             return
         }
+        // 多任务并发冲突时统一串行排队展示，避免同时弹出多个 Sheet 造成回调遗失或死锁。
+        pendingConflicts.append((conflict: conflict, row: row, gate: gate))
+        presentNextConflictIfNeeded()
+    }
 
-        let alert = Self.conflictAlert(conflict)
-        window.makeKeyAndOrderFront(nil)
-        row.waitingForConflict = true
-        alert.beginSheetModal(for: window) { response in
-            row.waitingForConflict = false
-            let choice: FileConflictChoice
-            switch response {
-            case .alertFirstButtonReturn: choice = .keepBoth
-            case .alertSecondButtonReturn: choice = .replace
-            case .alertThirdButtonReturn: choice = .skip
-            default: choice = .cancel
+    private func presentNextConflictIfNeeded() {
+        guard activeConflict == nil else { return }
+        while !pendingConflicts.isEmpty {
+            let next = pendingConflicts.removeFirst()
+            if next.row.control.isCancelled {
+                next.gate.resolve(.cancel)
+                continue
             }
-            if alert.suppressionButton?.state == .on, choice != .cancel { row.conflictChoice = choice }
-            answer(choice)
+            if let choice = next.row.conflictChoice {
+                next.gate.resolve(choice)
+                continue
+            }
+            guard let window else {
+                next.gate.resolve(.cancel)
+                continue
+            }
+            let alert = Self.conflictAlert(next.conflict)
+            window.makeKeyAndOrderFront(nil)
+            next.row.waitingForConflict = true
+            activeConflict = (row: next.row, alert: alert, gate: next.gate)
+            alert.beginSheetModal(for: window) { [weak self] response in
+                guard let self else {
+                    next.gate.resolve(.cancel)
+                    return
+                }
+                next.row.waitingForConflict = false
+                let choice: FileConflictChoice
+                if next.row.control.isCancelled {
+                    choice = .cancel
+                } else {
+                    switch response {
+                    case .alertFirstButtonReturn: choice = .keepBoth
+                    case .alertSecondButtonReturn: choice = .replace
+                    case .alertThirdButtonReturn: choice = .skip
+                    default: choice = .cancel
+                    }
+                    if alert.suppressionButton?.state == .on, choice != .cancel {
+                        next.row.conflictChoice = choice
+                    }
+                }
+                if self.activeConflict?.gate === next.gate {
+                    self.activeConflict = nil
+                }
+                next.gate.resolve(choice)
+                self.presentNextConflictIfNeeded()
+            }
+            return
+        }
+    }
+
+    private func cancelConflicts(for row: Row) {
+        // 先清理排队中属于该任务的冲突并立即唤醒工作线程。
+        let remaining = pendingConflicts.filter { item in
+            if item.row === row {
+                item.gate.resolve(.cancel)
+                return false
+            }
+            return true
+        }
+        pendingConflicts = remaining
+        // 若该任务正持有当前活跃 Sheet，主动结束 Sheet 并释放信号量。
+        if let active = activeConflict, active.row === row {
+            active.row.waitingForConflict = false
+            activeConflict = nil
+            if let window, window.attachedSheet === active.alert.window {
+                window.endSheet(active.alert.window, returnCode: .cancel)
+            }
+            active.gate.resolve(.cancel)
+            presentNextConflictIfNeeded()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // 传输窗关闭时关闭活跃冲突 Sheet 并释放所有排队信号量，防止后台线程挂起阻塞 Cmd+Q 退出。
+        let queued = pendingConflicts
+        pendingConflicts.removeAll()
+        for item in queued {
+            item.gate.resolve(.cancel)
+        }
+        if let active = activeConflict {
+            active.row.waitingForConflict = false
+            activeConflict = nil
+            if let window, window.attachedSheet === active.alert.window {
+                window.endSheet(active.alert.window, returnCode: .cancel)
+            }
+            active.gate.resolve(.cancel)
         }
     }
 }

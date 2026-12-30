@@ -110,12 +110,24 @@ private final class ClipboardHeaderColorCache {
 
 // MARK: - Horizontal Wheel ScrollView (converts vertical trackpad/mouse wheel to horizontal scroll)
 
+/// 弱引用转发代理，避免 CADisplayLink 强持有滚动视图导致潜在引用环。
+@MainActor
+private final class ClipboardWheelDisplayLinkProxy: NSObject {
+    weak var owner: ClipboardHorizontalScrollView?
+    init(owner: ClipboardHorizontalScrollView) { self.owner = owner }
+    @available(macOS 14.0, *)
+    @objc func step(_ link: CADisplayLink) {
+        if let owner { owner.stepSmoothScroll() } else { link.invalidate() }
+    }
+}
+
 private final class ClipboardHorizontalScrollView: GlassScrollView {
     var onWheelScrollActivity: (() -> Void)?
 
     private var wheelTargetX: CGFloat = 0
     private var wheelAnimTimer: Timer?
     private var wheelDisplayLink: AnyObject?
+    private var wheelDisplayLinkProxy: ClipboardWheelDisplayLinkProxy?
     private var wheelAnimationActive: Bool { wheelAnimTimer != nil || wheelDisplayLink != nil }
     private var lastAnimTimestamp: CFTimeInterval = 0
     private var rubberBandOverscroll: CGFloat = 0
@@ -140,6 +152,7 @@ private final class ClipboardHorizontalScrollView: GlassScrollView {
             link.invalidate()
         }
         wheelDisplayLink = nil
+        wheelDisplayLinkProxy = nil
     }
 
     /// Unified 120Hz frame-rate-independent horizontal smooth scroll shared by mouse wheel and keyboard navigation.
@@ -264,22 +277,26 @@ private final class ClipboardHorizontalScrollView: GlassScrollView {
         guard !wheelAnimationActive else { return }
         lastAnimTimestamp = CACurrentMediaTime()
         if #available(macOS 14.0, *), let screen = window?.screen {
-            let link = displayLink(target: self, selector: #selector(stepDisplayLink(_:)))
+            let proxy = ClipboardWheelDisplayLinkProxy(owner: self)
+            let link = displayLink(target: proxy, selector: #selector(ClipboardWheelDisplayLinkProxy.step(_:)))
             let maximum = Float(max(1, screen.maximumFramesPerSecond))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
+            wheelDisplayLinkProxy = proxy
             wheelDisplayLink = link
             link.add(to: .main, forMode: .common)
         } else {
-            let timer = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(stepSmoothScroll), userInfo: nil, repeats: true)
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+                Task { @MainActor [weak self] in
+                    guard let self else { t.invalidate(); return }
+                    self.stepSmoothScroll()
+                }
+            }
             RunLoop.main.add(timer, forMode: .common)
             wheelAnimTimer = timer
         }
     }
 
-    @available(macOS 14.0, *)
-    @objc private func stepDisplayLink(_ link: CADisplayLink) { stepSmoothScroll() }
-
-    @objc private func stepSmoothScroll() {
+    @objc fileprivate func stepSmoothScroll() {
         let clip = contentView
         let currentOrigin = clip.bounds.origin
         let maxX = max(0, (documentView?.bounds.width ?? 0) - clip.bounds.width)
@@ -1261,7 +1278,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private static let cardHeight: CGFloat = 236
     private static let pageSize: Int = 80
     private static let pageLookaheadCards = 16
-    private static let drawerOpenDuration: CFTimeInterval = 0.24
+    private static let drawerOpenDuration: CFTimeInterval = 0.14
 
     private var panel: ClipboardDrawerWindow?
     private var glassBackdrop: GlassSurfaceView?
@@ -1316,8 +1333,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private var pendingReloadAfterTitleEdit = false
     private var isEditingTitle: Bool { editingTitleEventID != nil }
     private var isScrollingCards = false
-    private var wheelScrollIdleTimer: Timer?
-    private var lastWheelScrollActivityTime: CFTimeInterval = 0
+    private var wheelScrollIdleWork: DispatchWorkItem?
     private var reloadGeneration: Int = 0
     private var reloadTask: Task<Void, Never>?
     private var isReplacingQuery = false
@@ -1360,7 +1376,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     deinit {
-        wheelScrollIdleTimer?.invalidate()
+        wheelScrollIdleWork?.cancel()
         reloadTask?.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
@@ -1611,30 +1627,24 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             completion?()
             return
         }
-        // Do not let hit-testing against the destination activate a card under a moving
-        // drawer. First pointer gesture settles an opening transition and is consumed.
-        if let host = panel.contentView {
+        // 开启动画收紧至 140ms easeOutExpo 且不再挂载吞点击的护盾，确保用户呼出后首击目标卡片一次即生效。
+        // 仅在关闭退场阶段保留短时输入护盾，防止退场途中误触将消失的卡片。
+        if !open, let host = panel.contentView {
             let shield = MotionTransitionShieldView(frame: host.bounds)
             shield.autoresizingMask = [.width, .height]
             host.addSubview(shield, positioned: .above, relativeTo: contentContainer)
             transitionShield = shield
-            if open {
-                shield.onInterrupt = { [weak self] in self?.settleOpeningTransition() }
-            }
         }
-        // A full-width drawer needs a short, bounded geometry transition. The
-        // old spring's settling tail kept the hit-test shield installed long
-        // after the cards were visible; a second card entrance compounded it.
         let position = CABasicAnimation(keyPath: "transform.translation.y")
         position.fromValue = fromY
         position.toValue = toY
         position.duration = open ? Self.drawerOpenDuration : 0.15
-        position.timingFunction = open ? FinderMotion.Timing.easeOut : FinderMotion.Timing.easeIn
+        position.timingFunction = open ? FinderMotion.Timing.easeOutExpo : FinderMotion.Timing.exitAccelerate
         let opacity = CABasicAnimation(keyPath: "opacity")
         opacity.fromValue = fromOpacity
         opacity.toValue = toOpacity
         opacity.duration = position.duration
-        opacity.timingFunction = open ? FinderMotion.Timing.easeOut : FinderMotion.Timing.easeIn
+        opacity.timingFunction = open ? FinderMotion.Timing.easeOutExpo : FinderMotion.Timing.exitAccelerate
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in
             Task { @MainActor in
@@ -1672,7 +1682,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             backing: .buffered,
             defer: false
         )
-        win.level = .floating
+        win.level = FinderOverlayLevel.clipboardDrawer
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = true
@@ -2074,26 +2084,23 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     }
 
     private func noteWheelScrollActivity() {
-        lastWheelScrollActivityTime = CACurrentMediaTime()
         setCardsScrolling(true)
-        if wheelScrollIdleTimer == nil {
-            let timer = Timer(timeInterval: 0.05, target: self, selector: #selector(checkWheelScrollIdle), userInfo: nil, repeats: true)
-            timer.tolerance = 0.02
-            RunLoop.main.add(timer, forMode: .common)
-            wheelScrollIdleTimer = timer
+        // 使用一次性防抖任务代替 20Hz 轮询定时器，在滚轮停止 140ms 后恢复卡片交互。
+        wheelScrollIdleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.wheelScrollIdleWork = nil
+                self.setCardsScrolling(false)
+            }
         }
-    }
-
-    @objc private func checkWheelScrollIdle() {
-        if CACurrentMediaTime() - lastWheelScrollActivityTime >= 0.14 {
-            stopWheelScrollIdleTimer()
-            setCardsScrolling(false)
-        }
+        wheelScrollIdleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
     }
 
     private func stopWheelScrollIdleTimer() {
-        wheelScrollIdleTimer?.invalidate()
-        wheelScrollIdleTimer = nil
+        wheelScrollIdleWork?.cancel()
+        wheelScrollIdleWork = nil
     }
 
     private func setCardsScrolling(_ scrolling: Bool) {
@@ -2624,8 +2631,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
         if flags == .command && chars == "p" {
             if let first = selectedItems().first {
-                _ = database.togglePin(eventID: first.eventID)
-                reloadItems(selectFirst: false)
+                database.togglePinAsync(eventID: first.eventID) { [weak self] _ in
+                    self?.reloadItems(selectFirst: false)
+                }
             }
             return true
         }
@@ -2680,10 +2688,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
     private func deleteSelectedItems() {
         let targets = selectedItems()
         guard !targets.isEmpty else { return }
-        for item in targets {
-            database.deleteEvent(eventID: item.eventID)
+        database.deleteEventsAsync(eventIDs: targets.map(\.eventID)) { [weak self] in
+            self?.reloadItems(selectFirst: true)
         }
-        reloadItems(selectFirst: true)
     }
 
     private func buildContextMenu(for item: ClipboardItem) -> NSMenu {
@@ -2817,11 +2824,12 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
     private func commitCustomTitle(for eventID: String, title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        database.updateCustomTitle(eventID: eventID, title: trimmed)
         if !searchQuery.isEmpty {
             pendingReloadAfterTitleEdit = true
+            database.updateCustomTitleAsync(eventID: eventID, title: trimmed)
             return
         }
+        // 主线程先乐观更新卡片显示，再异步落盘避免阻塞交互。
         if let idx = items.firstIndex(where: { $0.eventID == eventID }) {
             items[idx].customTitle = trimmed
             let ip = IndexPath(item: idx, section: 0)
@@ -2829,18 +2837,21 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 cell.configure(with: items[idx], index: idx, quickModifier: AppSettings.shared.clipboardQuickPasteModifier)
             }
         }
+        database.updateCustomTitleAsync(eventID: eventID, title: trimmed)
     }
 
     @objc private func ctxTogglePin(_ sender: NSMenuItem) {
         guard let item = sender.representedObject as? ClipboardItem else { return }
-        _ = database.togglePin(eventID: item.eventID)
-        reloadItems(selectFirst: false)
+        database.togglePinAsync(eventID: item.eventID) { [weak self] _ in
+            self?.reloadItems(selectFirst: false)
+        }
     }
 
     @objc private func ctxDelete(_ sender: NSMenuItem) {
         guard let item = sender.representedObject as? ClipboardItem else { return }
-        database.deleteEvent(eventID: item.eventID)
-        reloadItems(selectFirst: true)
+        database.deleteEventsAsync(eventIDs: [item.eventID]) { [weak self] in
+            self?.reloadItems(selectFirst: true)
+        }
     }
 
     // MARK: - Header Controls
@@ -3008,8 +3019,9 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         }
         cell.onTogglePin = { [weak self] in
             guard let self, self.targetVisible, !self.isReplacingQuery else { return }
-            _ = self.database.togglePin(eventID: item.eventID)
-            self.reloadItems(selectFirst: false)
+            self.database.togglePinAsync(eventID: item.eventID) { [weak self] _ in
+                self?.reloadItems(selectFirst: false)
+            }
         }
         cell.onPastePlain = { [weak self] in
             if item.kind == .file || item.kind == .image {

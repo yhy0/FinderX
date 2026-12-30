@@ -1,29 +1,31 @@
 import AppKit
 import ApplicationServices
 
-@MainActor
 enum FinderMenuTarget {
     static let bundleID = "com.apple.finder"
 
-    struct Context {
+    struct Context: @unchecked Sendable {
         let directory: URL?
         let items: [URL]
         let window: AXUIElement?
     }
 
     private static let fileViews: Set<String> = ["IconView", "ListView", "ColumnView", "GalleryView"]
-    private static let system: AXUIElement = {
+    /// 后台 EventTap 线程与主线程均可安全复用的系统级 AX 句柄（超时收紧至 0.12s，防阻塞 EventTap 触发系统超时）。
+    private nonisolated(unsafe) static let system: AXUIElement = {
         let el = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(el, 0.25)
+        AXUIElementSetMessagingTimeout(el, 0.12)
         return el
     }()
+    @MainActor
     private static let finderFolder = NSAppleScript(source: """
         with timeout of 1 second
             tell application id "com.apple.finder" to return POSIX path of (target of front Finder window as alias)
         end timeout
         """)
 
-    static func read(at point: CGPoint, canReadFinderWindow: Bool) -> Context? {
+    /// 供独立后台 EventTap 线程调用的极轻命中判定：非 Finder 目标在首步 AX 命中即立即返回 nil。
+    nonisolated static func read(at point: CGPoint, canReadFinderWindow: Bool) -> Context? {
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
               let hit, processID(hit).flatMap({ NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }) == bundleID
@@ -86,6 +88,7 @@ enum FinderMenuTarget {
         return Context(directory: nil, items: [], window: window)
     }
 
+    @MainActor
     static func resolveDirectory(for context: Context) -> URL? {
         if let directory = context.directory { return directory }
         guard let window = context.window, isFront(window) else { return nil }
@@ -96,18 +99,18 @@ enum FinderMenuTarget {
         return isTrash(url) ? nil : url
     }
 
-    static func process(at point: CGPoint) -> pid_t? {
+    nonisolated static func process(at point: CGPoint) -> pid_t? {
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success, let hit else { return nil }
         return processID(hit)
     }
 
-    private static func isFront(_ window: AXUIElement) -> Bool {
+    private nonisolated static func isFront(_ window: AXUIElement) -> Bool {
         guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == bundleID else {
             return false
         }
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appEl, 0.25)
+        AXUIElementSetMessagingTimeout(appEl, 0.12)
         guard let focused = axElement(appEl, kAXFocusedWindowAttribute) else { return false }
         return CFEqual(focused, window)
     }

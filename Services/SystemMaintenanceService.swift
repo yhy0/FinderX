@@ -1113,12 +1113,10 @@ enum SystemMaintenanceService {
     }
 
     private static func runAdminShell(_ command: String) -> (success: Bool, message: String) {
-        let escaped = command
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escaped)\" with administrator privileges"
-        // Do not impose an artificial kill timer while waiting for interactive password input.
-        let r = runProcess("/usr/bin/osascript", arguments: ["-e", script], timeoutSec: nil)
+        // 通过 argv 参数向 osascript 传递命令，避免拼入 AppleScript 字符串引发转义或换行逃逸。
+        let source = "on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run"
+        // 等待用户交互输入管理员密码期间不设置人为超时强杀。
+        let r = runProcess("/usr/bin/osascript", arguments: ["-e", source, "--", command], timeoutSec: nil)
         if r.succeeded {
             return (true, r.output)
         }
