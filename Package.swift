@@ -21,6 +21,7 @@ let package = Package(
                 "build_app.sh",
                 "DEVELOPMENT.md",
                 "README.md",
+                "README_CN.md",
                 "SECURITY.md",
                 "LICENSE",
                 "CArchive",
