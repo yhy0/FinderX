@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#070a10" />
+<title>Native macOS Clipboard Manager with OCR, Images, Files &amp; Colors (⌘⇧V) — Finder X</title>
+<meta name="description" content="Open-source macOS clipboard manager built into Finder X. Press ⌘⇧V for local SQLite clipboard history with text, images, Apple Vision OCR search, files, HEX colors, and pinned favorites. Free Paste &amp; Maccy alternative." />
+<meta name="robots" content="index, follow" />
+<link rel="canonical" href="https://finderx.fireline.fun/clipboard-manager" />
+<link rel="icon" href="/assets/finderx-icon.png" />
+
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content="Finder X" />
+<meta property="og:title" content="Native macOS Clipboard Manager with OCR, Images, Files &amp; Colors (⌘⇧V) — Finder X" />
+<meta property="og:description" content="Open-source macOS clipboard manager built into Finder X. Press ⌘⇧V for local SQLite clipboard history with text, images, Apple Vision OCR search, files, HEX colors, and pinned favorites. Free Paste &amp; Maccy alternative." />
+<meta property="og:url" content="https://finderx.fireline.fun/clipboard-manager" />
+<meta property="og:image" content="https://finderx.fireline.fun/assets/preview-clipboard.jpg" />
+<meta property="og:image:alt" content="Finder X macOS clipboard history drawer showing text, image with OCR, file, and color cards" />
+<meta property="og:locale" content="en_US" />
+<meta property="og:locale:alternate" content="zh_CN" />
+
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:site" content="@yhy_00" />
+<meta name="twitter:creator" content="@yhy_00" />
+<meta name="twitter:title" content="Native macOS Clipboard Manager with OCR, Images, Files &amp; Colors (⌘⇧V) — Finder X" />
+<meta name="twitter:description" content="Open-source macOS clipboard manager built into Finder X. Press ⌘⇧V for local SQLite clipboard history with text, images, Apple Vision OCR search, files, HEX colors, and pinned favorites. Free Paste &amp; Maccy alternative." />
+<meta name="twitter:image" content="https://finderx.fireline.fun/assets/preview-clipboard.jpg" />
+<meta name="twitter:image:alt" content="Finder X macOS clipboard history drawer showing text, image with OCR, file, and color cards" />
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "Finder X",
+          "item": "https://finderx.fireline.fun/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "Clipboard Manager",
+          "item": "https://finderx.fireline.fun/clipboard-manager"
+        }
+      ]
+    },
+    {
+      "@type": "SoftwareApplication",
+      "name": "Finder X",
+      "softwareVersion": "0.7.3",
+      "applicationCategory": "UtilitiesApplication",
+      "operatingSystem": "macOS 13.0+",
+      "url": "https://finderx.fireline.fun/clipboard-manager",
+      "downloadUrl": "https://github.com/yhy0/FinderX/releases/latest",
+      "codeRepository": "https://github.com/yhy0/FinderX",
+      "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+      "image": "https://finderx.fireline.fun/assets/preview-clipboard.jpg",
+      "description": "Open-source macOS clipboard manager built into Finder X. Press ⌘⇧V for local SQLite clipboard history with text, images, Apple Vision OCR search, files, HEX colors, and pinned favorites. Free Paste & Maccy alternative.",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "author": {
+        "@type": "Person",
+        "name": "yhy0",
+        "url": "https://github.com/yhy0"
+      }
+    },
+    {
+      "@type": "FAQPage",
+      "url": "https://finderx.fireline.fun/clipboard-manager#faq",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "How does Finder X compare to Paste or Maccy?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Like Paste, Finder X offers rich visual cards for text, images, files, and colors — but without a paid subscription. Unlike minimal menu-bar-only tools, it adds on-device Apple Vision OCR search inside copied screenshots and integrates directly with your file workspace."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does Finder X upload my clipboard history to the cloud?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. All clipboard entries are stored strictly locally on your Mac in SQLite, and OCR runs 100% on-device using Apple Vision. Nothing leaves your machine."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does it record passwords from 1Password or Keychain?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Finder X respects concealed/transient pasteboard markers used by password managers so copied passwords are automatically skipped."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can I disable clipboard history if I already use another tool?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Clipboard history can be toggled off completely in Finder X Settings at any time."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What shortcut opens the clipboard manager?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Press ⌘⇧V (Command + Shift + V) from any application. It works right after launching Finder X without complex setup."
+          }
+        }
+      ]
+    }
+  ]
+}
+</script>
+</head>
+<body>
+<div id="root" data-page="clipboard-manager">
+<main style="max-width:860px;margin:48px auto;padding:0 24px;font:15px/1.7 -apple-system,BlinkMacSystemFont,sans-serif;color:#1d1d1f">
+<nav aria-label="Breadcrumb"><a href="/">Finder X Home</a> / <span>Clipboard Manager</span></nav>
+<h1>Native macOS Clipboard Manager with OCR, Images, Files &amp; Colors</h1>
+<p>Press ⌘⇧V anywhere on macOS to open Finder X’s Liquid Glass clipboard drawer. Search copied text, screenshots via Apple Vision OCR, files, and HEX colors — stored 100% locally in SQLite with no subscription.</p>
+<p>
+<a href="https://github.com/yhy0/FinderX/releases/latest">Download Finder X Free (v0.7.3)</a> ·
+<a href="https://github.com/yhy0/FinderX">GitHub Source Code (GPL-3.0)</a> ·
+<a href="/">Interactive Browser Demo</a>
+</p>
+<pre>brew tap yhy0/finderx https://github.com/yhy0/FinderX
+brew install --cask yhy0/finderx/finder-x</pre>
+
+<section>
+<h2>Everything you copy, searchable in milliseconds</h2>
+<article><h3>Shortcut · ⌘⇧V — Instant visual card drawer</h3><p>Summon your clipboard history from any app with ⌘⇧V. Filter by All, Text, Images, Files, Colors, or Pinned favorites and paste back in one click or keystroke.</p></article>
+<article><h3>Apple Vision OCR — Search text inside screenshots and images</h3><p>Finder X indexes image text on-device using Apple’s Vision framework so typing any keyword finds the exact screenshot.</p></article>
+<article><h3>Rich Types — Text, rich text, images, files &amp; HEX colors</h3><p>Color values render as live swatches, copied files show paths and icons, and links keep their source app context.</p></article>
+<article><h3>Local-First Privacy — SQLite on your Mac, skips password managers</h3><p>Zero cloud sync servers and zero telemetry. History stays in a local SQLite database on your Mac and automatically skips password-manager entries.</p></article>
+<article><h3>Pinned Favorites — Keep recurring snippets one keystroke away</h3><p>Star frequent commands, email addresses, brand HEX codes, or release templates so they stay pinned at the top.</p></article>
+<article><h3>No Extra App — Open-source alternative to Paste &amp; standalone tools</h3><p>Finder X ships a full visual clipboard manager right alongside its multi-pane file workspace — free and GPL-3.0 open source.</p></article>
+</section>
+<section id="faq">
+<h2>Clipboard manager FAQ</h2>
+<h3>How does Finder X compare to Paste or Maccy?</h3><p>Like Paste, Finder X offers rich visual cards for text, images, files, and colors — but without a paid subscription. Unlike minimal menu-bar-only tools, it adds on-device Apple Vision OCR search inside copied screenshots and integrates directly with your file workspace.</p>
+<h3>Does Finder X upload my clipboard history to the cloud?</h3><p>No. All clipboard entries are stored strictly locally on your Mac in SQLite, and OCR runs 100% on-device using Apple Vision. Nothing leaves your machine.</p>
+<h3>Does it record passwords from 1Password or Keychain?</h3><p>Finder X respects concealed/transient pasteboard markers used by password managers so copied passwords are automatically skipped.</p>
+<h3>Can I disable clipboard history if I already use another tool?</h3><p>Yes. Clipboard history can be toggled off completely in Finder X Settings at any time.</p>
+<h3>What shortcut opens the clipboard manager?</h3><p>Press ⌘⇧V (Command + Shift + V) from any application. It works right after launching Finder X without complex setup.</p>
+</section>
+<footer>
+<p>Explore Finder X guides:
+<a href="/">Homepage</a> ·
+<a href="/alternatives">Finder Alternatives</a> ·
+<a href="/clipboard-manager">Clipboard Manager</a> ·
+<a href="/dual-pane-finder">Multi-Pane File Manager</a>
+</p>
+</footer>
+</main>
+</div>
+<script type="module" src="/src/landing.jsx"></script>
+</body>
+</html>

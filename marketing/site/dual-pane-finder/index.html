@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#070a10" />
+<title>Native macOS Multi-Pane File Manager (2, 3 &amp; 4 Panes, Swift + AppKit) — Finder X</title>
+<meta name="description" content="Free open-source dual-pane and multi-pane file manager for macOS 13+. 2, 3, or 4 side-by-side panes, persistent tabs, Finder-synced favorites and tags, batch rename (F2), Quick Look (Space), File Shelf (⌥⇧S), and Folder Diff &amp; Sync." />
+<meta name="robots" content="index, follow" />
+<link rel="canonical" href="https://finderx.fireline.fun/dual-pane-finder" />
+<link rel="icon" href="/assets/finderx-icon.png" />
+
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content="Finder X" />
+<meta property="og:title" content="Native macOS Multi-Pane File Manager (2, 3 &amp; 4 Panes, Swift + AppKit) — Finder X" />
+<meta property="og:description" content="Free open-source dual-pane and multi-pane file manager for macOS 13+. 2, 3, or 4 side-by-side panes, persistent tabs, Finder-synced favorites and tags, batch rename (F2), Quick Look (Space), File Shelf (⌥⇧S), and Folder Diff &amp; Sync." />
+<meta property="og:url" content="https://finderx.fireline.fun/dual-pane-finder" />
+<meta property="og:image" content="https://finderx.fireline.fun/assets/preview-workspace.jpg" />
+<meta property="og:image:alt" content="Finder X 4-pane native macOS file manager workspace with sidebar favorites and tags" />
+<meta property="og:locale" content="en_US" />
+<meta property="og:locale:alternate" content="zh_CN" />
+
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:site" content="@yhy_00" />
+<meta name="twitter:creator" content="@yhy_00" />
+<meta name="twitter:title" content="Native macOS Multi-Pane File Manager (2, 3 &amp; 4 Panes, Swift + AppKit) — Finder X" />
+<meta name="twitter:description" content="Free open-source dual-pane and multi-pane file manager for macOS 13+. 2, 3, or 4 side-by-side panes, persistent tabs, Finder-synced favorites and tags, batch rename (F2), Quick Look (Space), File Shelf (⌥⇧S), and Folder Diff &amp; Sync." />
+<meta name="twitter:image" content="https://finderx.fireline.fun/assets/preview-workspace.jpg" />
+<meta name="twitter:image:alt" content="Finder X 4-pane native macOS file manager workspace with sidebar favorites and tags" />
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "Finder X",
+          "item": "https://finderx.fireline.fun/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "Multi-Pane File Manager",
+          "item": "https://finderx.fireline.fun/dual-pane-finder"
+        }
+      ]
+    },
+    {
+      "@type": "SoftwareApplication",
+      "name": "Finder X",
+      "softwareVersion": "0.7.3",
+      "applicationCategory": "UtilitiesApplication",
+      "operatingSystem": "macOS 13.0+",
+      "url": "https://finderx.fireline.fun/dual-pane-finder",
+      "downloadUrl": "https://github.com/yhy0/FinderX/releases/latest",
+      "codeRepository": "https://github.com/yhy0/FinderX",
+      "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+      "image": "https://finderx.fireline.fun/assets/preview-workspace.jpg",
+      "description": "Free open-source dual-pane and multi-pane file manager for macOS 13+. 2, 3, or 4 side-by-side panes, persistent tabs, Finder-synced favorites and tags, batch rename (F2), Quick Look (Space), File Shelf (⌥⇧S), and Folder Diff & Sync.",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "author": {
+        "@type": "Person",
+        "name": "yhy0",
+        "url": "https://github.com/yhy0"
+      }
+    },
+    {
+      "@type": "FAQPage",
+      "url": "https://finderx.fireline.fun/dual-pane-finder#faq",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "How many panes can Finder X display at once?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Finder X supports 1, 2, 3, or 4 panes in a single window, and you can keep multiple multi-pane layouts open across workspace tabs."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does Finder X support both list view and thumbnail/grid view?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Each pane can independently switch between list view and thumbnail view, with live Quick Look previews when you press Space."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can I preview archives like ZIP, 7z, or TAR without extracting them?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Finder X integrates libarchive so you can browse, preview, create, and extract ZIP, 7z, and TAR archives directly inside your panes."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does the File Shelf delete original files when items expire?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. Expiry only clears the reference from the floating shelf — your original files on disk are never touched or deleted."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is Finder X free for both Apple Silicon and Intel Macs?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Finder X provides native builds for both Apple Silicon (M1–M4) and Intel Macs running macOS 13 Ventura or later, free and open source under GPL-3.0."
+          }
+        }
+      ]
+    }
+  ]
+}
+</script>
+</head>
+<body>
+<div id="root" data-page="dual-pane-finder">
+<main style="max-width:860px;margin:48px auto;padding:0 24px;font:15px/1.7 -apple-system,BlinkMacSystemFont,sans-serif;color:#1d1d1f">
+<nav aria-label="Breadcrumb"><a href="/">Finder X Home</a> / <span>Multi-Pane File Manager</span></nav>
+<h1>Native macOS Multi-Pane File Manager (2, 3, and 4 Panes)</h1>
+<p>Stop juggling overlapping Finder windows. Finder X gives you 2, 3, or 4 side-by-side panes in one native Swift + AppKit window — complete with persistent tabs, batch rename (F2), enhanced Quick Look (Space), File Shelf (⌥⇧S), and Folder Diff &amp; Sync.</p>
+<p>
+<a href="https://github.com/yhy0/FinderX/releases/latest">Download Finder X Free (v0.7.3)</a> ·
+<a href="https://github.com/yhy0/FinderX">GitHub Source Code (GPL-3.0)</a> ·
+<a href="/">Interactive Browser Demo</a>
+</p>
+<pre>brew tap yhy0/finderx https://github.com/yhy0/FinderX
+brew install --cask yhy0/finderx/finder-x</pre>
+
+<section>
+<h2>Built for real multi-folder workflows on macOS</h2>
+<article><h3>2 / 3 / 4 Panes — Flexible multi-pane layouts &amp; persistent workspace tabs</h3><p>Switch between 1, 2, 3, or 4 panes in one click, save distinct folder setups as pinned or color-coded workspace tabs, and drag files effortlessly across directories.</p></article>
+<article><h3>Finder Sync — Shares your Finder sidebar favorites and color tags</h3><p>Your existing macOS Finder favorites, iCloud Drive shortcuts, and file color tags appear automatically — no manual migration required.</p></article>
+<article><h3>F2 · Space — Batch Rename (F2) &amp; Enhanced Quick Look (Space)</h3><p>Rename dozens of files with find/replace, numbering, or patterns via F2. Press Space to preview Markdown, HTML, code scripts, and ZIP/7z/TAR archives without extracting.</p></article>
+<article><h3>File Shelf · ⌥⇧S — Floating cross-app staging area</h3><p>Drop files from any pane or app onto the floating File Shelf, optionally auto-collect new screenshots, then drag the whole batch into a destination folder, email, or chat.</p></article>
+<article><h3>Folder Diff &amp; Sync — Compare folders and resolve conflicts visually</h3><p>Inspect added, modified, and missing files between two folders side by side, preview conflicts before writing anything, and sync only the changes you approve.</p></article>
+<article><h3>Swift + AppKit — Native speed, Liquid Glass &amp; zero Electron bloat</h3><p>Built directly on AppKit with macOS 26+ Liquid Glass, classic vibrancy, or solid material. Multi-core streaming search (⇧⌘F) and Spotlight indexing keep large repos snappy.</p></article>
+</section>
+<section id="faq">
+<h2>Multi-pane file manager FAQ</h2>
+<h3>How many panes can Finder X display at once?</h3><p>Finder X supports 1, 2, 3, or 4 panes in a single window, and you can keep multiple multi-pane layouts open across workspace tabs.</p>
+<h3>Does Finder X support both list view and thumbnail/grid view?</h3><p>Yes. Each pane can independently switch between list view and thumbnail view, with live Quick Look previews when you press Space.</p>
+<h3>Can I preview archives like ZIP, 7z, or TAR without extracting them?</h3><p>Yes. Finder X integrates libarchive so you can browse, preview, create, and extract ZIP, 7z, and TAR archives directly inside your panes.</p>
+<h3>Does the File Shelf delete original files when items expire?</h3><p>No. Expiry only clears the reference from the floating shelf — your original files on disk are never touched or deleted.</p>
+<h3>Is Finder X free for both Apple Silicon and Intel Macs?</h3><p>Yes. Finder X provides native builds for both Apple Silicon (M1–M4) and Intel Macs running macOS 13 Ventura or later, free and open source under GPL-3.0.</p>
+</section>
+<footer>
+<p>Explore Finder X guides:
+<a href="/">Homepage</a> ·
+<a href="/alternatives">Finder Alternatives</a> ·
+<a href="/clipboard-manager">Clipboard Manager</a> ·
+<a href="/dual-pane-finder">Multi-Pane File Manager</a>
+</p>
+</footer>
+</main>
+</div>
+<script type="module" src="/src/landing.jsx"></script>
+</body>
+</html>

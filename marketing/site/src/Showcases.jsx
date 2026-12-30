@@ -2310,7 +2310,17 @@ export function DownloadChapter({
         </p>
       </div>
 
-      <footer className="site-footer centered">
+      <div className="footer-stack">
+        <nav className="footer-guides" aria-label={t('功能专题', 'Guides')}>
+          <span className="footer-guides-label">{t('专题', 'Guides')}</span>
+          <a href="/alternatives">{t('竞品对比', 'Alternatives')}</a>
+          <span className="footer-sep">·</span>
+          <a href="/clipboard-manager">{t('剪贴板历史', 'Clipboard Manager')}</a>
+          <span className="footer-sep">·</span>
+          <a href="/dual-pane-finder">{t('多分区文件管理', 'Multi-Pane Finder')}</a>
+        </nav>
+
+        <footer className="site-footer centered">
         <a href="#" className="brand">
           <img src="/assets/finderx-icon.png" alt="" />
           <span>Finder X</span>
@@ -2326,7 +2336,8 @@ export function DownloadChapter({
         </button>
         <span className="footer-sep">·</span>
         <span>GPL-3.0</span>
-      </footer>
+        </footer>
+      </div>
     </section>
   )
 }

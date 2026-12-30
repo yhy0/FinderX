@@ -61,3 +61,9 @@ Finder X runs alongside Finder and does not replace it by default. Finder remain
 - [GitHub repository](https://github.com/yhy0/FinderX)
 - [Releases](https://github.com/yhy0/FinderX/releases)
 - [README](https://github.com/yhy0/FinderX/blob/main/README.md)
+
+## Dedicated guides / 专题页
+
+- https://finderx.fireline.fun/alternatives — Comparison of Finder X against QSpace, Path Finder, ForkLift 4, Commander One, and macOS Finder (free, GPL-3.0 open-source, native Swift + AppKit).
+- https://finderx.fireline.fun/clipboard-manager — Native macOS clipboard manager (⌘⇧V) with local SQLite history, Apple Vision OCR search inside screenshots, images, files, HEX colors, and pinned favorites.
+- https://finderx.fireline.fun/dual-pane-finder — Native macOS multi-pane file manager with 2, 3, or 4 panes, persistent workspace tabs, Finder-synced favorites and tags, batch rename (F2), enhanced Quick Look (Space), File Shelf (⌥⇧S), and Folder Diff & Sync.
