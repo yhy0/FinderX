@@ -17,6 +17,8 @@ import {
 } from './Showcases.jsx'
 import { features } from './demoData.js'
 import CompareFaq from './CompareFaq.jsx'
+import StatsSection from './StatsSection.jsx'
+import { recordVisit } from './visit.js'
 import './glass-utilities.css'
 import './style.css'
 import './native-glass.css'
@@ -36,6 +38,10 @@ function App() {
   useEffect(() => {
     document.documentElement.lang = language === 'en' ? 'en' : 'zh-CN'
   }, [language])
+
+  useEffect(() => {
+    recordVisit()
+  }, [])
 
   useEffect(() => {
     document.documentElement.dataset.siteTheme = theme
@@ -326,6 +332,8 @@ function App() {
 
         {/* GEO / SEO: comparison table & FAQ */}
         <CompareFaq language={language} theme={theme} />
+
+        <StatsSection language={language} theme={theme} />
 
         {/* Chapter 6: 100vh Monumental Closing Download & Minimal Footer */}
         <DownloadChapter

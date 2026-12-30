@@ -26,6 +26,7 @@ import {
   RELEASE_URL,
   REPO_URL,
 } from './landingData.js'
+import { recordVisit } from './visit.js'
 import './glass-utilities.css'
 import './style.css'
 import './native-glass.css'
@@ -56,6 +57,10 @@ function LandingApp() {
   useEffect(() => {
     document.documentElement.lang = en ? 'en' : 'zh-CN'
   }, [en])
+
+  useEffect(() => {
+    recordVisit()
+  }, [])
 
   useEffect(() => {
     document.documentElement.dataset.siteTheme = theme

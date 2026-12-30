@@ -1733,7 +1733,8 @@ export function ChapterWayfinder({ language }) {
     { id: 'desktop', num: '05', label: t('桌面与增强', 'Desktop & More') },
     { id: 'compare', num: '06', label: t('对比', 'Compare') },
     { id: 'faq', num: '07', label: t('常见问题', 'FAQ') },
-    { id: 'download', num: '08', label: t('下载', 'Download') },
+    { id: 'stats', num: '08', label: t('数据', 'Stats') },
+    { id: 'download', num: '09', label: t('下载', 'Download') },
   ]
 
   useEffect(() => {
