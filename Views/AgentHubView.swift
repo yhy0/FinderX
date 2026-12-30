@@ -987,10 +987,22 @@ final class AgentHubView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         } else if tableView.selectedRow >= 0 {
             tableView.deselectAll(nil)
         }
-        if let (identity, offset) = oldTop, let row = identities.firstIndex(of: identity) {
+        if reload {
+            // Keep the anchored row when it survives, but clamp: if it moved toward
+            // the end (or vanished while the list shrank) an unclamped origin scrolls
+            // past the document and leaves a blank viewport.
+            tableView.layoutSubtreeIfNeeded()
+            tableScroll.layoutSubtreeIfNeeded()
             let clip = tableScroll.contentView
-            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: tableView.rect(ofRow: row).minY + offset))
-            tableScroll.reflectScrolledClipView(clip)
+            var target = clip.bounds.origin
+            if let (identity, offset) = oldTop, let row = identities.firstIndex(of: identity) {
+                target = NSPoint(x: clip.bounds.minX, y: tableView.rect(ofRow: row).minY + offset)
+            }
+            let clamped = clip.constrainBoundsRect(NSRect(origin: target, size: clip.bounds.size)).origin
+            if abs(clamped.x - clip.bounds.minX) > 0.5 || abs(clamped.y - clip.bounds.minY) > 0.5 {
+                clip.scroll(to: clamped)
+                tableScroll.reflectScrolledClipView(clip)
+            }
         }
         rebuildingSelection = false
         let nextID = index.map { identities[$0] }

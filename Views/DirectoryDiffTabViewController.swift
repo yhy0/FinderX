@@ -728,9 +728,17 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
             tableView.deselectAll(nil)
             pathFooter.setURL(nil)
         }
-        if preserveScroll {
-            scrollView.contentView.scroll(to: prevScrollOrigin)
-            scrollView.reflectScrolledClipView(scrollView.contentView)
+        // Restore the previous offset when asked; otherwise keep the current one.
+        // Either way clamp it, since a shorter filtered/rescanned list can leave the
+        // clip below the new document end and show a blank viewport.
+        tableView.layoutSubtreeIfNeeded()
+        scrollView.layoutSubtreeIfNeeded()
+        let clip = scrollView.contentView
+        let target = preserveScroll ? prevScrollOrigin : clip.bounds.origin
+        let clamped = clip.constrainBoundsRect(NSRect(origin: target, size: clip.bounds.size)).origin
+        if abs(clamped.x - clip.bounds.minX) > 0.5 || abs(clamped.y - clip.bounds.minY) > 0.5 {
+            clip.scroll(to: clamped)
+            scrollView.reflectScrolledClipView(clip)
         }
     }
 

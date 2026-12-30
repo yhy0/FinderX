@@ -142,6 +142,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     private var visiblePorts: [ListeningPortEntry] = []
     private var processesNeedsRebuild = false
     private var portsNeedsRebuild = false
+    /// A filter typed while this table was hidden must still return it to the top when shown.
+    private var processesResetScrollOnRebuild = false
+    private var portsResetScrollOnRebuild = false
     private var isFetchingPorts = false
     private var lastPortsFetchAt: Date?
     private var portsFetchTask: Task<Void, Never>?
@@ -351,15 +354,19 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         filterText = text
         switch tableMode {
         case .processes:
-            rebuildVisibleProcesses()
+            rebuildVisibleProcesses(resetScroll: true)
             portsNeedsRebuild = true
+            portsResetScrollOnRebuild = true
         case .ports:
-            rebuildVisiblePorts()
+            rebuildVisiblePorts(resetScroll: true)
             processesNeedsRebuild = true
+            processesResetScrollOnRebuild = true
         case .developerLoad:
             developerLoadView.applySearchFilter(text)
             processesNeedsRebuild = true
             portsNeedsRebuild = true
+            processesResetScrollOnRebuild = true
+            portsResetScrollOnRebuild = true
         }
     }
 
@@ -995,6 +1002,20 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
     }
     var selectedMotionFixtureRow: Int { tableMode == .ports ? portsTable.selectedRow : procTable.selectedRow }
 
+    /// Scroll-bounds fixture: the table currently shown by the process/ports mode.
+    var scrollFixtureScrollView: NSScrollView { tableMode == .ports ? portsScroll : procScroll }
+    var scrollFixtureTable: NSTableView { tableMode == .ports ? portsTable : procTable }
+
+    /// Same path as a user click on a column header, without the benchmark's later scrollRowToVisible.
+    func clickSortHeaderForScrollFixture(_ identifier: String) {
+        precondition(telemetryToken == nil)
+        let table = scrollFixtureTable
+        guard let column = table.tableColumns.first(where: { $0.identifier.rawValue == identifier }) else {
+            preconditionFailure("Unknown column \(identifier)")
+        }
+        tableView(table, didClick: column)
+    }
+
     #endif
 
     private func render(_ s: SystemTelemetrySnapshot) {
@@ -1297,8 +1318,9 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         }
     }
 
-    private func rebuildVisibleProcesses() {
+    private func rebuildVisibleProcesses(resetScroll: Bool = false) {
         processesNeedsRebuild = false
+        processesResetScrollOnRebuild = false
         var list = allProcesses
         if !filterText.isEmpty {
             list = list.filter {
@@ -1320,7 +1342,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         case .pid:
             list.sort { sortAscending ? ($0.pid < $1.pid) : ($0.pid > $1.pid) }
         }
-        applyProcessRows(list)
+        applyProcessRows(list, resetScroll: resetScroll)
         if tableMode == .processes {
             updateTableHeaderCount()
             updateProcessPathFooter()
@@ -1329,9 +1351,31 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
 
     /// Stable identities keep selection and the scroll anchor even when usage sorting changes.
     /// Updating unchanged positions only reloads the affected rows, not the entire table.
-    private func applyProcessRows(_ list: [SystemProcessUsage]) {
+    /// Keeps a restored anchor inside the scrollable range. After the row count
+    /// shrinks or the anchored row moves toward the end, an unclamped origin
+    /// scrolls past the document and leaves a blank viewport.
+    private func clampTableScroll(_ scroll: NSScrollView, to origin: NSPoint) {
+        let clip = scroll.contentView
+        let clamped = clip.constrainBoundsRect(NSRect(origin: origin, size: clip.bounds.size)).origin
+        guard abs(clamped.x - clip.bounds.minX) > 0.5 || abs(clamped.y - clip.bounds.minY) > 0.5 else { return }
+        clip.scroll(to: clamped)
+        scroll.reflectScrolledClipView(clip)
+    }
+
+    /// User-initiated sort/filter shows the new ordering from its first row.
+    private func scrollTableToTop(_ scroll: NSScrollView, table: NSTableView) {
+        table.layoutSubtreeIfNeeded()
+        scroll.layoutSubtreeIfNeeded()
+        let clip = scroll.contentView
+        clampTableScroll(scroll, to: NSPoint(x: clip.bounds.minX, y: -clip.contentInsets.top))
+    }
+
+    private func applyProcessRows(_ list: [SystemProcessUsage], resetScroll: Bool = false) {
         let previous = visibleProcesses
-        guard previous != list || procTable.numberOfRows != list.count else { return }
+        guard previous != list || procTable.numberOfRows != list.count else {
+            if resetScroll { scrollTableToTop(procScroll, table: procTable) }
+            return
+        }
         let oldIDs = previous.map(ProcessRowID.init)
         let newIDs = list.map(ProcessRowID.init)
         let anchorRow = procTable.row(at: procTable.visibleRect.origin)
@@ -1378,16 +1422,24 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             selectedProcessID = nil
             procTable.deselectAll(nil)
         }
-        if let anchorID, let idx = newIDs.firstIndex(of: anchorID) {
+        if resetScroll {
+            scrollTableToTop(procScroll, table: procTable)
+        } else {
+            // Background refresh keeps the anchored row, but never past either end.
+            procTable.layoutSubtreeIfNeeded()
+            procScroll.layoutSubtreeIfNeeded()
             let clip = procScroll.contentView
-            let y = procTable.rect(ofRow: idx).minY + anchorOffset
-            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
-            procScroll.reflectScrolledClipView(clip)
+            var y = clip.bounds.minY
+            if let anchorID, let idx = newIDs.firstIndex(of: anchorID) {
+                y = procTable.rect(ofRow: idx).minY + anchorOffset
+            }
+            clampTableScroll(procScroll, to: NSPoint(x: clip.bounds.minX, y: y))
         }
     }
 
-    private func rebuildVisiblePorts() {
+    private func rebuildVisiblePorts(resetScroll: Bool = false) {
         portsNeedsRebuild = false
+        portsResetScrollOnRebuild = false
         var list = allPorts
         if !filterText.isEmpty {
             list = list.filter {
@@ -1422,16 +1474,19 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         case .pid:
             list.sort { $0.pid == $1.pid ? tie($0, $1) : (ascending ? $0.pid < $1.pid : $0.pid > $1.pid) }
         }
-        applyPortRows(list)
+        applyPortRows(list, resetScroll: resetScroll)
         if tableMode == .ports {
             updateTableHeaderCount()
             updateProcessPathFooter()
         }
     }
 
-    private func applyPortRows(_ list: [ListeningPortEntry]) {
+    private func applyPortRows(_ list: [ListeningPortEntry], resetScroll: Bool = false) {
         let previous = visiblePorts
-        guard previous != list || portsTable.numberOfRows != list.count else { return }
+        guard previous != list || portsTable.numberOfRows != list.count else {
+            if resetScroll { scrollTableToTop(portsScroll, table: portsTable) }
+            return
+        }
         let oldIDs = previous.map(PortRowID.init)
         let newIDs = list.map(PortRowID.init)
         let anchorRow = portsTable.rows(in: portsScroll.contentView.bounds).location
@@ -1455,10 +1510,18 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
             selectedPortID = nil
             if portsTable.selectedRow >= 0 { portsTable.deselectAll(nil) }
         }
-        if let anchor, let idx = newIDs.firstIndex(of: anchor) {
+        if resetScroll {
+            scrollTableToTop(portsScroll, table: portsTable)
+        } else {
+            // Background refresh keeps the anchored row, but never past either end.
+            portsTable.layoutSubtreeIfNeeded()
+            portsScroll.layoutSubtreeIfNeeded()
             let clip = portsScroll.contentView
-            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: portsTable.rect(ofRow: idx).minY + offset))
-            portsScroll.reflectScrolledClipView(clip)
+            var y = clip.bounds.minY
+            if let anchor, let idx = newIDs.firstIndex(of: anchor) {
+                y = portsTable.rect(ofRow: idx).minY + offset
+            }
+            clampTableScroll(portsScroll, to: NSPoint(x: clip.bounds.minX, y: y))
         }
     }
 
@@ -1605,11 +1668,11 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         if isProcesses {
             stopPortsPolling(cancelInFlight: true)
             if processesNeedsRebuild {
-                rebuildVisibleProcesses()
+                rebuildVisibleProcesses(resetScroll: processesResetScrollOnRebuild)
             }
         } else if mode == .ports {
             if portsNeedsRebuild {
-                rebuildVisiblePorts()
+                rebuildVisiblePorts(resetScroll: portsResetScrollOnRebuild)
             }
             if telemetryToken != nil {
                 let isStale = allPorts.isEmpty || (lastPortsFetchAt.map { Date().timeIntervalSince($0) >= 3.0 } ?? true)
@@ -1940,7 +2003,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
                 portSortAscending = true
             }
             updatePortSortHeaderTitles()
-            rebuildVisiblePorts()
+            rebuildVisiblePorts(resetScroll: true)
             return
         }
 
@@ -1961,7 +2024,7 @@ final class SystemStatusDashboardView: NSView, NSTableViewDataSource, NSTableVie
         AppStorage.processSortColumnRaw = sortColumn.rawValue
         AppStorage.processSortAscending = sortAscending
         updateSortHeaderTitles()
-        rebuildVisibleProcesses()
+        rebuildVisibleProcesses(resetScroll: true)
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
