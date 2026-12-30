@@ -1,138 +1,70 @@
 # Finder X
 
-[English](README.md) | **简体中文** | [官网交互体验](https://finderx.fireline.fun/)
+[English](README.md) | **简体中文** | [Interactive Website](https://finderx.fireline.fun/)
 
-> 当前版本：**v0.7.3** · [GPL-3.0 开源](LICENSE) · macOS 13+ · [微信 / 支付宝赞赏](#支持-finder-x)  / [![`☕ Support on Ko-fi`](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/yhy00)
->
-> 纯原生 macOS 多分区文件管理器、系统状态与空间清理、AI Agent 管理、剪贴板历史及桌面小组件工具（Swift + AppKit + QuickLookUI + SQLite3 + libarchive + IOKit），支持液态玻璃 / 毛玻璃材质与深浅色主题切换。
+**免费开源的 macOS 原生多分区文件管理器，集成常用效率工具。使用 Swift + AppKit 开发，不依赖 Electron。**
 
-## 安装与使用
+[![Version v0.7.3](https://img.shields.io/badge/version-v0.7.3-blue.svg)](https://github.com/yhy0/FinderX/releases/latest) [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-green.svg)](LICENSE) ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-lightgrey.svg) [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B.svg)](https://ko-fi.com/yhy00)
 
-**下载安装包（推荐）**
+![Finder X 多分区工作区预览](Resources/Preview.png)
 
-前往 [GitHub Releases](https://github.com/yhy0/FinderX/releases/latest) 下载最新版 DMG 或 ZIP（Apple Silicon / Intel，macOS 13+），将 `Finder X.app` 放入「应用程序」。
+## 核心功能
 
-**Homebrew 安装**
+- **多分区工作区**：支持 2、3、4 分区和持久化标签页，与访达同步收藏和标签，支持批量重命名（`F2`）及增强 Quick Look（`Space`）。
+- **剪贴板历史（`⌘⇧V`）**：搜索文本、图片（含 OCR 文字识别）、文件和色值，可收藏常用内容。
+- **文件暂存架（`⌥⇧S`）与增强聚焦（`⌥ Space`）**：跨应用暂存文件，搜索整台 Mac，执行快捷命令。
+- **空间分析与垃圾清理**：查找大文件、清理缓存，彻底卸载应用及残留文件。
+- **目录对比与同步**：对比文件夹和文件，预览冲突并同步更改。
+- **系统状态监控**：查看 CPU、内存、磁盘、网络、电池和进程，检测硬盘健康状况并控制风扇。
+- **液态玻璃界面**：自适应深色和浅色模式，也支持毛玻璃和纯色外观。
+
+<p align="center">
+  <img src="Resources/Preview-Clipboard.jpg" width="32%" alt="剪贴板历史" />
+  <img src="Resources/Preview-JunkCleaner.jpg" width="32%" alt="垃圾清理" />
+  <img src="Resources/Preview-SystemStatus.jpg" width="32%" alt="系统状态" />
+</p>
+
+<details>
+<summary>更多功能</summary>
+
+- 创建、解压和预览 ZIP、7z、TAR 压缩包，按 `⌘K` 连接服务器。
+- 访达右键菜单、灵动岛、自定义 Dock、窗口管理和桌面小组件。
+- 管理 Claude Code、Codex、Cursor、Gemini 等 AI 智能体的配置、Skills 和 MCP 设置。
+- 详见 [Spatial Dock](docs/SPATIAL_DOCK.md)、[聚焦索引](docs/SPOTLIGHT_INDEX_LAB.md)和[访达定位兼容性](docs/FINDER_REVEAL_COMPATIBILITY.md)文档。
+
+</details>
+
+## 安装
+
+从 [GitHub Releases](https://github.com/yhy0/FinderX/releases/latest) 下载 DMG 或 ZIP（支持 Apple Silicon / Intel，macOS 13+），将 `Finder X.app` 放入「应用程序」。也可以使用 Homebrew 安装：
 
 ```bash
 brew tap yhy0/finderx https://github.com/yhy0/FinderX
 brew install --cask yhy0/finderx/finder-x
 ```
 
-如果 Homebrew 提示 Tap 不受信任（Homebrew 7+），先执行 `brew trust --cask yhy0/finderx/finder-x`，再安装。
+- 首次启动如被 macOS 拦截，请前往**系统设置 → 隐私与安全性**，选择**仍要打开**。
+- 如果 Homebrew 7+ 提示 Tap 不受信任，请先执行 `brew trust --cask yhy0/finderx/finder-x`，再重新安装。
 
-更新（先正常退出 Finder X）：
+<details>
+<summary>使用 Homebrew 更新或卸载</summary>
+
+更新前请先正常退出 Finder X：
 
 ```bash
 brew update
 brew upgrade --cask yhy0/finderx/finder-x
 ```
 
-卸载：
+卸载（如果启用了[访达定位兼容性](docs/FINDER_REVEAL_COMPATIBILITY.md)，请先关闭该功能）：
 
 ```bash
 brew uninstall --cask yhy0/finderx/finder-x
 ```
 
-首次启动如被 macOS 拦截，可前往「系统设置 → 隐私与安全性」选择「仍要打开」。如果仍无法启动，确认安装包来自官方 Release 后可执行 `xattr -dr com.apple.quarantine "/Applications/Finder X.app"`。
+</details>
 
-**快速上手**
-
-- 打开 Finder X 即可使用多分区文件管理、空间分析、剪贴板抽屉（`⌘⇧V`）与增强聚焦（`⌥ Space`）。
-- 访达右键、Dock、窗口管理及键鼠热力图等增强功能，可按需在设置中授予系统权限。
-- 按 `⌥⇧S` 或拖动文件至屏幕边缘可呼出暂存架；悬停顶部灵动岛展开音乐、传输与会议微控。
-
-![Finder X 多分区工作区预览](Resources/Preview.png)
-
-## 核心功能
-
-### 1. 多工作区与多标签页文件管理
-- **二 / 三 / 四分区工作区 & 独立目录标签页**：支持创建与复制多个工作区标签页，支持标签颜色标记、固定标签、**双击原地重命名**，并自动持久化标签页会话、排序方式与浏览模式。
-- **原生风格侧边栏与流畅交互**：内置最近使用、个人收藏（与访达同步）、位置（iCloud、Google Drive、卷容量条、外接盘、隔空投送、废纸篓）及与访达双向互通的彩色标签；支持列表 / 缩略图双视图、双击空白处返回上级与跨标签共享缓存的目录大小计算。
-- **高效文件操作**：跨分区进度传输、`⌘Z` 撤销移动/重命名、批量重命名 (`F2`)、右侧媒体元数据检查器，以及支持 Spotlight 索引与多核流式检索的**聚焦搜索 (`⇧⌘F`)** 与空格快速预览（内置代码高亮、HTML 与 Markdown QuickLook 扩展）。
-
-### 2. 系统状态监控、硬盘健康与智能风扇控温
-
-![Finder X 系统状态与硬件监控预览](Resources/Preview-SystemStatus.jpg)
-
-- **全维度硬件遥测**：实时监控每核 CPU、GPU、内存压力与 Swap、磁盘实时读写、网络速率、电池健康/循环次数与整机功耗，以及可排序筛选的完整进程列表。
-- **开发负载视图**：复用现有进程采样，近似分组 Spotlight、编译与语言索引、AI Agent、WindowServer、同步、备份、容器等 CPU/RSS；标注采样覆盖与未识别项，不增加后台采样、不将系统负载误归因给特定项目。
-- **原生 NVMe S.M.A.R.T. 硬盘健康**：直接通过 IOKit / NVMeSMARTLib 读取内置 SSD 剩余寿命、备用块、温度与累计读写量，无需第三方工具。
-- **智能风扇控温**：支持「系统自动 / 智能控温 / 强力降温」三档切换并自动记住选择；智能控温采用 **76°C 起转 / 68°C 停转施密特回差 + 非对称 EMA 平滑 + 14 秒起转 / 7 秒降温防抖（≥95°C 紧急保护）**，日常轻中载保持系统原生静音，高负载平顺介入、退载干脆回落。
-
-### 3. 空间分析、垃圾清理、彻底卸载与启动项管理
-
-![Finder X 一站式垃圾清理与清理趋势预览](Resources/Preview-JunkCleaner.jpg)
-
-- **多核流式空间分析**：Treemap 可视化与扫描中秒级下钻，支持目录排行、大文件、旧下载、旧安装包及开发构建产物候选（含内容预览与活跃项目保护）。
-- **一站式垃圾清理与清理趋势统计**：统一扫描系统与应用缓存、浏览器缓存、日志、开发工具与 AI 缓存，以及项目构建产物（`node_modules`、`target`、`.build`、`DerivedData` 等 Purge 候选），默认仅勾选安全清理项并支持右键加入白名单；自动记录每次清理体积与时间，在默认视图展示累计释放趋势折线图与里程碑文案。
-- **应用彻底卸载 & 已删应用残留**：扫描应用本体及 `~/Library`、`~/.xxx`、`~/.config` 关联项（工作区删除 `.app` 时自动引导彻底卸载）；反向扫描已删应用残留，内置系统与开发工具保护。
-- **系统启动项与后台服务管理**：统一列出用户/系统级 `LaunchAgents`、`LaunchDaemons` 与应用内嵌 `LoginItems`，解析实际可执行程序路径与触发机制，实时关联运行 PID/内存并高亮标记失效僵尸启动项，支持一键启用/停用、空格预览 `.plist` 原文与残留清理；同时支持 Finder X 自身登录静默自启。
-
-### 4. AI Agent 统一管理中心
-- **多 Agent 按需流式管理**：支持 **Claude Code / Codex / Cursor / Gemini / Antigravity** 五大生态，按需扫描不驻留全量日志。
-- **对话与用户输入**：流式提取历史用户输入并支持一键导出为 Markdown (`.md`)。
-- **Skills / 指令文件 / MCP / Artifacts 统一归集**：支持在线预览与编辑 `CLAUDE.md` / `GEMINI.md` / `AGENTS.md`，一键将 Skills、指令文件与 MCP 配置归集并软链到 `~/.agents` 同步至各 Agent，并支持浏览与清理 Agent Artifacts。
-
-### 5. 原生剪贴板历史抽屉（默认开启，可随时关闭）
-
-![Finder X 剪贴板历史抽屉预览](Resources/Preview-Clipboard.jpg)
-
-- **底部液态玻璃抽屉 (`⌘⇧V`)**：基于原生 SQLite3 本地去重存储，支持文本、富文本、图片（含 Vision OCR 全文搜索）、文件与色值自动识别；剪贴板图片也可直接 `⌘V` 粘贴到任意工作区目录保存为 PNG。
-- **高效筛选与快捷粘贴**：支持按类型、来源应用、关键词/OCR 实时检索，支持星标收藏、抽屉固定、空格键快速预览以及修饰键 + `1–9` 极速粘贴；自动跳过密码管理器敏感内容，可在「设置 → 粘贴板」中随时关闭监听。
-
-### 6. 归档引擎、访达右键集成、十二生肖彩墨桌宠与桌面小组件
-
-![Finder X 十二生肖彩墨灵兽（实际程序化渲染）](docs/images/ink-zodiac-light.png)
-
-[深色背景](docs/images/ink-zodiac-dark.png) · [墨滴演出关键帧](docs/images/ink-stage-proof.png) · [设计与性能说明](docs/INK_SPIRIT_DESIGN.md)
-
-![Finder X 像素键鼠热力图与输入统计预览](Resources/Preview-InputHeatmap.jpg)
-
-- **多格式归档与钥匙串密码本**：基于 `libarchive` 支持 ZIP、7z、TAR 等格式压缩/解压与内容预览，支持登录钥匙串密码本自动尝试解密。
-- **访达与桌面集成**：内置 `FinderSync` 原生右键扩展（无需辅助功能权限）与可选整套接管访达右键菜单（按 `⌘` 临时呼出原生菜单）。
-- **十二生肖彩墨桌宠与键鼠输入热力图**：青瓷、朱砂、古金等专属设色与独立姿态、墨滴玻璃演出、桌宠世界及屏保；保留纸雕和影戏画风。搭配全局键盘/鼠标统计与像素热力图（仅统计按键与点击频次，不记录明文输入）。
-- **桌面小组件（可选）**：贴壁纸液态玻璃系统状态卡片、**AI 额度与效率小组件**（支持 Claude Code、OpenAI Codex、Antigravity、Cursor、Gemini CLI、OpenRouter 用量监控）以及可折叠桌面文件收纳盒（一键按类型整理并支持撤销）。
-
-### 7. 文件暂存架：跨应用悬浮中转站
-- **拖入与呼出**：文件可拖入工具栏角标或悬浮暂存架；支持拖住文件轻晃、拖至实际屏幕外边缘／刘海区域、`⌥⇧S` 或点击角标呼出；单次拖拽仅唤出一次，小幅快速横向摆动也能识别。空架先出现轻量液态落点，松手接收文件后自适应展开，跨应用悬浮。
-- **自动捕获**：新截图（系统截图目录与剪贴板 / 第三方截图）及任意应用内复制的本地文件，会自动以液滴弧线飞入暂存架并去重。
-- **自动收束与展开**：约 3 秒空闲自动收束成带数量与到期时间的液态玻璃胶囊，所有条目固定时显示固定状态；悬停即展开。正在拖拽、操作与预览时不打断。
-- **生命周期与固定**：默认 5 分钟自动清理未固定条目（可配置时长或永不清理），支持暂停 / 重置倒计时与逐条图钉固定，清除临时条目保留固定项；**到期只清空暂存架，不删除磁盘上的原文件**。自动收集的剪贴板位图可能保存为应用专用图像副本，未引用且超过 24 小时的受管副本在随后启动时清理。
-- **完整拖出**：按住「拖出全部」一次性拖入邮件、聊天等任意应用；另支持多选、空格预览、右键单独打开 / 复制路径、复制全部与清空。
-
-### 8. 增强聚焦、命令面板与快捷启动
-- **一个入口，搜遍整台 Mac（`⌥ Space` 默认，保留系统 `⌘ Space`）**：可自定义全局快捷键；支持 Spotlight 索引与多核流式磁盘搜索，按文件名或内容查找文件，右侧液态玻璃面板实时预览，独立文件搜索 / 进程端口 / 窗口管理等分类。
-- **快捷启动**：应用网格视图支持四向键选择、跨行自动滚动、回车启动、`⌘↩` 定位应用；有搜索词时上下键进入结果导航，并保留文本编辑与输入法组合。支持终端（`⌘T`）与编辑器（`⌘E`）等常用目标。
-- **即时计算与开发工具**：内置安全算式求值、单位换算、时间戳双向转换、进制转换与本地密码生成，结果实时显示，无需回车。
-- **进程、端口与窗口**：输入 `port 8080`、`kill chrome` 等即可列出监听端口 / 进程并回车结束（`⌥↩` 强制终止），也能直接搜索并执行窗口分屏动作。
-
-### 9. 增强 Quick Look 预览
-- **代码与文档**：单个受支持的 UTF-8 源文件在只读面板内语法高亮；Markdown 离线排版（表格、本地图片、高亮代码块）；HTML 默认安全网页预览并可切换源码（禁用页面脚本与远程内容）。
-- **结构化数据**：JSONL 大文件流式解码、分页加载（200 条 / 页），不卡顿；支持在文件列表、暂存架、剪贴板、聚焦搜索与压缩包内条目中按空格快速预览。
-- **连续浏览**：`←` / `→` 在相邻文件间无缝切换预览，配合方向键与回车形成纯键盘流。
-
-### 10. 目录 / 文件对比与增量同步
-- **目录级 Diff**：左右目录树并排对比，实时显示仅左侧 / 仅右侧 / 较新 / 内容不同 / 一致，支持名称或路径过滤、`SHA-256` 内容校验、忽略 `.git` / `node_modules`、包含隐藏文件与实时统计。
-- **四种同步策略**：左 → 右增量更新、右 → 左增量更新、镜像同步、双向合并（保留较新）；执行前先预览待复制 / 覆盖 / 移入废纸篓 / 跳过的冲突项，同步过程可随时停止。
-- **文件级并排 / Git 风格 Diff**：任意差异项可下钻到文件逐行对比，旧 / 新版本并排高亮，支持逐处跳转、仅显示差异块、左 → 右 / 右 → 左覆盖确认；二进制文件显示大小与 SHA-256 差异。
-
-### 11. 液态玻璃、灵动岛 HUD 与窗口管理
-- **三重玻璃材质**：macOS 26+ 原生液态玻璃（`NSGlassEffectView`）、经典毛玻璃（`NSVisualEffectView`）与实色可切换，全窗口通透度实时可调，自动适配系统深浅色。
-- **灵动岛与系统 HUD**：顶部悬浮胶囊实时呈现风扇切档、文件撤销 / 重做 / 复制、隐藏文件切换等反馈；事件驱动（零轮询、不抢焦点、不调用辅助功能）呈现系统音量、亮度 16 段刻度和 Apple Music / Spotify 正在播放。
-- **窗口管理**：原生替代 Magnet / Rectangle，13 种动作（左 / 右 / 上 / 下半屏、四角四分屏、居中、最大化、上下屏移动、与 Finder X 左右并排），全部支持点击自由录制全局快捷键，也支持从命令面板触发。
-
-### 12. 顺手到离不开的系统增强
-- **按应用自动切换输入法**：仅监听前台应用切换并调用系统原生 TIS 接口，为终端 / VS Code / Cursor 等指定 ABC、为微信 / QQ / 飞书等指定中文输入法；切换时按设置显示不抢焦点的位置气泡，不需要辅助功能或按键监控权限。
-- **Dock 再次点击收起 / 还原**：以标准 Accessibility 最小化属性触发系统原生窗口最小化，并仅恢复本服务成功收起的确切窗口；不强制 Stage Manager 隐藏、不隐藏 Finder 桌面。可选隐藏回退、排除应用列表与默认关闭的 Dock 悬停窗口标题列表（仅 AX，无录屏、无截图、不接管快捷键）。
-- **空间感知 Dock 与实时活动** 按当前桌面和屏幕组织窗口。切换桌面时，玻璃底座随图标数量平滑伸缩，固定项目和播放器连续移动。保留文件夹叠放、悬停放大和右键操作。在「设置 → Dock 与窗口 → 常驻组件」中，可从正在播放、文件传输、文件暂存架、Agent 应用、日历和系统压力中选择最多两项。常驻项在各屏幕的普通桌面保留，自动活动跟随操作屏幕。右键可调整固定与隐藏，拖动组件左侧图标可排序。
-- **Dock 播放器** 固定「正在播放」后，空间足够时直接显示歌名、歌手和播放键，悬停展开上一首和下一首。QQ 音乐通过已有的辅助功能权限读取原生播放控制栏和菜单，结合进程音频输出状态更新。播放器提供封面或可靠时间信息时才显示封面或进度。详见 [Spatial Dock](docs/SPATIAL_DOCK.md)。
-- **开发者索引优化（默认启用发现）**：识别打开的开发项目及用户固定根目录中的开发缓存（node_modules、Cargo target、Python __pycache__/虚拟环境、Maven/Gradle 构建产物），使用有界扫描与事件合并自动刷新，不深入依赖、其他隐藏目录、符号链接、整盘及网络挂载。按需识别 Go、pip/uv、npm/pnpm、Cargo、Gradle、Maven、Xcode 等共享缓存，Docker/OrbStack/Colima/Lima 数据仅查看；独立自定义候选列表支持隐藏目录，按需检查 Spotlight 命中数；前台发现新候选时合并通过已有灵动岛提示，跨启动去重、不抢占传输；通过系统搜索隐私批量拖入候选目录，保留源码可查；不自动写入私有系统配置、不删除或改名文件。实测方法与结果：[Spotlight Index Lab](docs/SPOTLIGHT_INDEX_LAB.md)。
-- **文件对话框伴随面板**：原生打开 / 保存面板旁输入或粘贴路径直达（支持 `~`），并从个人收藏、当前打开的工作区目录、最近路径与暂存架快速跳转。
-- **访达定位兼容性**：默认保留 macOS 原生「在访达中显示」。在「设置 → 访达集成」可开启自动兼容定位：根据应用签名保守识别非沙盒普通应用，仅为无既有定位偏好的应用写入独立关联；沙盒、未知、系统应用保留原生全局处理器。不轮询、不注入、不改权限；部分应用在启用或关闭后需重新启动。关闭时只撤销 Finder X 自己的关联，卸载前请先关闭，不影响默认打开文件夹关联。详见 [兼容性实测](docs/FINDER_REVEAL_COMPATIBILITY.md)。
-- **更多原生细节**：`⌘K` 连接服务器（SMB / AFP / NFS / FTP / WebDAV）、`⌘⇧H` 全局隐藏文件、安全输入锁警告、文件撤销历史、文件 / 文件夹对比与媒体轻处理右键直达、默认终端 / 编辑器快捷启动、`服务 → 在 Finder X 中打开`。
-
-## 从源码编译与运行
+## 从源码编译
 
 ```bash
 chmod +x build_app.sh
@@ -140,36 +72,25 @@ chmod +x build_app.sh
 open "Finder X.app"
 ```
 
-> 提示：如需本地重编译后保留 macOS 系统权限（辅助功能、输入监控、完全磁盘访问、自动化），可在「钥匙串访问 → 证书助理 → 创建证书」中创建任意名称的自签「代码签名」证书（如 `FinderX Local Dev` 或个人名称）。`build_app.sh` 会自动检测并优先使用本机自签证书，也支持手动指定：`SIGNING_IDENTITY="你的证书名" ./build_app.sh`。
+编译要求、代码签名和测试说明见[开发指南](DEVELOPMENT.md)。
 
-参见 [开发指南](DEVELOPMENT.md) 了解 macOS 兼容性、原生组件和归档验证。
+## 安全与隐私
+
+Finder X 在本地运行，无广告、无分析遥测；系统权限仅按需申请。如需私密报告安全漏洞，请参阅[安全策略](SECURITY.md)。
 
 ## 支持 Finder X
 
-**Good software. Good coffee.**
-
-Finder X 免费、开源（GPL-3.0），本地运行、无广告、无订阅。如果它让你的每一台 Mac 都更好用了一点，欢迎请开发者喝杯咖啡或奶茶：
-
-- **International (Ko-fi / PayPal)**：[☕ Buy me a coffee on Ko-fi](https://ko-fi.com/yhy00)
-- **中国大陆（微信 / 支付宝扫码赞赏）**：
+Finder X 免费使用，无广告、无订阅。如果它对你有帮助，欢迎[☕ 在 Ko-fi 请我喝杯咖啡](https://ko-fi.com/yhy00)，或扫描下方二维码。
 
 <table>
   <tr>
-    <td align="center">
-      <img src="Resources/Support/wechat_sponsor.jpg" width="200" alt="微信赞赏码" /><br />
-      <sub><b>微信赞赏</b></sub>
-    </td>
-    <td align="center">
-      <img src="Resources/Support/alipay_sponsor.jpg" width="200" alt="支付宝赞赏码" /><br />
-      <sub><b>支付宝赞赏</b></sub>
-    </td>
+    <td align="center"><img src="Resources/Support/wechat_sponsor.jpg" width="200" alt="微信赞赏码" /><br /><sub><b>微信赞赏码</b></sub></td>
+    <td align="center"><img src="Resources/Support/alipay_sponsor.jpg" width="200" alt="支付宝赞赏码" /><br /><sub><b>支付宝赞赏码</b></sub></td>
   </tr>
 </table>
 
-> 赞助完全自愿，不影响任何功能使用。Independent software, supported by people like you.
+赞助完全自愿，不影响任何功能使用。
 
-## 开源协议与版权说明
+## 开源协议
 
-- 本项目源码自变更日起采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源（v0.6.9 及此前已发布版本沿用发布时的 MIT 协议）。
-- **名称与图标保留权利**：「Finder X」名称、应用图标（`Resources/AppIcon.png`）及品牌标识保留所有权利，不包含在代码开源授权范围内；未经许可不得直接使用「Finder X」名称或原图标重新打包分发或上架应用商店。
-- 如需商业闭源授权或企业定制合作，请联系开发者获取独立授权。
+当前版本采用 [GPL-3.0](LICENSE) 协议；v0.6.9 及此前已发布版本沿用 MIT 协议。**Finder X** 名称、应用图标和品牌标识不包含在代码开源授权范围内，重新打包或分发时使用需获得许可。如需商业闭源授权或企业定制合作，请联系开发者。
