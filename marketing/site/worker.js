@@ -445,6 +445,36 @@ async function handleVisit(request, env) {
   return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
 }
 
+
+const ASSET_TYPES = {
+  html: "text/html; charset=utf-8",
+  js: "text/javascript; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  svg: "image/svg+xml",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  ico: "image/x-icon",
+  txt: "text/plain; charset=utf-8",
+  xml: "application/xml; charset=utf-8",
+  woff2: "font/woff2",
+  woff: "font/woff",
+  map: "application/json; charset=utf-8",
+};
+
+function withAssetType(response, pathname) {
+  if (response.headers.get("content-type")) return response;
+  const clean = pathname.split("?")[0];
+  const ext = clean.includes(".") ? clean.slice(clean.lastIndexOf(".") + 1).toLowerCase() : "";
+  const type = ASSET_TYPES[ext] || (clean.endsWith("/") || ext === "" ? "text/html; charset=utf-8" : "");
+  if (!type) return response;
+  const headers = new Headers(response.headers);
+  headers.set("content-type", type);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -469,9 +499,9 @@ export default {
     if (CLEAN_PAGES.has(url.pathname)) {
       const assetUrl = new URL(url.toString());
       assetUrl.pathname = url.pathname + "/";
-      return env.ASSETS.fetch(new Request(assetUrl.toString(), request));
+      return withAssetType(await env.ASSETS.fetch(new Request(assetUrl.toString(), request)), assetUrl.pathname);
     }
 
-    return env.ASSETS.fetch(request);
+    return withAssetType(await env.ASSETS.fetch(request), url.pathname);
   },
 };
