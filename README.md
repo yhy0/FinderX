@@ -22,7 +22,7 @@
 
 ![Finder X clipboard history drawer](Resources/Preview-Clipboard.jpg)
 
-<details>
+<details open>
 <summary>More screenshots: Junk Cleaner & System Status</summary>
 
 **Space Analyzer & Junk Cleaner**
@@ -35,7 +35,7 @@
 
 </details>
 
-<details>
+<details open>
 <summary>More features</summary>
 
 - Create, extract, and preview ZIP, 7z, and TAR archives; connect to servers with `⌘K`.
@@ -57,7 +57,7 @@ brew install --cask yhy0/finderx/finder-x
 - If macOS blocks the app on first launch, go to **System Settings → Privacy & Security** and choose **Open Anyway**.
 - If Homebrew 7+ reports an untrusted tap, run `brew trust --cask yhy0/finderx/finder-x` and install again.
 
-<details>
+<details open>
 <summary>Update or uninstall with Homebrew</summary>
 
 Quit Finder X before updating:

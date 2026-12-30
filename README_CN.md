@@ -22,7 +22,7 @@
 
 ![Finder X 剪贴板历史抽屉](Resources/Preview-Clipboard.jpg)
 
-<details>
+<details open>
 <summary>更多截图：空间清理与系统状态监控</summary>
 
 **空间分析与垃圾清理**
@@ -35,7 +35,7 @@
 
 </details>
 
-<details>
+<details open>
 <summary>更多功能</summary>
 
 - 创建、解压和预览 ZIP、7z、TAR 压缩包，按 `⌘K` 连接服务器。
@@ -57,7 +57,7 @@ brew install --cask yhy0/finderx/finder-x
 - 首次启动如被 macOS 拦截，请前往**系统设置 → 隐私与安全性**，选择**仍要打开**。
 - 如果 Homebrew 7+ 提示 Tap 不受信任，请先执行 `brew trust --cask yhy0/finderx/finder-x`，再重新安装。
 
-<details>
+<details open>
 <summary>使用 Homebrew 更新或卸载</summary>
 
 更新前请先正常退出 Finder X：
