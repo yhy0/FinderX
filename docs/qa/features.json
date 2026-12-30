@@ -5699,31 +5699,25 @@
           "status": "partial",
           "evidence": [
             {
-              "test": "PresenceTests.testCorroboratedWaterBreakUsesSelectedDelayAfterBothAdaptiveSoftGaps",
+              "test": "PresenceTests.testWideHysteresisBlocksEdgeJitterReplayFrom0937And0028Logs",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceTests.testWeakGapSingleDeviceDepartureUsesSelectedGuard",
+              "test": "PresenceTests.testDualDevicePureLossLocksReliablyReplayFrom1211Log",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceTests.testEMASmoothingAndAsymmetricDwell",
+              "test": "PresenceTests.testProtectionNormalizationAndAdaptiveLossClamp",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceSessionLockTests.testForgottenDeviceDoesNotBlockEitherRuleOrShortenDepartureProtection",
-              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
-              "layer": "U",
-              "execution": "default"
-            },
-            {
-              "test": "PresenceSessionLockTests.testBothNewlyEnrolledPeersPreserveAcceleratedJointLossSafeguards",
+              "test": "PresenceSessionLockTests.testNormalHumanUnlockDisarmsAndPartialDevicePresenceStillArmsSession",
               "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
               "layer": "U",
               "execution": "default"
@@ -5736,32 +5730,26 @@
           "status": "partial",
           "evidence": [
             {
-              "test": "PresenceTests.testObservedWaterBreakDualSilenceAndOneWeakPacketRemainsLossProtection",
+              "test": "PresenceTests.testIndependentSecondBucketsRejectBurstWeakPackets",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceTests.testWeakGapRejectsFalseLockScenarios",
+              "test": "PresenceTests.testEliminatesFourHourOscillationStormReplayFrom1940Log",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceTests.testSignalLossTimeoutIsUncertainBeforeLongLossConfirmation",
-              "file": "Tests/RegressionTests/PresenceTests.swift",
+              "test": "PresenceDiscoveryIdentityTests.testAnonymousAndSyntheticNamesDoNotBecomeIdentities",
+              "file": "Tests/RegressionTests/PresenceDiscoveryIdentityTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceSessionLockTests.testSingleArmedPeerLossKeepsLongProtectionAndScannerOutageResets",
-              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
-              "layer": "U",
-              "execution": "default"
-            },
-            {
-              "test": "PresenceSessionLockTests.testScreenLockAndConfigurationChangeCanNeverEnrollStaleDevices",
-              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "test": "PresenceDiscoveryIdentityTests.testDuplicateNamesAreAmbiguousBeforeTruncationAndCannotBind",
+              "file": "Tests/RegressionTests/PresenceDiscoveryIdentityTests.swift",
               "layer": "U",
               "execution": "default"
             }
@@ -5773,49 +5761,25 @@
           "status": "partial",
           "evidence": [
             {
-              "test": "PresenceTests.testCorroboratedFreshExtremeReceiptRestartsSelectedGuard",
+              "test": "PresenceTests.testPhysicalIdleFloor15sAndActivityVetoReplayFrom1849Log",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceTests.testPolicyRequiresExplicitCorroborationToAuthorizeUnknownState",
+              "test": "PresenceTests.testAnyModeNearDeviceVetoesDepartureAndStrongPacketCancelsAway",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceTests.testCorroboratedWaterBreakDoesNotRelaxOrdinaryLossAndActivitySafety",
+              "test": "PresenceTests.testManualLockGuardAndApproachWakeCooldown",
               "file": "Tests/RegressionTests/PresenceTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceTests.testPolicyEngineLockWakeManualGuardAndCooldown",
-              "file": "Tests/RegressionTests/PresenceTests.swift",
-              "layer": "U",
-              "execution": "default"
-            },
-            {
-              "test": "PresenceSessionLockTests.testAuthorizedVisitorUnlockWithoutDevicesNeverRelocksSameDeparture",
-              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
-              "layer": "U",
-              "execution": "default"
-            },
-            {
-              "test": "PresenceSessionLockTests.testHIDCancellationConsumesOldWitnessAndRearmsRemainingPeer",
-              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
-              "layer": "U",
-              "execution": "default"
-            },
-            {
-              "test": "PresenceSessionLockTests.testUnlockCannotReuseStaleNearOrArmFromOneRepeatedPacket",
-              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
-              "layer": "U",
-              "execution": "default"
-            },
-            {
-              "test": "PresenceSessionLockTests.testNewlyReturnedPeerVetoesAnyModeImmediatelyBeforeEnrollment",
+              "test": "PresenceSessionLockTests.testPhysicalInputCancelsSuspiciousQuickUnlockRelockReplayFrom1837Log",
               "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
               "layer": "U",
               "execution": "default"
@@ -5828,25 +5792,25 @@
           "status": "partial",
           "evidence": [
             {
-              "test": "PresenceTests.testMatchTrustedDeviceSurvivesUUIDRotationViaMAC",
-              "file": "Tests/RegressionTests/PresenceTests.swift",
+              "test": "PresenceDiscoveryIdentityTests.testSystemGAPNameWinsOverAdvertisementAliasAndSurvivesAnonymousSamples",
+              "file": "Tests/RegressionTests/PresenceDiscoveryIdentityTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceSessionLockTests.testLoggedUnlockWithOnePeerAwayRearmsFromFreshNearOnly",
-              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "test": "PresenceDiscoveryIdentityTests.testAnonymousAppleBeaconsNeverCrowdOutNamedCandidates",
+              "file": "Tests/RegressionTests/PresenceDiscoveryIdentityTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceSessionLockTests.testSparseWearableRearmsOnlyOnSecondFreshReceiptWithinAdaptiveCadence",
-              "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
+              "test": "PresenceDiscoveryIdentityTests.testExistingBindingCannotRebindAndSameNameCannotChangeUUID",
+              "file": "Tests/RegressionTests/PresenceDiscoveryIdentityTests.swift",
               "layer": "U",
               "execution": "default"
             },
             {
-              "test": "PresenceSessionLockTests.testSessionAuthorizationUsesScopedStateButWakeUsesPhysicalState",
+              "test": "PresenceSessionLockTests.testSuspiciousQuickUnlockTriggersSingleSafetyRelockReplayFrom1211Log",
               "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
               "layer": "U",
               "execution": "default"
@@ -5865,7 +5829,7 @@
               "execution": "default"
             },
             {
-              "test": "PresenceSessionLockTests.testNativePresenceStatusExplainsPausedAndPartialSessionWithoutContradiction",
+              "test": "PresenceSessionLockTests.testNativePresenceSettingsDisplaysSimplifiedStatusAndQuickUnlockHint",
               "file": "Tests/RegressionTests/PresenceSessionLockTests.swift",
               "layer": "N",
               "execution": "default"
