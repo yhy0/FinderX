@@ -145,7 +145,7 @@ enum RaycastScrypt {
             }
         }
 
-        block.withUnsafeMutableBytes { raw in
+        block.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
             for i in 0..<wordsPerBlock {
                 let w = x[i]
                 raw[i * 4] = UInt8(w & 0xff)
