@@ -1,6 +1,6 @@
 # Finder X
 
-[English](README.md) | **简体中文** | [Interactive Website](https://finderx.fireline.fun/)
+[English](README.md) | **简体中文** | [官网交互体验](https://finderx.fireline.fun/)
 
 **免费开源的 macOS 原生多分区文件管理器，集成常用效率工具。使用 Swift + AppKit 开发，不依赖 Electron。**
 
@@ -18,11 +18,22 @@
 - **系统状态监控**：查看 CPU、内存、磁盘、网络、电池和进程，检测硬盘健康状况并控制风扇。
 - **液态玻璃界面**：自适应深色和浅色模式，也支持毛玻璃和纯色外观。
 
-<p align="center">
-  <img src="Resources/Preview-Clipboard.jpg" width="32%" alt="剪贴板历史" />
-  <img src="Resources/Preview-JunkCleaner.jpg" width="32%" alt="垃圾清理" />
-  <img src="Resources/Preview-SystemStatus.jpg" width="32%" alt="系统状态" />
-</p>
+**剪贴板历史（`⌘⇧V`）**
+
+![Finder X 剪贴板历史抽屉](Resources/Preview-Clipboard.jpg)
+
+<details>
+<summary>更多截图：空间清理与系统状态监控</summary>
+
+**空间分析与垃圾清理**
+
+![Finder X 垃圾清理](Resources/Preview-JunkCleaner.jpg)
+
+**系统状态与硬件监控**
+
+![Finder X 系统状态监控](Resources/Preview-SystemStatus.jpg)
+
+</details>
 
 <details>
 <summary>更多功能</summary>

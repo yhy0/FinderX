@@ -18,11 +18,22 @@
 - **System Telemetry**: Monitor CPU, memory, disk, network, battery, and processes, with drive health checks and fan control.
 - **Liquid Glass UI**: Adapts to light and dark mode, with frosted glass and solid color options.
 
-<p align="center">
-  <img src="Resources/Preview-Clipboard.jpg" width="32%" alt="Clipboard history" />
-  <img src="Resources/Preview-JunkCleaner.jpg" width="32%" alt="Junk cleaner" />
-  <img src="Resources/Preview-SystemStatus.jpg" width="32%" alt="System status" />
-</p>
+**Clipboard History (`⌘⇧V`)**
+
+![Finder X clipboard history drawer](Resources/Preview-Clipboard.jpg)
+
+<details>
+<summary>More screenshots: Junk Cleaner & System Status</summary>
+
+**Space Analyzer & Junk Cleaner**
+
+![Finder X junk cleaner](Resources/Preview-JunkCleaner.jpg)
+
+**System Telemetry & Hardware Monitor**
+
+![Finder X system status monitor](Resources/Preview-SystemStatus.jpg)
+
+</details>
 
 <details>
 <summary>More features</summary>
