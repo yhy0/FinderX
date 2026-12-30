@@ -165,7 +165,7 @@ function App() {
         <div className="header-right" role="toolbar" aria-label={t('顶部功能栏', 'Header actions')}>
           <button
             type="button"
-            className="header-pill header-sponsor"
+            className="header-pill header-coffee"
             onClick={() => setSponsorOpen(true)}
             title={t('请开发者喝杯咖啡', 'Support Finder X')}
           >

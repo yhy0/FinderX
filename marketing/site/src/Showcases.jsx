@@ -2063,7 +2063,7 @@ export function DownloadChapter({
         <span className="footer-sep">·</span>
         <a href={release} target="_blank" rel="noreferrer">{t('发行版', 'Releases')}</a>
         <span className="footer-sep">·</span>
-        <button type="button" className="footer-sponsor-link" onClick={onOpenSponsor}>
+        <button type="button" className="footer-coffee-link" onClick={onOpenSponsor}>
           <Heart size={12} />
           <span>{t('赞助支持', 'Sponsor')}</span>
         </button>
@@ -2116,55 +2116,55 @@ export function SponsorModal({ open, onClose, language, theme = 'dark' }) {
 
   const kofiCard = (
     <a
-      className="sponsor-kofi-card"
+      className="coffee-kofi-card"
       href="https://ko-fi.com/yhy00"
       target="_blank"
       rel="noreferrer"
     >
-      <span className="sponsor-kofi-icon" aria-hidden="true">
+      <span className="coffee-kofi-icon" aria-hidden="true">
         <Coffee size={18} />
       </span>
-      <span className="sponsor-kofi-copy">
+      <span className="coffee-kofi-copy">
         <strong>{t('Buy me a coffee on Ko-fi', 'Support on Ko-fi')}</strong>
         <small>{t('国际渠道 · 支持 PayPal 与信用卡', 'International · PayPal & Credit Card')}</small>
       </span>
-      <span className="sponsor-kofi-arrow">
+      <span className="coffee-kofi-arrow">
         <ArrowUpRight size={15} />
       </span>
     </a>
   )
 
   const qrGrid = (
-    <div className="sponsor-qr-grid">
+    <div className="coffee-qr-grid">
       <button
         type="button"
-        className={`sponsor-qr-card wechat ${zoomed === 'wechat' ? 'zoomed' : ''}`}
+        className={`coffee-qr-card wechat ${zoomed === 'wechat' ? 'zoomed' : ''}`}
         onClick={() => setZoomed((z) => (z === 'wechat' ? null : 'wechat'))}
         aria-label={t('微信赞赏码，点击可放大', 'WeChat Pay QR code, click to zoom')}
       >
-        <div className="sponsor-qr-head">
-          <i className="sponsor-dot wechat" />
+        <div className="coffee-qr-head">
+          <i className="coffee-dot wechat" />
           <strong>{t('微信赞赏', 'WeChat Pay')}</strong>
           <span>{zoomed === 'wechat' ? t('点击还原', 'Reset') : t('扫码支持', 'Scan QR')}</span>
         </div>
-        <div className="sponsor-qr-frame">
-          <img src="/assets/wechat_sponsor.jpg" alt={t('微信赞赏码', 'WeChat Pay QR')} />
+        <div className="coffee-qr-frame">
+          <img src="/assets/wechat_qr.jpg" alt={t('微信赞赏码', 'WeChat Pay QR')} />
         </div>
       </button>
 
       <button
         type="button"
-        className={`sponsor-qr-card alipay ${zoomed === 'alipay' ? 'zoomed' : ''}`}
+        className={`coffee-qr-card alipay ${zoomed === 'alipay' ? 'zoomed' : ''}`}
         onClick={() => setZoomed((z) => (z === 'alipay' ? null : 'alipay'))}
         aria-label={t('支付宝赞赏码，点击可放大', 'Alipay QR code, click to zoom')}
       >
-        <div className="sponsor-qr-head">
-          <i className="sponsor-dot alipay" />
+        <div className="coffee-qr-head">
+          <i className="coffee-dot alipay" />
           <strong>{t('支付宝赞赏', 'Alipay')}</strong>
           <span>{zoomed === 'alipay' ? t('点击还原', 'Reset') : t('扫码支持', 'Scan QR')}</span>
         </div>
-        <div className="sponsor-qr-frame">
-          <img src="/assets/alipay_sponsor.jpg" alt={t('支付宝赞赏码', 'Alipay QR')} />
+        <div className="coffee-qr-frame">
+          <img src="/assets/alipay_qr.jpg" alt={t('支付宝赞赏码', 'Alipay QR')} />
         </div>
       </button>
     </div>
@@ -2172,10 +2172,10 @@ export function SponsorModal({ open, onClose, language, theme = 'dark' }) {
 
   return (
     <div
-      className="sponsor-backdrop"
+      className="coffee-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="sponsor-modal-title"
+      aria-labelledby="coffee-modal-title"
       onClick={onClose}
     >
       <GlassCard
@@ -2186,25 +2186,25 @@ export function SponsorModal({ open, onClose, language, theme = 'dark' }) {
         blur={10}
         optics={sponsorOptics}
         style={{ '--glass-tint': isDark ? '#1e2538' : '#ffffff' }}
-        className="sponsor-modal lit"
+        className="coffee-modal lit"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="sponsor-modal-inner">
+        <div className="coffee-modal-inner">
           <button
             type="button"
-            className="sponsor-close"
+            className="coffee-close"
             onClick={onClose}
             aria-label={t('关闭赞助窗口', 'Close sponsor modal')}
           >
             <X size={15} />
           </button>
 
-          <div className="sponsor-head">
-            <span className="sponsor-eyebrow">
+          <div className="coffee-head">
+            <span className="coffee-eyebrow">
               <Coffee size={12} />
               <span>Good software. Good coffee.</span>
             </span>
-            <h3 id="sponsor-modal-title">{t('支持 Finder X', 'Support Finder X')}</h3>
+            <h3 id="coffee-modal-title">{t('支持 Finder X', 'Support Finder X')}</h3>
             <p>
               {t(
                 'Finder X 免费、开源（GPL-3.0）、本地运行、无广告无订阅。如果它让你的每一台 Mac 都更顺手了一点，欢迎请开发者喝杯咖啡或奶茶。',
@@ -2213,7 +2213,7 @@ export function SponsorModal({ open, onClose, language, theme = 'dark' }) {
             </p>
           </div>
 
-          <div className="sponsor-body">
+          <div className="coffee-body">
             {language === 'en' ? (
               <>
                 {kofiCard}
@@ -2227,7 +2227,7 @@ export function SponsorModal({ open, onClose, language, theme = 'dark' }) {
             )}
           </div>
 
-          <p className="sponsor-foot">
+          <p className="coffee-foot">
             {t(
               '赞助完全自愿，不影响任何功能使用 · Independent software, supported by people like you.',
               'Completely voluntary — every feature stays free. Independent software, supported by people like you.'
