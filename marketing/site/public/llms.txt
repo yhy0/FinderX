@@ -1,0 +1,63 @@
+# Finder X
+
+> Finder X is a free, open-source (GPL-3.0) native macOS file manager and Finder alternative, built with Swift and AppKit (no Electron). It offers 2, 3 or 4 pane workspaces in one window and a Liquid Glass UI, plus a built-in disk space analyzer and junk cleaner, file shelf, clipboard history, directory diff and sync, system status monitoring and a Spatial Dock. Requires macOS 13 Ventura or later; Apple Silicon and Intel.
+
+> Finder X 是免费、GPL-3.0 开源的原生 macOS 多分区文件管理器与访达替代品，使用 Swift 与 AppKit 开发（非 Electron），支持 2/3/4 分区工作区与液态玻璃界面，并内置磁盘空间分析与垃圾清理、文件暂存架、剪贴板历史、目录对比与同步、系统状态监控和 Spatial Dock。需要 macOS 13 及以上，支持 Apple Silicon 与 Intel。
+
+- Current version / 当前版本: v0.7.2
+- Official site / 官网: https://finderx.fireline.fun/
+- Source code / 源码: https://github.com/yhy0/FinderX
+- Downloads / 下载: https://github.com/yhy0/FinderX/releases/latest
+- License / 许可: GPL-3.0 (https://www.gnu.org/licenses/gpl-3.0.html). The "Finder X" name and app icon are reserved and not covered by the code license.
+- Price / 价格: Free, no ads, no subscription. Donations are voluntary.
+
+## Key features
+
+- Multi-pane workspaces: 2, 3 or 4 panes side by side, multiple workspace tabs, pinned and colored tabs, list and thumbnail views, Finder-synced favorites and color tags.
+- Search: Spotlight index plus multi-core streaming disk search by file name or content (Shift+Cmd+F); enhanced Spotlight / command palette (Option+Space) with calculator, unit and timestamp conversion, port lookup and window actions.
+- File shelf (Option+Shift+S): floating cross-app staging area that can auto-collect new screenshots and copied files. Expiry only clears the shelf, never the original files.
+- Clipboard history (Cmd+Shift+V): local SQLite storage for text, rich text, images (with Vision OCR search), files and colors; skips password-manager content; can be disabled.
+- Directory and file diff with incremental, mirror and two-way sync, preview before applying.
+- Disk space analysis (Treemap), junk cleanup, app uninstaller and leftover scan, login items and launch agents management.
+- System status: per-core CPU, GPU, memory, disk, network, battery, power, process list, NVMe S.M.A.R.T. health, fan control modes.
+- Archives via libarchive (ZIP, 7z, TAR and more), enhanced Quick Look for code, Markdown, HTML and JSONL.
+- Desktop extras: Dynamic Island HUD, Spatial Dock, window snapping (13 actions), per-app input source switching, AI Agent manager (Claude Code, Codex, Cursor, Gemini, Antigravity), zodiac ink desktop pet, desktop widgets.
+- Materials: native Liquid Glass on macOS 26+, classic vibrancy, or solid; light and dark themes.
+
+## Comparison highlights
+
+| Criteria | Finder X | macOS Finder | QSpace | ForkLift 4 | Commander One |
+| --- | --- | --- | --- | --- | --- |
+| Price & license | GPL-3.0 open source, free | Built into macOS, free | Paid | Paid | Free basic version, paid PRO Pack |
+| Multi-pane | 2 / 3 / 4 panes | Tabs, column view, multiple windows | Multi-pane, 12 layouts | Dual pane | Dual pane |
+| Disk space cleaner | Built in | Storage management in System Settings | Not listed as built-in | App Deleter | Not listed as built-in |
+| File shelf & clipboard history | Both built in | Neither | Shelf is an optional paid extension | Not listed | Not listed |
+| Requirements | macOS 13+ | Included with macOS | macOS 10.15+ | macOS 14.6+ since 4.4 | macOS 10.13+ |
+
+Competitor details come from their official sites or App Store listings as of 2026-12-30.
+
+## Install
+
+1. Download the latest DMG or ZIP from https://github.com/yhy0/FinderX/releases/latest and move Finder X.app to Applications.
+2. Or use Homebrew:
+
+   brew tap yhy0/finderx https://github.com/yhy0/FinderX
+   brew install --cask yhy0/finderx/finder-x
+
+3. If macOS blocks the first launch, open System Settings > Privacy & Security and choose "Open Anyway".
+
+Finder X runs alongside Finder and does not replace it by default. Finder remains the default file manager.
+
+## FAQ
+
+- Is Finder X free and open source? Yes, free under GPL-3.0, no ads or subscription.
+- Is Finder X Electron? No, it is native Swift + AppKit.
+- Which macOS versions? macOS 13 Ventura or later, Apple Silicon and Intel.
+- Does it replace Finder? No, it coexists with Finder by default.
+
+## Links
+
+- [Official site](https://finderx.fireline.fun/)
+- [GitHub repository](https://github.com/yhy0/FinderX)
+- [Releases](https://github.com/yhy0/FinderX/releases)
+- [README](https://github.com/yhy0/FinderX/blob/main/README.md)

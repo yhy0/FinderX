@@ -1479,7 +1479,9 @@ export function ChapterWayfinder({ language }) {
     { id: 'storage', num: '02', label: t('空间与对比', 'Space & Diff') },
     { id: 'spotlight', num: '03', label: t('聚焦与预览', 'Search & Look') },
     { id: 'desktop', num: '04', label: t('桌面与增强', 'Desktop & More') },
-    { id: 'download', num: '05', label: t('下载', 'Download') },
+    { id: 'compare', num: '05', label: t('对比', 'Compare') },
+    { id: 'faq', num: '06', label: t('常见问题', 'FAQ') },
+    { id: 'download', num: '07', label: t('下载', 'Download') },
   ]
 
   useEffect(() => {

@@ -15,6 +15,7 @@ import {
   WingedActionButton,
 } from './Showcases.jsx'
 import { features } from './demoData.js'
+import CompareFaq from './CompareFaq.jsx'
 import './glass-utilities.css'
 import './style.css'
 import './native-glass.css'
@@ -314,6 +315,9 @@ function App() {
 
         {/* Chapter 4: 100vh Monolithic System Telemetry, Agent Hub & Spatial Dock */}
         <DesktopChapter language={language} theme={theme} onOpenInHero={openInHero} />
+
+        {/* GEO / SEO: comparison table & FAQ */}
+        <CompareFaq language={language} />
 
         {/* Chapter 5: 100vh Monumental Closing Download & Minimal Footer */}
         <DownloadChapter
