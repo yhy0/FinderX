@@ -75,51 +75,52 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Configure Developer ID and notarization
-        env:
-          CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_P12 }}
-          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
-          IDENTITY: ${{ vars.APPLE_DEVELOPER_ID_APPLICATION }}
-          APPLE_ID: ${{ secrets.APPLE_NOTARY_ID }}
-          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          APP_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
-          ALLOW_ADHOC_RELEASE: ${{ vars.ALLOW_ADHOC_RELEASE }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$CERTIFICATE$CERTIFICATE_PASSWORD$IDENTITY$APPLE_ID$TEAM_ID$APP_PASSWORD" ]]; then
-            # 正式 v* tag 未配置签名公证密钥时默认 fail-closed，仅显式配置 ALLOW_ADHOC_RELEASE=1 才允许 ad-hoc 降级。
-            if [[ "${ALLOW_ADHOC_RELEASE:-0}" == "1" ]]; then
-              echo "::notice::Release signing is unconfigured and ALLOW_ADHOC_RELEASE=1 is set. Building an ad hoc package."
-              exit 0
-            fi
-            echo "::error::Release signing and notarization secrets are not configured. Set ALLOW_ADHOC_RELEASE=1 explicitly to allow an ad hoc build."
-            exit 1
-          fi
-          : "${CERTIFICATE:?Set APPLE_DEVELOPER_ID_CERTIFICATE_P12}"
-          : "${CERTIFICATE_PASSWORD:?Set APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD}"
-          : "${IDENTITY:?Set APPLE_DEVELOPER_ID_APPLICATION}"
-          : "${APPLE_ID:?Set APPLE_NOTARY_ID}"
-          : "${TEAM_ID:?Set APPLE_TEAM_ID}"
-          : "${APP_PASSWORD:?Set APPLE_NOTARY_APP_PASSWORD}"
-
-          umask 077
-          keychain="$RUNNER_TEMP/finderx-signing.keychain-db"
-          p12="$(mktemp "$RUNNER_TEMP/finderx-cert.XXXXXX")"
-          trap 'rm -f "$p12"' EXIT
-          printf '%s' "$CERTIFICATE" | base64 -D > "$p12"
-          keychain_password="$(openssl rand -hex 32)"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
-          security list-keychains -d user -s "$keychain"
-          xcrun notarytool store-credentials FinderXRelease --keychain "$keychain" \
-            --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD"
-          {
-            echo "SIGNING_IDENTITY=$IDENTITY"
-            echo "NOTARY_KEYCHAIN=$keychain"
-          } >> "$GITHUB_ENV"
+      # 暂未配置 Apple Developer ID，先注释保留（默认走 build_app.sh 的无 ID ad-hoc 自动化构建），后续有正式证书后取消注释即可启用。
+      # - name: Configure Developer ID and notarization
+      #   env:
+      #     CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_P12 }}
+      #     CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+      #     IDENTITY: ${{ vars.APPLE_DEVELOPER_ID_APPLICATION }}
+      #     APPLE_ID: ${{ secrets.APPLE_NOTARY_ID }}
+      #     TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      #     APP_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
+      #     ALLOW_ADHOC_RELEASE: ${{ vars.ALLOW_ADHOC_RELEASE }}
+      #   run: |
+      #     set -euo pipefail
+      #     if [[ -z "$CERTIFICATE$CERTIFICATE_PASSWORD$IDENTITY$APPLE_ID$TEAM_ID$APP_PASSWORD" ]]; then
+      #       # 正式 v* tag 未配置签名公证密钥时默认 fail-closed，仅显式配置 ALLOW_ADHOC_RELEASE=1 才允许 ad-hoc 降级。
+      #       if [[ "${ALLOW_ADHOC_RELEASE:-0}" == "1" ]]; then
+      #         echo "::notice::Release signing is unconfigured and ALLOW_ADHOC_RELEASE=1 is set. Building an ad hoc package."
+      #         exit 0
+      #       fi
+      #       echo "::error::Release signing and notarization secrets are not configured. Set ALLOW_ADHOC_RELEASE=1 explicitly to allow an ad hoc build."
+      #       exit 1
+      #     fi
+      #     : "${CERTIFICATE:?Set APPLE_DEVELOPER_ID_CERTIFICATE_P12}"
+      #     : "${CERTIFICATE_PASSWORD:?Set APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD}"
+      #     : "${IDENTITY:?Set APPLE_DEVELOPER_ID_APPLICATION}"
+      #     : "${APPLE_ID:?Set APPLE_NOTARY_ID}"
+      #     : "${TEAM_ID:?Set APPLE_TEAM_ID}"
+      #     : "${APP_PASSWORD:?Set APPLE_NOTARY_APP_PASSWORD}"
+      #
+      #     umask 077
+      #     keychain="$RUNNER_TEMP/finderx-signing.keychain-db"
+      #     p12="$(mktemp "$RUNNER_TEMP/finderx-cert.XXXXXX")"
+      #     trap 'rm -f "$p12"' EXIT
+      #     printf '%s' "$CERTIFICATE" | base64 -D > "$p12"
+      #     keychain_password="$(openssl rand -hex 32)"
+      #     security create-keychain -p "$keychain_password" "$keychain"
+      #     security set-keychain-settings -lut 21600 "$keychain"
+      #     security unlock-keychain -p "$keychain_password" "$keychain"
+      #     security import "$p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+      #     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+      #     security list-keychains -d user -s "$keychain"
+      #     xcrun notarytool store-credentials FinderXRelease --keychain "$keychain" \
+      #       --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD"
+      #     {
+      #       echo "SIGNING_IDENTITY=$IDENTITY"
+      #       echo "NOTARY_KEYCHAIN=$keychain"
+      #     } >> "$GITHUB_ENV"
 
       - name: Build Universal macOS App (arm64 + x86_64)
         env:
@@ -140,27 +141,28 @@ jobs:
         run: |
           mkdir -p dist
 
-          notarize() {
-            local artifact="$1" result status submission
-            result="$(mktemp "$RUNNER_TEMP/finderx-notary.XXXXXX")"
-            xcrun notarytool submit "$artifact" --keychain-profile FinderXRelease --keychain "$NOTARY_KEYCHAIN" \
-              --wait --output-format json > "$result"
-            status="$(plutil -extract status raw -o - "$result")"
-            if [[ "$status" != "Accepted" ]]; then
-              submission="$(plutil -extract id raw -o - "$result")"
-              xcrun notarytool log "$submission" --keychain-profile FinderXRelease --keychain "$NOTARY_KEYCHAIN"
-              return 1
-            fi
-            rm -f "$result"
-          }
-
-          if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then
-            notarization_zip="$RUNNER_TEMP/FinderX-notarization.zip"
-            ditto -c -k --sequesterRsrc --keepParent "Finder X.app" "$notarization_zip"
-            notarize "$notarization_zip"
-            xcrun stapler staple "Finder X.app"
-            xcrun stapler validate "Finder X.app"
-          fi
+          # 暂未配置 Apple Developer ID，应用公证与装订步骤先注释保留。
+          # notarize() {
+          #   local artifact="$1" result status submission
+          #   result="$(mktemp "$RUNNER_TEMP/finderx-notary.XXXXXX")"
+          #   xcrun notarytool submit "$artifact" --keychain-profile FinderXRelease --keychain "$NOTARY_KEYCHAIN" \
+          #     --wait --output-format json > "$result"
+          #   status="$(plutil -extract status raw -o - "$result")"
+          #   if [[ "$status" != "Accepted" ]]; then
+          #     submission="$(plutil -extract id raw -o - "$result")"
+          #     xcrun notarytool log "$submission" --keychain-profile FinderXRelease --keychain "$NOTARY_KEYCHAIN"
+          #     return 1
+          #   fi
+          #   rm -f "$result"
+          # }
+          #
+          # if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then
+          #   notarization_zip="$RUNNER_TEMP/FinderX-notarization.zip"
+          #   ditto -c -k --sequesterRsrc --keepParent "Finder X.app" "$notarization_zip"
+          #   notarize "$notarization_zip"
+          #   xcrun stapler staple "Finder X.app"
+          #   xcrun stapler validate "Finder X.app"
+          # fi
 
           # 1. ZIP archive (preserves macOS bundle metadata)
           ZIP_NAME="Finder-X-${TAG}-macOS-universal.zip"
@@ -174,13 +176,14 @@ jobs:
           hdiutil create -volname "Finder X" -srcfolder "${DMG_STAGE}" -ov -format UDZO "dist/${DMG_NAME}"
           rm -rf "${DMG_STAGE}"
 
-          # 外层分发 DMG 同样必须签名、公证并装订票据，避免通过浏览器下载时触发 Gatekeeper 拦截。
-          if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then
-            codesign --force --timestamp --sign "$SIGNING_IDENTITY" "dist/${DMG_NAME}"
-            notarize "dist/${DMG_NAME}"
-            xcrun stapler staple "dist/${DMG_NAME}"
-            xcrun stapler validate "dist/${DMG_NAME}"
-          fi
+          # 暂未配置 Apple Developer ID，外层 DMG 签名公证先注释保留。
+          # # 外层分发 DMG 同样必须签名、公证并装订票据，避免通过浏览器下载时触发 Gatekeeper 拦截。
+          # if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then
+          #   codesign --force --timestamp --sign "$SIGNING_IDENTITY" "dist/${DMG_NAME}"
+          #   notarize "dist/${DMG_NAME}"
+          #   xcrun stapler staple "dist/${DMG_NAME}"
+          #   xcrun stapler validate "dist/${DMG_NAME}"
+          # fi
 
           # 3. Checksums
           (cd dist && shasum -a 256 "${ZIP_NAME}" "${DMG_NAME}" > SHA256SUMS.txt)
@@ -233,12 +236,13 @@ jobs:
               --notes-file "$NOTES"
           fi
 
-      - name: Remove release keychain
-        if: always()
-        run: |
-          if [[ -f "$RUNNER_TEMP/finderx-signing.keychain-db" ]]; then
-            security delete-keychain "$RUNNER_TEMP/finderx-signing.keychain-db"
-          fi
+      # 暂未配置 Apple Developer ID，先注释保留，后续有正式证书后取消注释即可启用。
+      # - name: Remove release keychain
+      #   if: always()
+      #   run: |
+      #     if [[ -f "$RUNNER_TEMP/finderx-signing.keychain-db" ]]; then
+      #       security delete-keychain "$RUNNER_TEMP/finderx-signing.keychain-db"
+      #     fi
 
 
   update-homebrew:
