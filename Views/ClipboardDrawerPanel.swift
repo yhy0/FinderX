@@ -1110,7 +1110,8 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
             textBodyLabel.stringValue = item.previewText
         }
 
-        footerLabel.stringValue = item.footerSummary()
+        footerLabel.stringValue = PasteClipboardImporterDisplay.footer(for: item)
+        footerLabel.toolTip = item.categoryTag.isEmpty ? nil : item.categoryTag.replacingOccurrences(of: "\n", with: ", ")
         if index < 9 {
             shortcutPill.stringValue = " \(quickModifier.symbol)\(index + 1) "
             shortcutPill.isHidden = false
@@ -1767,7 +1768,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         countLabel.lineBreakMode = .byTruncatingTail
         countLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        searchField.placeholderString = L("搜索标题 / 内容 / OCR… (⌘F)", "Search title / history / OCR… (⌘F)")
+        searchField.placeholderString = L("搜索标题 / 内容 / 标签 / OCR… (⌘F)", "Search title / history / tags / OCR… (⌘F)")
         searchField.delegate = self
         searchField.target = self
         searchField.action = #selector(searchChanged)

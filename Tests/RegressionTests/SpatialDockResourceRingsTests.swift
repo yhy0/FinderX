@@ -112,6 +112,72 @@ final class SpatialDockResourceRingsTests: XCTestCase {
     }
 
     @MainActor
+    func testCompactResourceRingsAreSquareWithEqualStrokeInsetsAcrossHoverStates() throws {
+        _ = NSApplication.shared
+        let bar = SpatialDockBarView(frame: CGRect(x: 0, y: 0, width: 900, height: 64))
+        defer { bar.releaseResources() }
+        let pill = SpatialDockActivityPill(frame: .zero)
+        defer { pill.releaseResources() }
+        let rings = try XCTUnwrap(pill.subviews.compactMap { $0 as? SpatialDockResourceRingsView }.first)
+        let states = [
+            state(cpu: 23, memory: 63, gpu: 55),
+            state(cpu: 76, memory: 74, gpu: 50, signal: .cpu),
+            state(cpu: 100, memory: 99, gpu: 88, signal: .thermalCritical),
+            state(cpu: 0, memory: nil, gpu: nil)
+        ]
+        for fullscreen in [false, true] {
+            bar.setFullscreenLayout(fullscreen)
+            for item in states {
+                bar.renderRail([], media: nil, availableWidth: 900, activities: [item], icon: { _ in nil })
+                bar.settle(immediate: true)
+                let dockPill = try XCTUnwrap(bar.subviews.flatMap(\.subviews).compactMap { $0 as? SpatialDockActivityPill }.first)
+                XCTAssertEqual(dockPill.frame.width, dockPill.frame.height, accuracy: 0.01)
+                XCTAssertEqual(bar.activityDesiredWidth, dockPill.frame.height, accuracy: 0.01)
+
+                // Exercise both placement/update orders, then return to compact.
+                for (index, expanded) in [false, true, false].enumerated() {
+                    let width = expanded ? SpatialDockResourceRingsView.expandedWidth : SpatialDockResourceRingsView.compactWidth
+                    if index.isMultiple(of: 2) {
+                        pill.place(baseCenter: 120, center: 128, width: width, immediate: true)
+                        pill.apply(item, expanded: expanded)
+                    } else {
+                        pill.apply(item, expanded: expanded)
+                        pill.place(baseCenter: 120, center: 128, width: width, immediate: true)
+                    }
+                    pill.layoutSubtreeIfNeeded()
+                    XCTAssertEqual(pill.frame.size, CGSize(width: expanded ? 174 : 44, height: 44))
+                    XCTAssertEqual(rings.frame, pill.bounds)
+                    let layers = try XCTUnwrap(rings.layer?.sublayers)
+                    let outer = layers.compactMap { $0 as? CAShapeLayer }.filter {
+                        $0.name == "dock.resource.track.CPU" || $0.name == "dock.resource.arc.CPU"
+                    }
+                    XCTAssertEqual(outer.count, 2)
+                    for layer in outer {
+                        let path = try XCTUnwrap(layer.path)
+                        let stroke = path.boundingBoxOfPath.insetBy(dx: -layer.lineWidth / 2, dy: -layer.lineWidth / 2)
+                            .offsetBy(dx: layer.frame.minX + rings.frame.minX, dy: layer.frame.minY + rings.frame.minY)
+                        let left = stroke.minX - pill.bounds.minX
+                        let bottom = stroke.minY - pill.bounds.minY
+                        let top = pill.bounds.maxY - stroke.maxY
+                        XCTAssertEqual(stroke.width, stroke.height, accuracy: 0.01)
+                        XCTAssertEqual(left, 5, accuracy: 0.01)
+                        XCTAssertEqual(top, left, accuracy: 0.01)
+                        XCTAssertEqual(bottom, left, accuracy: 0.01)
+                        if !expanded {
+                            XCTAssertEqual(pill.bounds.maxX - stroke.maxX, left, accuracy: 0.01)
+                        }
+                    }
+                    if expanded {
+                        for label in rings.subviews.compactMap({ $0 as? NSTextField }) {
+                            XCTAssertGreaterThan(label.frame.minX, 39)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testSharedGlassPaletteContrastAcrossAppearanceAndAccessibilityModes() throws {
         for dark in [false,true] {
             for solid in [false,true] {

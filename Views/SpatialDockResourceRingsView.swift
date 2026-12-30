@@ -6,7 +6,8 @@ import QuartzCore
 /// and precise values. A dashed neutral track is unavailable, not zero.
 @MainActor
 final class SpatialDockResourceRingsView: NSView {
-    static let compactWidth: CGFloat = 52
+    static let dockHeight: CGFloat = 44
+    static let compactWidth: CGFloat = dockHeight
     static let expandedWidth: CGFloat = 174
     static let metricLabels = ["CPU", "RAM", "GPU"]
     /// Resource load is not the same thing as a sustained pressure alarm.
@@ -109,6 +110,7 @@ final class SpatialDockResourceRingsView: NSView {
     private var labels: [NSTextField] = []
     private var usage: SpatialDockResourceUsage?
     private var wide = false
+    var preservesCompactLeadingInset = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -181,7 +183,7 @@ final class SpatialDockResourceRingsView: NSView {
 
     override func layout() {
         super.layout()
-        // Fine, evenly spaced rings retain air even in the 52pt resting slot.
+        // Fine, evenly spaced rings retain air even in the 44pt square resting slot.
         // Expansion uses three two-line columns, aligned to shared baselines
         // and optical margins instead of three cramped horizontal rows.
         let art = min(34,bounds.height-8,bounds.width-10)
@@ -189,7 +191,8 @@ final class SpatialDockResourceRingsView: NSView {
         let line = art * 3.2 / 34
         let separation = art * 5.1 / 34
         let radius = (art-line)/2
-        let center = CGPoint(x:wide ? 26 : bounds.midX, y:bounds.midY)
+        let expandedX = preservesCompactLeadingInset ? bounds.minX + Self.compactWidth / 2 : 26
+        let center = CGPoint(x:wide ? expandedX : bounds.midX, y:bounds.midY)
         let valueFont=NSFont.monospacedDigitSystemFont(ofSize:11.5,weight:.semibold)
         let labelFont=NSFont.systemFont(ofSize:10,weight:.regular)
         let columnStart: CGFloat = 49

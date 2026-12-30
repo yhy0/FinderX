@@ -2134,6 +2134,111 @@
             }
           ],
           "gap": "真实临时数据库/合成 Clipboard Drawer 窗口、键盘选择和受控壁纸像素对比验证；完整签名应用含真实用户内容、超大数据滚动压力仍需长期体验。"
+        },
+        "paste_import": {
+          "target": "从 Paste 只读预览并导入历史、附件与固定板；跳过机密和忽略应用，保留原始时间，重复导入不产生重复记录",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "PasteClipboardImporterTests.testImportsContentKindsMetadataAndNativeHashes",
+              "file": "Tests/RegressionTests/PasteClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "PasteClipboardImporterTests.testPinboardsMergeWithExistingContentAndReimportIsIdempotent",
+              "file": "Tests/RegressionTests/PasteClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "PasteClipboardImporterTests.testSkipsSecretsAndIgnoredAppsAccordingToSettings",
+              "file": "Tests/RegressionTests/PasteClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "PasteClipboardImporterTests.testDryRunWritesNothingAndCancellationKeepsCompletedItems",
+              "file": "Tests/RegressionTests/PasteClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "PasteClipboardImporterTests.testReadsUncheckpointedWALWithoutChangingSource",
+              "file": "Tests/RegressionTests/PasteClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "PasteClipboardImporterTests.testLocationAndMissingOrInvalidDatabaseErrors",
+              "file": "Tests/RegressionTests/PasteClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "PasteClipboardImporterTests.testSearchMatchesImportedPinboardCategoryTag",
+              "file": "Tests/RegressionTests/PasteClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "使用合成 Paste 数据库和临时 Finder X 数据库验证；未验证真实 Paste 容器授权及完整设置界面交互。"
+        },
+        "maccy_import": {
+          "target": "从 Maccy Storage.sqlite 只读预览并导入历史、图片与文件，跳过孤儿行、机密与忽略应用，保留收藏状态与原始时间，重复导入幂等去重",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "MaccyClipboardImporterTests.testImportsTextImageFilePinnedAndSkipsOrphanedRows",
+              "file": "Tests/RegressionTests/MaccyClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MaccyClipboardImporterTests.testSkipsSecretsAndIgnoredApps",
+              "file": "Tests/RegressionTests/MaccyClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MaccyClipboardImporterTests.testDryRunWritesNothingAndReimportIsIdempotent",
+              "file": "Tests/RegressionTests/MaccyClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            },
+            {
+              "test": "MaccyClipboardImporterTests.testLocateResolveWALAndInvalidDatabaseErrors",
+              "file": "Tests/RegressionTests/MaccyClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "使用合成 Maccy Storage.sqlite 和临时 Finder X 数据库验证；未验证真机 Maccy 容器授权及设置页手点交互。"
+        },
+        "raycast_import": {
+          "target": "从 Raycast v2.x .rayconfig (RAYCFG3) 内存解密并只读预览/导入剪贴板历史，支持 scrypt+AES-256-GCM+gzip、错误密码提示、隐私过滤与幂等去重",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "RaycastClipboardImporterTests.testScryptRFC7914Vectors",
+              "file": "Tests/RegressionTests/RaycastClipboardImporterTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "RaycastClipboardImporterTests.testContainerRoundTripWrongPassphraseAndMalformedHeaders",
+              "file": "Tests/RegressionTests/RaycastClipboardImporterTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "RaycastClipboardImporterTests.testImportsClipboardHistoryDryRunAndIdempotentDedup",
+              "file": "Tests/RegressionTests/RaycastClipboardImporterTests.swift",
+              "layer": "I",
+              "execution": "default"
+            }
+          ],
+          "gap": "使用进程内封装的合成 RAYCFG3 .rayconfig 夹具和临时 Finder X 数据库验证；未验证真机 Raycast 导出文件与密码弹窗手点交互。"
         }
       }
     },
@@ -5279,7 +5384,7 @@
           "gap": "解析策略与真实生产 reader 的只读实机入口；尚需最终签名应用实测播放、暂停、切歌、最小化/远端Space和权限恢复后Dock可见元数据。"
         },
         "pressure_resource_rings": {
-          "target": "52pt三层同心CPU/RAM/GPU真实负载环；悬停174pt两行三列中性数值与蓝/薄荷/青柠细环；独立负载橙/红语义、RAM实际内存压力、深浅玻璃材质与可读性，持续警告、未知/零、固定实时订阅/取消/重试、点击与无额外全量采样",
+          "target": "44pt三层同心CPU/RAM/GPU真实负载环；悬停174pt两行三列中性数值与蓝/薄荷/青柠细环；独立负载橙/红语义、RAM实际内存压力、深浅玻璃材质与可读性，持续警告、未知/零、固定实时订阅/取消/重试、点击与无额外全量采样",
           "status": "partial",
           "evidence": [
             {

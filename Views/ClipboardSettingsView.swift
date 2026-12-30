@@ -118,6 +118,9 @@ final class ClipboardSettingsView: NSView {
     private let ignoredAppsStack = NSStackView()
 
     private let retentionPopup = NSPopUpButton()
+    private let importPasteButton = NSButton()
+    private let importMaccyButton = NSButton()
+    private let importRaycastButton = NSButton()
     private let storageStatsLabel = NSTextField(labelWithString: "")
     private var statsRefreshInFlight = false
     private var statsNeedsRefresh = false
@@ -312,6 +315,26 @@ final class ClipboardSettingsView: NSView {
         statsControls.alignment = .centerY
         statsControls.spacing = 10
 
+        importPasteButton.title = L("Paste…", "Paste…")
+        importPasteButton.bezelStyle = .rounded
+        importPasteButton.target = self
+        importPasteButton.action = #selector(importFromPasteClicked)
+
+        importMaccyButton.title = L("Maccy…", "Maccy…")
+        importMaccyButton.bezelStyle = .rounded
+        importMaccyButton.target = self
+        importMaccyButton.action = #selector(importFromMaccyClicked)
+
+        importRaycastButton.title = L("Raycast…", "Raycast…")
+        importRaycastButton.bezelStyle = .rounded
+        importRaycastButton.target = self
+        importRaycastButton.action = #selector(importFromRaycastClicked)
+
+        let importControls = NSStackView(views: [importPasteButton, importMaccyButton, importRaycastButton])
+        importControls.orientation = .horizontal
+        importControls.alignment = .centerY
+        importControls.spacing = 6
+
         let storageCard = makeCard(rows: [
             makeRow(
                 title: L("自动保留时长", "Retention Period"),
@@ -322,6 +345,11 @@ final class ClipboardSettingsView: NSView {
                 title: L("本地 SQLite 存储占用", "Local SQLite Storage"),
                 subtitle: L("位于 ~/Library/Application Support/FinderX/Clipboard", "Stored in ~/Library/Application Support/FinderX/Clipboard"),
                 control: statsControls
+            ),
+            makeRow(
+                title: L("从其他剪贴板工具迁移", "Migrate from Other Clipboard Apps"),
+                subtitle: L("只读预览并导入历史记录；支持 Paste（含固定板）、Maccy 与 Raycast（.rayconfig）", "Read-only preview and import history from Paste (with pinboards), Maccy, and Raycast (.rayconfig)"),
+                control: importControls
             )
         ])
         stack.addArrangedSubview(storageCard)
@@ -366,6 +394,9 @@ final class ClipboardSettingsView: NSView {
 
     @objc func syncFromSettings() {
         let s = AppSettings.shared
+        importPasteButton.title = L("Paste…", "Paste…")
+        importMaccyButton.title = L("Maccy…", "Maccy…")
+        importRaycastButton.title = L("Raycast…", "Raycast…")
         enabledSwitch.state = s.clipboardEnabled ? .on : .off
         directPasteSwitch.state = s.clipboardDirectPaste ? .on : .off
         plainTextSwitch.state = s.clipboardPasteAsPlainText ? .on : .off
@@ -533,6 +564,18 @@ final class ClipboardSettingsView: NSView {
         current.remove(at: sender.tag)
         AppSettings.shared.clipboardIgnoredApps = current
         syncFromSettings()
+    }
+
+    @objc private func importFromPasteClicked() {
+        PasteImportFlowController.shared.start(from: window)
+    }
+
+    @objc private func importFromMaccyClicked() {
+        PasteImportFlowController.shared.startMaccy(from: window)
+    }
+
+    @objc private func importFromRaycastClicked() {
+        PasteImportFlowController.shared.startRaycast(from: window)
     }
 
     @objc private func retentionChanged() {

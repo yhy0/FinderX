@@ -88,6 +88,7 @@ final class SpatialDockActivityPill:NSView {
         title.wantsLayer = true
         detail.wantsLayer = true
         addSubview(title);addSubview(detail)
+        resourceRings.preservesCompactLeadingInset = true
         resourceRings.isHidden = true; addSubview(resourceRings)
         meter.cornerRadius=1.25;fill.cornerRadius=1.25
         meter.anchorPoint = CGPoint(x: 0, y: 0.5)
@@ -311,7 +312,7 @@ final class SpatialDockActivityPill:NSView {
     }
     func place(baseCenter:CGFloat,center:CGFloat,width:CGFloat,immediate:Bool) {
         guard let layer else{return}
-        let target=CGRect(x:baseCenter-width/2,y:10,width:width,height:44)
+        let target=CGRect(x:baseCenter-width/2,y:10,width:width,height:SpatialDockResourceRingsView.dockHeight)
         let shift=center-baseCenter,changed=target != lastFrame
         guard changed || abs(shift-lastShift)>=0.4 else{return}
         let old=layer.presentation()?.transform ?? layer.transform

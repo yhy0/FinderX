@@ -554,7 +554,7 @@ final class ClipboardDatabase: @unchecked Sendable {
             let literal = search.replacingOccurrences(of: "!", with: "!!")
                 .replacingOccurrences(of: "%", with: "!%")
                 .replacingOccurrences(of: "_", with: "!_")
-            let fields = ["c.preview_text", "c.inline_text", "c.ocr_text", "e.source_app_name", "e.custom_title"]
+            let fields = ["c.preview_text", "c.inline_text", "c.ocr_text", "e.source_app_name", "e.custom_title", "e.category_tag"]
             let comparisons = fields.map { "\($0) LIKE ? ESCAPE '!' COLLATE NOCASE" }
             clauses.append("(" + comparisons.joined(separator: " OR ") + ")")
             bindings.append(contentsOf: repeatElement("%\(literal)%", count: fields.count))
@@ -891,5 +891,249 @@ final class ClipboardDatabase: @unchecked Sendable {
         guard sqlite3_column_type(stmt, col) != SQLITE_NULL,
               let cStr = sqlite3_column_text(stmt, col) else { return nil }
         return String(cString: cStr)
+    }
+}
+
+// MARK: - Import from other clipboard managers
+
+extension ClipboardDatabase {
+    struct ImportMetadata: Equatable {
+        let createdAt: Date
+        let pinned: Bool
+        let categoryTag: String
+        let customTitle: String
+    }
+
+    struct ImportState: Equatable {
+        var eventID: String?
+        var pinned = false
+        var categoryTag = ""
+        var customTitle = ""
+
+        var tags: [String] {
+            categoryTag.isEmpty ? [] : categoryTag.components(separatedBy: "\n")
+        }
+    }
+
+    enum ImportOutcome: Equatable {
+        case inserted
+        case duplicate(changed: Bool)
+    }
+
+    /// Existing content is represented by its preferred event: a tagged or pinned event first,
+    /// otherwise the newest one. Additional native copy events are left untouched.
+    func importState() throws -> [String: ImportState] {
+        try queue.sync {
+            guard let db else { throw PasteImportError.destination(L("数据库未打开", "database is not open")) }
+            let rows = try importQuery(db, """
+                SELECT c.unique_hash, e.id, e.pinned, e.category_tag, e.custom_title
+                FROM contents c LEFT JOIN content_events e ON e.content_id = c.id
+                ORDER BY (e.category_tag != '') DESC, e.pinned DESC, e.created_at DESC, e.rowid ASC;
+                """)
+            var result: [String: ImportState] = [:]
+            for row in rows {
+                guard let hash = row[0].string, result[hash] == nil else { continue }
+                result[hash] = ImportState(eventID: row[1].string, pinned: (row[2].int ?? 0) != 0,
+                                           categoryTag: row[3].string ?? "", customTitle: row[4].string ?? "")
+            }
+            return result
+        }
+    }
+
+    static func planImport(hash: String, metadata: ImportMetadata,
+                           state: inout [String: ImportState]) -> ImportOutcome {
+        guard var existing = state[hash] else {
+            state[hash] = ImportState(eventID: nil, pinned: metadata.pinned,
+                                      categoryTag: metadata.categoryTag, customTitle: metadata.customTitle)
+            return .inserted
+        }
+        let before = existing
+        if metadata.pinned { existing.pinned = true }
+        if !metadata.categoryTag.isEmpty && !existing.tags.contains(metadata.categoryTag) {
+            existing.categoryTag = (existing.tags + [metadata.categoryTag]).joined(separator: "\n")
+        }
+        if existing.customTitle.isEmpty && !metadata.customTitle.isEmpty {
+            existing.customTitle = metadata.customTitle
+        }
+        state[hash] = existing
+        return .duplicate(changed: existing != before)
+    }
+
+    @discardableResult
+    func insertImported(_ payload: CapturePayload, metadata: ImportMetadata) throws
+        -> (outcome: ImportOutcome, state: ImportState, becamePinned: Bool) {
+        try queue.sync {
+            guard let db else { throw PasteImportError.destination(L("数据库未打开", "database is not open")) }
+            guard execute("BEGIN IMMEDIATE TRANSACTION;") else {
+                throw PasteImportError.destination(String(cString: sqlite3_errmsg(db)))
+            }
+            var writtenFile: URL?
+            do {
+                let content = try importQuery(db, "SELECT id FROM contents WHERE unique_hash = ? LIMIT 1;",
+                                              [.text(payload.uniqueHash)])
+                var state: [String: ImportState] = [:]
+                if let contentID = content.first?.first?.string {
+                    let events = try importQuery(db, """
+                        SELECT id, pinned, category_tag, custom_title FROM content_events
+                        WHERE content_id = ?
+                        ORDER BY (category_tag != '') DESC, pinned DESC, created_at DESC, rowid ASC
+                        LIMIT 1;
+                        """, [.text(contentID)])
+                    if let e = events.first {
+                        state[payload.uniqueHash] = ImportState(
+                            eventID: e[0].string, pinned: (e[1].int ?? 0) != 0,
+                            categoryTag: e[2].string ?? "", customTitle: e[3].string ?? "")
+                    }
+                }
+                let previous = state[payload.uniqueHash]
+                var outcome = Self.planImport(hash: payload.uniqueHash, metadata: metadata, state: &state)
+                var next = state[payload.uniqueHash]!
+                let ms = Int64((metadata.createdAt.timeIntervalSince1970 * 1000).rounded())
+
+                switch outcome {
+                case .inserted:
+                    let contentID: String
+                    if let orphan = content.first?.first?.string {
+                        contentID = orphan
+                    } else {
+                        contentID = UUID().uuidString
+                        let fileBacked = payload.kind == .image || payload.rawData.count > Self.inlineMaxBytes
+                            || (payload.kind == .richText && payload.rawData.count > Self.inlineRichTextMaxBytes)
+                        if fileBacked {
+                            let ext = payload.fileExtension ?? (payload.kind == .image ? "png" : "dat")
+                            let dest = contentsDirectory.appendingPathComponent("\(contentID).\(ext)")
+                            try payload.rawData.write(to: dest, options: .atomic)
+                            writtenFile = dest
+                            Self.enforceFilePermissions(dest)
+                        }
+                        _ = try importQuery(db, """
+                            INSERT INTO contents (
+                                id, unique_hash, kind, pasteboard_type, storage_kind,
+                                inline_text, file_path, preview_text, ocr_text,
+                                byte_size, line_count, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?);
+                            """, [
+                                .text(contentID), .text(payload.uniqueHash), .text(payload.kind.rawValue),
+                                .text(payload.pasteboardTypeRaw),
+                                .text((fileBacked ? ClipboardStorageKind.file : .inline).rawValue),
+                                .optional(fileBacked ? nil : payload.inlineText),
+                                .optional(writtenFile?.path), .text(payload.previewText),
+                                .int(Int64(payload.rawData.count)), .int(Int64(max(1, payload.lineCount))),
+                                .int(ms), .int(ms)
+                            ])
+                    }
+                    let eventID = UUID().uuidString
+                    _ = try importQuery(db, """
+                        INSERT INTO content_events (
+                            id, content_id, source_app_name, source_bundle_id, source_app_path,
+                            created_at, pinned, category_tag, custom_title
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """, [
+                            .text(eventID), .text(contentID), .text(payload.sourceAppName),
+                            .text(payload.sourceBundleID), .text(payload.sourceAppPath), .int(ms),
+                            .int(metadata.pinned ? 1 : 0), .text(metadata.categoryTag),
+                            .text(metadata.customTitle)
+                        ])
+                    next.eventID = eventID
+                    outcome = .inserted
+                case .duplicate(let changed):
+                    if changed, let eventID = next.eventID {
+                        _ = try importQuery(db, """
+                            UPDATE content_events SET pinned = ?, category_tag = ?, custom_title = ? WHERE id = ?;
+                            """, [.int(next.pinned ? 1 : 0), .text(next.categoryTag),
+                                  .text(next.customTitle), .text(eventID)])
+                    }
+                }
+                guard execute("COMMIT TRANSACTION;") else {
+                    throw PasteImportError.destination(String(cString: sqlite3_errmsg(db)))
+                }
+                if outcome == .inserted { enforceDatabaseFilePermissions() }
+                let becamePinned = metadata.pinned && (
+                    previous == nil || previous?.pinned == false
+                    || (!metadata.categoryTag.isEmpty && previous?.tags.contains(metadata.categoryTag) == false))
+                return (outcome, next, becamePinned)
+            } catch {
+                _ = execute("ROLLBACK TRANSACTION;")
+                if let writtenFile { try? FileManager.default.removeItem(at: writtenFile) }
+                throw error
+            }
+        }
+    }
+
+    private enum ImportSQLValue {
+        case null, text(String), int(Int64)
+
+        static func optional(_ value: String?) -> ImportSQLValue {
+            value.map { .text($0) } ?? .null
+        }
+        var string: String? {
+            if case .text(let s) = self { return s }
+            return nil
+        }
+        var int: Int64? {
+            if case .int(let n) = self { return n }
+            return nil
+        }
+    }
+
+    private func importQuery(_ db: OpaquePointer, _ sql: String,
+                             _ bindings: [ImportSQLValue] = []) throws -> [[ImportSQLValue]] {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            let message = String(cString: sqlite3_errmsg(db))
+            if let stmt { sqlite3_finalize(stmt) }
+            throw PasteImportError.destination(message)
+        }
+        defer { sqlite3_finalize(stmt) }
+        for (offset, binding) in bindings.enumerated() {
+            let i = Int32(offset + 1)
+            let code: Int32
+            switch binding {
+            case .null:
+                code = sqlite3_bind_null(stmt, i)
+            case .int(let n):
+                code = sqlite3_bind_int64(stmt, i, n)
+            case .text(let s):
+                // Use a length-aware binding so embedded NUL characters do not truncate content.
+                let bytes = Array(s.utf8)
+                if bytes.isEmpty {
+                    code = sqlite3_bind_text(stmt, i, "", 0, Self.sqliteTransient)
+                } else {
+                    code = bytes.withUnsafeBufferPointer { buffer in
+                        buffer.baseAddress!.withMemoryRebound(to: CChar.self, capacity: buffer.count) {
+                            sqlite3_bind_text(stmt, i, $0, Int32(buffer.count), Self.sqliteTransient)
+                        }
+                    }
+                }
+            }
+            guard code == SQLITE_OK else {
+                throw PasteImportError.destination(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+        var rows: [[ImportSQLValue]] = []
+        while true {
+            let code = sqlite3_step(stmt)
+            if code == SQLITE_DONE { return rows }
+            guard code == SQLITE_ROW else {
+                throw PasteImportError.destination(String(cString: sqlite3_errmsg(db)))
+            }
+            var row: [ImportSQLValue] = []
+            for i in 0..<sqlite3_column_count(stmt) {
+                switch sqlite3_column_type(stmt, i) {
+                case SQLITE_INTEGER:
+                    row.append(.int(sqlite3_column_int64(stmt, i)))
+                case SQLITE_NULL:
+                    row.append(.null)
+                default:
+                    let count = Int(sqlite3_column_bytes(stmt, i))
+                    if let p = sqlite3_column_text(stmt, i) {
+                        row.append(.text(String(decoding: UnsafeBufferPointer(start: p, count: count), as: UTF8.self)))
+                    } else {
+                        row.append(.text(""))
+                    }
+                }
+            }
+            rows.append(row)
+        }
     }
 }
