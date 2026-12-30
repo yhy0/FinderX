@@ -105,3 +105,13 @@ Finder X 免费使用，无广告、无订阅。如果它对你有帮助，欢�
 ## 开源协议
 
 当前版本采用 [GPL-3.0](LICENSE) 协议；v0.6.9 及此前已发布版本沿用 MIT 协议。**Finder X** 名称、应用图标和品牌标识不包含在代码开源授权范围内，重新打包或分发时使用需获得许可。如需商业闭源授权或企业定制合作，请联系开发者。
+
+## Star 历史
+
+<a href="https://star-history.com/#yhy0/FinderX&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=yhy0%2Ffinderx&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=yhy0%2Ffinderx&type=Date" />
+   <img alt="Star 历史曲线" src="https://api.star-history.com/svg?repos=yhy0%2Ffinderx&type=Date" />
+ </picture>
+</a>

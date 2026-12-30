@@ -105,3 +105,13 @@ Support is voluntary and does not affect any features.
 ## License
 
 The current version is licensed under [GPL-3.0](LICENSE); v0.6.9 and earlier releases remain under MIT. The **Finder X** name, app icon, and branding are not covered by the code license and require permission for repackaging or distribution. Contact the developer for commercial closed-source licensing or custom enterprise development.
+
+## Star History
+
+<a href="https://star-history.com/#yhy0/FinderX&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=yhy0%2Ffinderx&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=yhy0%2Ffinderx&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=yhy0%2Ffinderx&type=Date" />
+ </picture>
+</a>
