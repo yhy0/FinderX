@@ -30,7 +30,13 @@ if [[ "$NATIVE_ACTIVITYKIT" == "1" ]]; then
 fi
 EXACT_TAG="$(git -C "$PROJECT_DIR" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
 APP_VERSION="${APP_VERSION:-${EXACT_TAG#v}}"
-APP_VERSION="${APP_VERSION:-0.7.2}"
+APP_VERSION="${APP_VERSION:-0.7.3}"
+# 单调递增构建号：优先采用外部传入的 BUILD_NUMBER，其次回退到 Git 提交计数，最后安全兜底 1。
+GIT_COMMIT_COUNT="$(git -C "$PROJECT_DIR" rev-list --count HEAD 2>/dev/null || true)"
+APP_BUILD_NUMBER="${BUILD_NUMBER:-${GIT_COMMIT_COUNT:-1}}"
+if [[ ! "$APP_BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
+    APP_BUILD_NUMBER="1"
+fi
 UNIVERSAL="${UNIVERSAL:-0}"
 FAST="${FAST:-0}"
 for arg in "$@"; do
@@ -118,7 +124,7 @@ else
         cp -R "$PROJECT_DIR/Resources/CodeHighlight" "$bundle/Contents/Resources/"
         cp "$source/Info.plist" "$bundle/Contents/Info.plist"
         /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$bundle/Contents/Info.plist"
-        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$bundle/Contents/Info.plist"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_NUMBER" "$bundle/Contents/Info.plist"
     }
 
     prepare_extension "$QL_BUNDLE" "$QL_SOURCE"
@@ -127,11 +133,11 @@ else
     mkdir -p "$FS_BUNDLE/Contents/MacOS"
     cp "$FS_SOURCE/Info.plist" "$FS_BUNDLE/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$FS_BUNDLE/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$FS_BUNDLE/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_NUMBER" "$FS_BUNDLE/Contents/Info.plist"
     mkdir -p "$SAVER_BUNDLE/Contents/MacOS"
     cp "$SAVER_SOURCE/Info.plist" "$SAVER_BUNDLE/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$SAVER_BUNDLE/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$SAVER_BUNDLE/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_NUMBER" "$SAVER_BUNDLE/Contents/Info.plist"
 
     SWIFT_FILES=()
     while IFS= read -r file; do
@@ -298,7 +304,7 @@ if [[ "$NATIVE_ACTIVITYKIT" == "1" ]]; then
     mkdir -p "$LIVE_BUNDLE/Contents/MacOS"
     cp "$LIVE_SOURCE/Info.plist" "$LIVE_BUNDLE/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$LIVE_BUNDLE/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$LIVE_BUNDLE/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_NUMBER" "$LIVE_BUNDLE/Contents/Info.plist"
     compile_live_widget() {
         swiftc -O -swift-version 5 -parse-as-library -application-extension \
             -target "$1-apple-macosx27.3" -sdk "$SDK_PATH" -module-name FinderX \
@@ -337,7 +343,7 @@ cat > "$STAGE_BUNDLE/Contents/Info.plist" << EOF
     <key>CFBundleShortVersionString</key>
     <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>${APP_VERSION}</string>
+    <string>${APP_BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
 ${LIVE_PLIST_ENTRY}

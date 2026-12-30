@@ -83,11 +83,17 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_NOTARY_ID }}
           TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APP_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
+          ALLOW_ADHOC_RELEASE: ${{ vars.ALLOW_ADHOC_RELEASE }}
         run: |
           set -euo pipefail
           if [[ -z "$CERTIFICATE$CERTIFICATE_PASSWORD$IDENTITY$APPLE_ID$TEAM_ID$APP_PASSWORD" ]]; then
-            echo "::notice::Release signing is unconfigured. Building an ad hoc package."
-            exit 0
+            # 正式 v* tag 未配置签名公证密钥时默认 fail-closed，仅显式配置 ALLOW_ADHOC_RELEASE=1 才允许 ad-hoc 降级。
+            if [[ "${ALLOW_ADHOC_RELEASE:-0}" == "1" ]]; then
+              echo "::notice::Release signing is unconfigured and ALLOW_ADHOC_RELEASE=1 is set. Building an ad hoc package."
+              exit 0
+            fi
+            echo "::error::Release signing and notarization secrets are not configured. Set ALLOW_ADHOC_RELEASE=1 explicitly to allow an ad hoc build."
+            exit 1
           fi
           : "${CERTIFICATE:?Set APPLE_DEVELOPER_ID_CERTIFICATE_P12}"
           : "${CERTIFICATE_PASSWORD:?Set APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD}"
@@ -167,6 +173,14 @@ jobs:
           DMG_NAME="Finder-X-${TAG}-macOS-universal.dmg"
           hdiutil create -volname "Finder X" -srcfolder "${DMG_STAGE}" -ov -format UDZO "dist/${DMG_NAME}"
           rm -rf "${DMG_STAGE}"
+
+          # 外层分发 DMG 同样必须签名、公证并装订票据，避免通过浏览器下载时触发 Gatekeeper 拦截。
+          if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then
+            codesign --force --timestamp --sign "$SIGNING_IDENTITY" "dist/${DMG_NAME}"
+            notarize "dist/${DMG_NAME}"
+            xcrun stapler staple "dist/${DMG_NAME}"
+            xcrun stapler validate "dist/${DMG_NAME}"
+          fi
 
           # 3. Checksums
           (cd dist && shasum -a 256 "${ZIP_NAME}" "${DMG_NAME}" > SHA256SUMS.txt)

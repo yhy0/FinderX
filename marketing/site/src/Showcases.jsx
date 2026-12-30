@@ -616,7 +616,7 @@ const ARCHIVE_SAMPLES = [
   },
   {
     id: 'zst',
-    name: 'Release-v0.7.2.tar.zst',
+    name: 'Release-v0.7.3.tar.zst',
     format: 'TAR.ZST · libarchive',
     encrypted: false,
     size: '16.4 MB',
@@ -2262,7 +2262,7 @@ export function DownloadChapter({
       <div className="get-center">
         <h2 className="get-title">Finder X</h2>
         <p className="get-facts">
-          v0.7.2 &nbsp;·&nbsp; macOS 13+ &nbsp;·&nbsp; Apple Silicon &amp; Intel &nbsp;·&nbsp; {t('开源免费', 'Free & Open Source')}
+          v0.7.3 &nbsp;·&nbsp; macOS 13+ &nbsp;·&nbsp; Apple Silicon &amp; Intel &nbsp;·&nbsp; {t('开源免费', 'Free & Open Source')}
         </p>
 
         <div className="get-cta-wrap">

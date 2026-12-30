@@ -21,6 +21,7 @@ let package = Package(
                 "build_app.sh",
                 "DEVELOPMENT.md",
                 "README.md",
+                "SECURITY.md",
                 "LICENSE",
                 "CArchive",
                 "CNVMeSMART",
@@ -38,8 +39,7 @@ let package = Package(
                 "Casks",
                 "marketing",
                 "Tests",
-                "Extensions",
-                "Finder X.app"
+                "Extensions"
             ],
             resources: [.copy("Resources/CodeHighlight"), .copy("Resources/Markdown"), .copy("Resources/Support")],
             linkerSettings: [
