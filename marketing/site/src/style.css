@@ -4019,7 +4019,31 @@ main{position:relative;z-index:2}
   font-size:13px;
   color:var(--page-ink);
 }
-.fx-country-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fx-country-name{display:flex;align-items:center;gap:7px;min-width:0;white-space:nowrap}
+.fx-country-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fx-map-tip strong{display:flex;align-items:center;gap:7px;min-width:0}
+.fx-country-code{
+  display:inline-flex;
+  flex:0 0 26px;
+  align-items:center;
+  justify-content:center;
+  box-sizing:border-box;
+  width:26px;
+  min-width:26px;
+  height:19px;
+  padding:0;
+  border:.5px solid var(--page-line-strong);
+  border-radius:5px;
+  background:rgba(255,255,255,.065);
+  box-shadow:inset 0 .5px 0 rgba(255,255,255,.07);
+  color:var(--page-sub);
+  font:600 10px/1 ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-variant-numeric:tabular-nums;
+  letter-spacing:.02em;
+  text-align:center;
+  white-space:nowrap;
+  vertical-align:middle;
+}
 .fx-country-bar{
   height:6px;
   border-radius:99px;
@@ -4047,9 +4071,28 @@ main{position:relative;z-index:2}
 .site-light .fx-map-dots{opacity:.42}
 .site-light .fx-map-core{stroke:#fff}
 .site-light .fx-country-bar{background:rgba(15,35,68,.08)}
+.site-shell.site-light .fx-country-code{
+  background:rgba(255,255,255,.78);
+  border-color:rgba(15,35,68,.13);
+  box-shadow:0 1px 2px rgba(15,35,68,.04);
+  color:rgba(30,41,59,.82);
+}
 .site-light .fx-map-empty{background:rgba(255,255,255,.78)}
 .site-light .fx-skeleton{background:linear-gradient(90deg, rgba(15,35,68,.04), rgba(15,35,68,.09), rgba(15,35,68,.04));background-size:200% 100%}
 
+@supports (grid-template-columns:subgrid){
+  .fx-country-list ul{display:grid;grid-template-columns:minmax(0,1fr) 72px max-content;gap:10px 8px}
+  .fx-country-list li{grid-column:1/-1;grid-template-columns:subgrid;gap:8px}
+  .fx-country-list b{text-align:right}
+}
+@media (min-width:861px) and (max-width:1180px){
+  .fx-map-layout{grid-template-columns:minmax(0,1.4fr) minmax(250px,.8fr)}
+  .fx-country-list li{grid-template-columns:minmax(0,1fr) 52px auto;gap:7px}
+  @supports (grid-template-columns:subgrid){
+    .fx-country-list ul{grid-template-columns:minmax(0,1fr) 52px max-content;column-gap:7px}
+    .fx-country-list li{grid-template-columns:subgrid;gap:7px}
+  }
+}
 @media (max-width:860px){
   .fx-chart-grid,.fx-map-layout{grid-template-columns:1fr}
   .fx-country-list{border-left:0;border-top:.5px solid var(--page-line);padding:14px 0 0}

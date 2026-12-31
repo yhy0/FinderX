@@ -35,7 +35,7 @@ const server = http.createServer((req, res) => {
     const known = ['CN', 'US', 'JP', 'HK', 'TW', 'MO', 'SG', 'GB']
     const makeRows = (lat, lon) => [
       ...known.map((country, i) => ({ country, views: 20 - i, lat, lon })),
-      { country: 'IS', views: 4, lat, lon },
+      { country: 'is', views: 4, lat, lon },
     ]
     let rows = makeRows(1, 2)
     await page.route('**/*', async route => {
@@ -61,7 +61,14 @@ const server = http.createServer((req, res) => {
     assert.equal(await markers.count(), known.length)
     assert.equal(await list.count(), 9)
     assert.equal(await detail.innerText(), '9')
-    assert.match(await list.nth(8).innerText(), /IS\s+4/)
+    assert.deepEqual(await list.locator('.fx-country-code').allTextContents(), [...known, 'IS'])
+    assert.match(await list.nth(8).innerText(), /IS\s+(冰岛|Iceland)\s+4/)
+    assert.doesNotMatch(await map.innerText(), /[\u{1F1E6}-\u{1F1FF}]|\uD83C\uDFF3/u)
+    for (let i = 0; i < known.length; i++) {
+      await markers.nth(i).focus()
+      assert.equal(await map.locator('.fx-map-tip .fx-country-code').innerText(), known[i])
+    }
+    await markers.last().blur()
     // Country point must match the static CN centroid, not request coordinates.
     const { NATURAL_EARTH: m } = await import('./src/naturalEarthDots.js')
     const x = 20 + ((104.2 - m.lonMin) / (m.lonMax - m.lonMin)) * 760
@@ -81,7 +88,8 @@ const server = http.createServer((req, res) => {
     await page.reload()
     await list.first().waitFor()
     assert.equal(await markers.count(), 0)
-    assert.match(await list.first().innerText(), /IS\s+4/)
+    assert.equal(await list.first().locator('.fx-country-code').innerText(), 'IS')
+    assert.match(await list.first().innerText(), /IS\s+(冰岛|Iceland)\s+4/)
     assert.equal(await detail.innerText(), '1')
     assert.match(await map.locator('.fx-map-empty').innerText(), /暂无预设|No preset/)
     assert.equal(errors.length, 0, errors.join('\n'))

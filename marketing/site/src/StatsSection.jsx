@@ -44,53 +44,53 @@ const FALLBACK = {
 }
 
 const COUNTRY_META = {
-  CN: { zh: '中国', en: 'China', flag: '🇨🇳', lat: 35.0, lon: 104.2 },
-  US: { zh: '美国', en: 'United States', flag: '🇺🇸', lat: 39.8, lon: -98.6 },
-  JP: { zh: '日本', en: 'Japan', flag: '🇯🇵', lat: 36.2, lon: 138.3 },
-  HK: { zh: '中国香港', en: 'Hong Kong', flag: '🇭🇰', lat: 22.3, lon: 114.2 },
-  TW: { zh: '中国台湾', en: 'Taiwan', flag: '🇹🇼', lat: 23.7, lon: 121.0 },
-  MO: { zh: '中国澳门', en: 'Macao', flag: '🇲🇴', lat: 22.2, lon: 113.5 },
-  SG: { zh: '新加坡', en: 'Singapore', flag: '🇸🇬', lat: 1.35, lon: 103.8 },
-  GB: { zh: '英国', en: 'United Kingdom', flag: '🇬🇧', lat: 55.4, lon: -3.4 },
-  DE: { zh: '德国', en: 'Germany', flag: '🇩🇪', lat: 51.2, lon: 10.4 },
-  FR: { zh: '法国', en: 'France', flag: '🇫🇷', lat: 46.2, lon: 2.2 },
-  CA: { zh: '加拿大', en: 'Canada', flag: '🇨🇦', lat: 56.1, lon: -106.3 },
-  AU: { zh: '澳大利亚', en: 'Australia', flag: '🇦🇺', lat: -25.3, lon: 133.8 },
-  KR: { zh: '韩国', en: 'South Korea', flag: '🇰🇷', lat: 35.9, lon: 127.8 },
-  NL: { zh: '荷兰', en: 'Netherlands', flag: '🇳🇱', lat: 52.1, lon: 5.3 },
-  IN: { zh: '印度', en: 'India', flag: '🇮🇳', lat: 20.6, lon: 79.0 },
-  RU: { zh: '俄罗斯', en: 'Russia', flag: '🇷🇺', lat: 61.5, lon: 105.3 },
-  BR: { zh: '巴西', en: 'Brazil', flag: '🇧🇷', lat: -14.2, lon: -51.9 },
-  SE: { zh: '瑞典', en: 'Sweden', flag: '🇸🇪', lat: 60.1, lon: 18.6 },
-  CH: { zh: '瑞士', en: 'Switzerland', flag: '🇨🇭', lat: 46.8, lon: 8.2 },
-  MY: { zh: '马来西亚', en: 'Malaysia', flag: '🇲🇾', lat: 4.2, lon: 101.9 },
-  TH: { zh: '泰国', en: 'Thailand', flag: '🇹🇭', lat: 15.9, lon: 100.9 },
-  VN: { zh: '越南', en: 'Vietnam', flag: '🇻🇳', lat: 14.1, lon: 108.3 },
-  ID: { zh: '印度尼西亚', en: 'Indonesia', flag: '🇮🇩', lat: -0.8, lon: 113.9 },
-  PH: { zh: '菲律宾', en: 'Philippines', flag: '🇵🇭', lat: 12.9, lon: 121.8 },
-  IT: { zh: '意大利', en: 'Italy', flag: '🇮🇹', lat: 41.9, lon: 12.6 },
-  ES: { zh: '西班牙', en: 'Spain', flag: '🇪🇸', lat: 40.5, lon: -3.7 },
-  PL: { zh: '波兰', en: 'Poland', flag: '🇵🇱', lat: 51.9, lon: 19.1 },
-  UA: { zh: '乌克兰', en: 'Ukraine', flag: '🇺🇦', lat: 48.4, lon: 31.2 },
-  TR: { zh: '土耳其', en: 'Türkiye', flag: '🇹🇷', lat: 38.9, lon: 35.2 },
-  AE: { zh: '阿联酋', en: 'United Arab Emirates', flag: '🇦🇪', lat: 23.4, lon: 53.8 },
-  IL: { zh: '以色列', en: 'Israel', flag: '🇮🇱', lat: 31.0, lon: 34.8 },
-  MX: { zh: '墨西哥', en: 'Mexico', flag: '🇲🇽', lat: 23.6, lon: -102.5 },
-  AR: { zh: '阿根廷', en: 'Argentina', flag: '🇦🇷', lat: -38.4, lon: -63.6 },
-  ZA: { zh: '南非', en: 'South Africa', flag: '🇿🇦', lat: -30.6, lon: 22.9 },
-  NZ: { zh: '新西兰', en: 'New Zealand', flag: '🇳🇿', lat: -40.9, lon: 174.9 },
-  IE: { zh: '爱尔兰', en: 'Ireland', flag: '🇮🇪', lat: 53.1, lon: -7.7 },
-  FI: { zh: '芬兰', en: 'Finland', flag: '🇫🇮', lat: 61.9, lon: 25.7 },
-  NO: { zh: '挪威', en: 'Norway', flag: '🇳🇴', lat: 60.5, lon: 8.5 },
-  DK: { zh: '丹麦', en: 'Denmark', flag: '🇩🇰', lat: 56.3, lon: 9.5 },
-  BE: { zh: '比利时', en: 'Belgium', flag: '🇧🇪', lat: 50.5, lon: 4.5 },
-  AT: { zh: '奥地利', en: 'Austria', flag: '🇦🇹', lat: 47.5, lon: 14.5 },
-  CZ: { zh: '捷克', en: 'Czechia', flag: '🇨🇿', lat: 49.8, lon: 15.5 },
-  PT: { zh: '葡萄牙', en: 'Portugal', flag: '🇵🇹', lat: 39.4, lon: -8.2 },
-  RO: { zh: '罗马尼亚', en: 'Romania', flag: '🇷🇴', lat: 45.9, lon: 24.9 },
-  CL: { zh: '智利', en: 'Chile', flag: '🇨🇱', lat: -35.7, lon: -71.5 },
-  CO: { zh: '哥伦比亚', en: 'Colombia', flag: '🇨🇴', lat: 4.6, lon: -74.3 },
-  SA: { zh: '沙特阿拉伯', en: 'Saudi Arabia', flag: '🇸🇦', lat: 23.9, lon: 45.1 },
+  CN: { zh: '中国', en: 'China', lat: 35.0, lon: 104.2 },
+  US: { zh: '美国', en: 'United States', lat: 39.8, lon: -98.6 },
+  JP: { zh: '日本', en: 'Japan', lat: 36.2, lon: 138.3 },
+  HK: { zh: '中国香港', en: 'Hong Kong', lat: 22.3, lon: 114.2 },
+  TW: { zh: '中国台湾', en: 'Taiwan', lat: 23.7, lon: 121.0 },
+  MO: { zh: '中国澳门', en: 'Macao', lat: 22.2, lon: 113.5 },
+  SG: { zh: '新加坡', en: 'Singapore', lat: 1.35, lon: 103.8 },
+  GB: { zh: '英国', en: 'United Kingdom', lat: 55.4, lon: -3.4 },
+  DE: { zh: '德国', en: 'Germany', lat: 51.2, lon: 10.4 },
+  FR: { zh: '法国', en: 'France', lat: 46.2, lon: 2.2 },
+  CA: { zh: '加拿大', en: 'Canada', lat: 56.1, lon: -106.3 },
+  AU: { zh: '澳大利亚', en: 'Australia', lat: -25.3, lon: 133.8 },
+  KR: { zh: '韩国', en: 'South Korea', lat: 35.9, lon: 127.8 },
+  NL: { zh: '荷兰', en: 'Netherlands', lat: 52.1, lon: 5.3 },
+  IN: { zh: '印度', en: 'India', lat: 20.6, lon: 79.0 },
+  RU: { zh: '俄罗斯', en: 'Russia', lat: 61.5, lon: 105.3 },
+  BR: { zh: '巴西', en: 'Brazil', lat: -14.2, lon: -51.9 },
+  SE: { zh: '瑞典', en: 'Sweden', lat: 60.1, lon: 18.6 },
+  CH: { zh: '瑞士', en: 'Switzerland', lat: 46.8, lon: 8.2 },
+  MY: { zh: '马来西亚', en: 'Malaysia', lat: 4.2, lon: 101.9 },
+  TH: { zh: '泰国', en: 'Thailand', lat: 15.9, lon: 100.9 },
+  VN: { zh: '越南', en: 'Vietnam', lat: 14.1, lon: 108.3 },
+  ID: { zh: '印度尼西亚', en: 'Indonesia', lat: -0.8, lon: 113.9 },
+  PH: { zh: '菲律宾', en: 'Philippines', lat: 12.9, lon: 121.8 },
+  IT: { zh: '意大利', en: 'Italy', lat: 41.9, lon: 12.6 },
+  ES: { zh: '西班牙', en: 'Spain', lat: 40.5, lon: -3.7 },
+  PL: { zh: '波兰', en: 'Poland', lat: 51.9, lon: 19.1 },
+  UA: { zh: '乌克兰', en: 'Ukraine', lat: 48.4, lon: 31.2 },
+  TR: { zh: '土耳其', en: 'Türkiye', lat: 38.9, lon: 35.2 },
+  AE: { zh: '阿联酋', en: 'United Arab Emirates', lat: 23.4, lon: 53.8 },
+  IL: { zh: '以色列', en: 'Israel', lat: 31.0, lon: 34.8 },
+  MX: { zh: '墨西哥', en: 'Mexico', lat: 23.6, lon: -102.5 },
+  AR: { zh: '阿根廷', en: 'Argentina', lat: -38.4, lon: -63.6 },
+  ZA: { zh: '南非', en: 'South Africa', lat: -30.6, lon: 22.9 },
+  NZ: { zh: '新西兰', en: 'New Zealand', lat: -40.9, lon: 174.9 },
+  IE: { zh: '爱尔兰', en: 'Ireland', lat: 53.1, lon: -7.7 },
+  FI: { zh: '芬兰', en: 'Finland', lat: 61.9, lon: 25.7 },
+  NO: { zh: '挪威', en: 'Norway', lat: 60.5, lon: 8.5 },
+  DK: { zh: '丹麦', en: 'Denmark', lat: 56.3, lon: 9.5 },
+  BE: { zh: '比利时', en: 'Belgium', lat: 50.5, lon: 4.5 },
+  AT: { zh: '奥地利', en: 'Austria', lat: 47.5, lon: 14.5 },
+  CZ: { zh: '捷克', en: 'Czechia', lat: 49.8, lon: 15.5 },
+  PT: { zh: '葡萄牙', en: 'Portugal', lat: 39.4, lon: -8.2 },
+  RO: { zh: '罗马尼亚', en: 'Romania', lat: 45.9, lon: 24.9 },
+  CL: { zh: '智利', en: 'Chile', lat: -35.7, lon: -71.5 },
+  CO: { zh: '哥伦比亚', en: 'Colombia', lat: 4.6, lon: -74.3 },
+  SA: { zh: '沙特阿拉伯', en: 'Saudi Arabia', lat: 23.9, lon: 45.1 },
 }
 
 function projectLonLat(lon, lat) {
@@ -116,17 +116,28 @@ const WORLD_MAP_DOTS = (() => {
   return dots
 })()
 
-function flagFor(code) {
-  const upper = String(code || '').toUpperCase()
-  if (COUNTRY_META[upper]) return COUNTRY_META[upper].flag
-  if (!/^[A-Z]{2}$/.test(upper)) return '🏳️'
-  return String.fromCodePoint(0x1f1e6 + upper.charCodeAt(0) - 65, 0x1f1e6 + upper.charCodeAt(1) - 65)
+function CountryCode({ code }) {
+  const upper = String(code || '').trim().toUpperCase()
+  const normalized = /^[A-Z]{2}$/.test(upper) ? upper : '—'
+  return <span className="fx-country-code" aria-hidden="true">{normalized}</span>
 }
 
+const regionNames = {}
+
 function countryLabel(code, language) {
-  const meta = COUNTRY_META[String(code || '').toUpperCase()]
-  if (!meta) return String(code || '').toUpperCase()
-  return language === 'en' ? meta.en : meta.zh
+  const upper = String(code || '').trim().toUpperCase()
+  const meta = Object.prototype.hasOwnProperty.call(COUNTRY_META, upper) ? COUNTRY_META[upper] : null
+  if (meta) return language === 'en' ? meta.en : meta.zh
+  if (/^[A-Z]{2}$/.test(upper)) {
+    try {
+      const locale = language === 'en' ? 'en' : 'zh-CN'
+      regionNames[locale] ||= new Intl.DisplayNames([locale], { type: 'region' })
+      return regionNames[locale].of(upper) || upper
+    } catch {
+      // Fall back to the region code when localized names are unavailable.
+    }
+  }
+  return upper
 }
 
 function formatNumber(n) {
@@ -394,7 +405,7 @@ function WorldMap({ countries, countryCount, language, t, loading }) {
           </svg>
           {active && (
             <div className="fx-map-tip">
-              <strong>{flagFor(active.code)} {countryLabel(active.code, language)}</strong>
+              <strong><CountryCode code={active.code} /> <span>{countryLabel(active.code, language)}</span></strong>
               <span>{formatNumber(active.views)} {t('次访问', 'visits')}</span>
             </div>
           )}
@@ -413,7 +424,7 @@ function WorldMap({ countries, countryCount, language, t, loading }) {
               {totals.map(({ code, views }) => {
                 return (
                   <li key={code} onMouseEnter={() => setHover(code)} onMouseLeave={() => setHover(null)}>
-                    <span className="fx-country-name">{flagFor(code)} {countryLabel(code, language)}</span>
+                    <span className="fx-country-name" title={countryLabel(code, language)}><CountryCode code={code} /> <span className="fx-country-label">{countryLabel(code, language)}</span></span>
                     <span className="fx-country-bar" aria-hidden="true"><i style={{ width: Math.max(8, (views / topMax) * 100) + '%' }} /></span>
                     <b>{formatNumber(views)}</b>
                   </li>
