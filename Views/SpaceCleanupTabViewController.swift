@@ -675,8 +675,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         volumePill.addSubview(volumeStack)
         NSLayoutConstraint.activate([
             volumePill.heightAnchor.constraint(equalToConstant: 28),
-            volumeStack.leadingAnchor.constraint(equalTo: volumePill.leadingAnchor, constant: 11),
-            volumeStack.trailingAnchor.constraint(equalTo: volumePill.trailingAnchor, constant: -11),
+            volumeStack.leadingAnchor.constraint(equalTo: volumePill.leadingAnchor, constant: LiquidGlassTokens.Spacing.related),
+            volumeStack.trailingAnchor.constraint(equalTo: volumePill.trailingAnchor, constant: -LiquidGlassTokens.Spacing.related),
             volumeStack.centerYAnchor.constraint(equalTo: volumePill.centerYAnchor)
         ])
         volumePill.setContentHuggingPriority(.required, for: .horizontal)
@@ -1237,6 +1237,7 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
     private func setupCleanupBar() {
         cleanupBar.wantsLayer = true
         cleanupBar.layer?.cornerRadius = 10
+        cleanupBar.layer?.cornerCurve = .continuous
 
         cleanupSummaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         cleanupSummaryLabel.textColor = .secondaryLabelColor
@@ -1287,8 +1288,8 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         barStack.translatesAutoresizingMaskIntoConstraints = false
         cleanupBar.addSubview(barStack)
         NSLayoutConstraint.activate([
-            barStack.leadingAnchor.constraint(equalTo: cleanupBar.leadingAnchor, constant: 10),
-            barStack.trailingAnchor.constraint(equalTo: cleanupBar.trailingAnchor, constant: -10),
+            barStack.leadingAnchor.constraint(equalTo: cleanupBar.leadingAnchor, constant: LiquidGlassTokens.Spacing.related),
+            barStack.trailingAnchor.constraint(equalTo: cleanupBar.trailingAnchor, constant: -LiquidGlassTokens.Spacing.related),
             barStack.centerYAnchor.constraint(equalTo: cleanupBar.centerYAnchor)
         ])
         spaceScanMotion.bindSpinner(spinner)

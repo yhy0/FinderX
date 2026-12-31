@@ -1012,6 +1012,7 @@ private final class PetCharacterCardView: NSView {
         sealBadge.wantsLayer = true
         sealBadge.layer?.backgroundColor = NSColor(calibratedRed: 0.78, green: 0.27, blue: 0.17, alpha: 0.90).cgColor
         sealBadge.layer?.cornerRadius = 4
+        sealBadge.layer?.cornerCurve = .continuous
         sealBadge.translatesAutoresizingMaskIntoConstraints = false
         addSubview(sealBadge)
 

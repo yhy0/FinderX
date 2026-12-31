@@ -1,4 +1,19 @@
 import AppKit
+
+private enum GlassMorphMenuGeometry {
+    static let menu = LiquidGlassTokens.ContainerGeometry(
+        outerRadius: LiquidGlassTokens.Radius.menu,
+        inset: LiquidGlassTokens.Spacing.menuInset,
+        contentInset: 10
+    )
+    static var outerRadius: CGFloat { menu.outerRadius }         // 14
+    static var rowInset: CGFloat { menu.inset }                  // 6
+    static var highlightRadius: CGFloat { menu.innerRadius }     // 8
+    static var contentSpine: CGFloat { menu.contentSpine }       // 16
+    static var rowContentInset: CGFloat { menu.contentInset }    // 10 (6 + 10 = 16 from panel edge)
+    static let iconSlotWidth: CGFloat = 16
+    static let iconTextGap: CGFloat = LiquidGlassTokens.Spacing.control // 8
+}
 import QuartzCore
 
 /// 液态玻璃按钮展开菜单条目模型
@@ -193,7 +208,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
 
         let glass = GlassSurfaceView(
             role: .popoverCard,
-            cornerRadius: 14,
+            cornerRadius: GlassMorphMenuGeometry.outerRadius,
             enablesRimGlint: true,
             allowsNonKeyGlint: true
         )
@@ -341,20 +356,27 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                 docView.trailingAnchor.constraint(equalTo: sv.contentView.trailingAnchor),
                 docView.topAnchor.constraint(equalTo: sv.contentView.topAnchor),
 
-                stack.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 6),
-                stack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -6),
+                stack.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: GlassMorphMenuGeometry.rowInset),
+                stack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -GlassMorphMenuGeometry.rowInset),
                 stack.topAnchor.constraint(equalTo: docView.topAnchor, constant: paddingV),
                 stack.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -paddingV)
             ])
         } else {
             container.addSubview(stack)
             NSLayoutConstraint.activate([
-                stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
-                stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
+                stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: GlassMorphMenuGeometry.rowInset),
+                stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -GlassMorphMenuGeometry.rowInset),
                 stack.topAnchor.constraint(equalTo: container.topAnchor, constant: paddingV),
                 footer.map { stack.bottomAnchor.constraint(equalTo: $0.topAnchor, constant: -paddingV) }
                     ?? stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -paddingV)
             ])
+        }
+
+        let menuHasIcons = items.contains { item in
+            if case .action(_, _, let symbol, let image, _, _, _, _) = item.kind {
+                return image != nil || (symbol?.isEmpty == false)
+            }
+            return false
         }
 
         for item in items {
@@ -370,7 +392,8 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                     isSelected: isSelected,
                     isEnabled: isEnabled,
                     trailingHint: item.trailingHint,
-                    reservesCheckmarkSpace: item.reservesCheckmarkSpace
+                    reservesCheckmarkSpace: item.reservesCheckmarkSpace,
+                    reservesIconSpace: menuHasIcons
                 )
                 row.onHoverChanged = { [weak self] hovering in
                     guard let self else { return }
@@ -413,8 +436,8 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                 wrapper.addSubview(line)
                 NSLayoutConstraint.activate([
                     wrapper.heightAnchor.constraint(equalToConstant: 9),
-                    line.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 8),
-                    line.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -8),
+                    line.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: GlassMorphMenuGeometry.rowContentInset),
+                    line.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -GlassMorphMenuGeometry.rowContentInset),
                     line.centerYAnchor.constraint(equalTo: wrapper.centerYAnchor),
                     line.heightAnchor.constraint(equalToConstant: 0.5)
                 ])
@@ -747,7 +770,8 @@ final class GlassMorphMenuRowView: NSView {
         isSelected: Bool,
         isEnabled: Bool,
         trailingHint: String? = nil,
-        reservesCheckmarkSpace: Bool = false
+        reservesCheckmarkSpace: Bool = false,
+        reservesIconSpace: Bool = false
     ) {
         self.isEnabled = isEnabled
         super.init(frame: .zero)
@@ -761,7 +785,8 @@ final class GlassMorphMenuRowView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
 
-        highlightLayer.cornerRadius = 8
+        highlightLayer.cornerRadius = GlassMorphMenuGeometry.highlightRadius
+        highlightLayer.cornerCurve = .continuous
         highlightLayer.opacity = 0
         layer?.addSublayer(highlightLayer)
 
@@ -769,7 +794,9 @@ final class GlassMorphMenuRowView: NSView {
         heightAnchor.constraint(equalToConstant: rowHeight).isActive = true
 
         var leadingAnchorTarget: NSLayoutXAxisAnchor = leadingAnchor
-        var leadingPadding: CGFloat = 10
+        var leadingPadding: CGFloat = reservesIconSpace
+            ? (GlassMorphMenuGeometry.rowContentInset + GlassMorphMenuGeometry.iconSlotWidth + GlassMorphMenuGeometry.iconTextGap)
+            : GlassMorphMenuGeometry.rowContentInset
 
         if let image {
             let iv = NSImageView()
@@ -1104,7 +1131,7 @@ final class GlassMorphMenuKeyboardFooter: NSView {
 
     override func layout() {
         super.layout()
-        let inset = LiquidGlassTokens.Spacing.related
+        let inset = GlassMorphMenuGeometry.contentSpine
         let available = max(0, bounds.width - inset * 2)
         let font = label.font ?? NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
         let options = candidates
@@ -1119,8 +1146,8 @@ final class GlassMorphMenuKeyboardFooter: NSView {
         let hairline = 1 / scale
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        separator.frame = NSRect(x: LiquidGlassTokens.Spacing.control, y: bounds.height - hairline,
-                                 width: max(0, bounds.width - LiquidGlassTokens.Spacing.control * 2),
+        separator.frame = NSRect(x: inset, y: bounds.height - hairline,
+                                 width: max(0, bounds.width - inset * 2),
                                  height: hairline)
         CATransaction.commit()
     }

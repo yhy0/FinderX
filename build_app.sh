@@ -30,7 +30,7 @@ if [[ "$NATIVE_ACTIVITYKIT" == "1" ]]; then
 fi
 EXACT_TAG="$(git -C "$PROJECT_DIR" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
 APP_VERSION="${APP_VERSION:-${EXACT_TAG#v}}"
-APP_VERSION="${APP_VERSION:-0.7.3}"
+APP_VERSION="${APP_VERSION:-0.7.4}"
 # 单调递增构建号：优先采用外部传入的 BUILD_NUMBER，其次回退到 Git 提交计数，最后安全兜底 1。
 GIT_COMMIT_COUNT="$(git -C "$PROJECT_DIR" rev-list --count HEAD 2>/dev/null || true)"
 APP_BUILD_NUMBER="${BUILD_NUMBER:-${GIT_COMMIT_COUNT:-1}}"

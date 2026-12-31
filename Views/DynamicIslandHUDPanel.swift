@@ -136,6 +136,7 @@ final class ReadableLiquidGlassCapsuleView: NSView {
     required init?(coder: NSCoder) { nil }
 
     #if DEBUG
+    var testCornerRadius: CGFloat { currentCornerRadius }
     var testNativeStyle: Int? { dockSurface.glassView.nativeGlassStyleForTesting }
     var testUsesDockGlass: Bool { dockSurface.glassView.usesSystemDockMaterialForTesting
         && dockSurface.glassView.resolvedMaterial == .liquidGlass && dockSurface.glassView.resolvedClarity == 1 && !dockSurface.isHidden }
@@ -3643,7 +3644,7 @@ final class DynamicIslandHUD {
             }
             activateOnly(view, in: host)
             view.configure(convertURLs: convertURLs, attachedToBlackNotch: activeNotch != nil)
-            glassView?.setCornerRadius(20)
+            glassView?.setCornerRadius(DynamicIslandDropZoneView.dropZoneGeometry.outerRadius)
             let sz = CGSize(width: convertURLs == nil ? 356 : 368, height: 68)
             lastStableExpandedWidth = sz.width
             return sz
@@ -4179,7 +4180,11 @@ final class DynamicIslandHUD {
 
 /// 严守单轮廓规范：物理黑刘海内仅使用纯黑底 + 语义浅槽高亮，绝不嵌套第二层毛玻璃。
 @MainActor
-private final class DynamicIslandDropZoneView: NSView {
+final class DynamicIslandDropZoneView: NSView {
+    static let dropZoneGeometry = LiquidGlassTokens.ContainerGeometry(
+        outerRadius: LiquidGlassTokens.Radius.popover,
+        inset: LiquidGlassTokens.Spacing.control
+    )
     enum Zone: Int, CaseIterable {
         case shelf = 0
         case airDrop = 1
@@ -4222,7 +4227,8 @@ private final class DynamicIslandDropZoneView: NSView {
             self.zone = zone
             super.init(frame: .zero)
             wantsLayer = true
-            layer?.cornerRadius = 11
+            layer?.cornerRadius = DynamicIslandDropZoneView.dropZoneGeometry.innerRadius
+            layer?.cornerCurve = .continuous
             layer?.cornerCurve = .continuous
             registerForDraggedTypes([.fileURL])
 
@@ -4377,7 +4383,7 @@ private final class DynamicIslandDropZoneView: NSView {
 
         for zone in Zone.allCases {
             let slot = DropSlotView(zone: zone)
-            slot.heightAnchor.constraint(equalToConstant: 54).isActive = true
+            slot.heightAnchor.constraint(equalToConstant: 52).isActive = true
             slot.onDrop = { [weak self] z, urls in
                 self?.onDropFiles?(z, urls)
             }
@@ -4393,12 +4399,12 @@ private final class DynamicIslandDropZoneView: NSView {
         addSubview(convertBarStack)
 
         NSLayoutConstraint.activate([
-            dropZonesStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            dropZonesStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            dropZonesStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.dropZoneGeometry.inset),
+            dropZonesStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.dropZoneGeometry.inset),
             dropZonesStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            convertBarStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            convertBarStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            convertBarStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.dropZoneGeometry.inset),
+            convertBarStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.dropZoneGeometry.inset),
             convertBarStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }

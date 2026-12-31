@@ -247,6 +247,7 @@ final class SpaceTreemapView: NSView {
         visual.title.isHidden = finalSize.width < 54 || finalSize.height < 26
         visual.size.isHidden = finalSize.width < 54 || finalSize.height < 40
         visual.root.cornerRadius = min(6,min(finalSize.width,finalSize.height)*0.25)
+        visual.root.cornerCurve = .continuous
         style(visual, for: tile)
     }
 

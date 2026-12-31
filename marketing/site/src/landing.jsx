@@ -238,7 +238,7 @@ function LandingApp() {
             </a>
           </div>
           <p className="landing-facts">
-            v0.7.3 &nbsp;·&nbsp; macOS 13+ &nbsp;·&nbsp; Apple Silicon &amp; Intel &nbsp;·&nbsp; GPL-3.0
+            v0.7.4 &nbsp;·&nbsp; macOS 13+ &nbsp;·&nbsp; Apple Silicon &amp; Intel &nbsp;·&nbsp; GPL-3.0
           </p>
 
           <div className="obsidian-window lit seo-glass landing-shot-frame">
@@ -399,7 +399,7 @@ function LandingApp() {
           <div className="get-center">
             <h2 className="get-title">Finder X</h2>
             <p className="get-facts">
-              v0.7.3 &nbsp;·&nbsp; macOS 13+ &nbsp;·&nbsp; Apple Silicon &amp; Intel &nbsp;·&nbsp; {t('开源免费', 'Free & Open Source')}
+              v0.7.4 &nbsp;·&nbsp; macOS 13+ &nbsp;·&nbsp; Apple Silicon &amp; Intel &nbsp;·&nbsp; {t('开源免费', 'Free & Open Source')}
             </p>
 
             <div className="get-cta-wrap">

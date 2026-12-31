@@ -326,5 +326,186 @@ final class SpotlightQuickSearchTests:XCTestCase {
         XCTAssertEqual(opened.last?.0,true)
         XCTAssertEqual(opened.last?.1,"")
     }
+
+    @MainActor
+    private func clipboardPanelFixture(_ items: @escaping (String?) -> [ClipboardItem]) -> SpotlightSearchPanel {
+        let panel = panelFixture()
+        panel.clipboardPrefixFetchForTesting = { search in items(search) }
+        return panel
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool, timeout: TimeInterval = 3) {
+        let end = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+
+    @MainActor
+    func testClipboardPrefixRightPreviewShowsContentAndResetsForOtherResults() throws {
+        let body = "Quarterly test plan\nsecond line of the clipboard body"
+        let text = clipItem("txt", preview: body)
+        let code = clipItem("code", preview: "{\n  \"name\": \"test\"\n}")
+        let color = clipItem("color", preview: "#3366FF", kind: .color)
+        let imageDir = FileManager.default.temporaryDirectory.appendingPathComponent("FinderX-SpotlightClip-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: imageDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: imageDir) }
+        let imageURL = imageDir.appendingPathComponent("clip.png")
+        let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 24, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: imageURL)
+        var image = clipItem("img", preview: "image", kind: .image)
+        image = ClipboardItem(eventID: "img", contentID: "img", uniqueHash: "img", kind: .image,
+            pasteboardTypeRaw: NSPasteboard.PasteboardType.png.rawValue, storageKind: .file,
+            inlineText: nil, filePath: imageURL.path, previewText: "clip.png", ocrText: nil,
+            byteSize: 100, lineCount: 0, sourceAppName: "Fixture Source", sourceBundleID: "invalid.finderx.fixture",
+            sourceAppPath: "", createdAt: Date(), isPinned: false, categoryTag: "")
+        let file = clipItem("file", preview: "/tmp/FinderX Fixture/report.pdf\n/tmp/FinderX Fixture/notes.txt", kind: .file)
+
+        let panel = clipboardPanelFixture { _ in [text, code, color, image, file] }
+        defer { panel.orderOut(nil); panel.close() }
+        panel.installPrefixQueryFixtureForTesting("cb test")
+        waitUntil { panel.displayedResultIDsForTesting.count == 5 }
+        XCTAssertEqual(panel.displayedResultIDsForTesting, ["clipboard:txt", "clipboard:code", "clipboard:color", "clipboard:img", "clipboard:file"])
+        XCTAssertTrue(panel.previewPaneIsVisibleForTesting)
+
+        panel.selectSyntheticResultForBenchmark(at: 0)
+        var state = panel.previewPaneClipboardStateForTesting
+        XCTAssertTrue(state.textVisible, "Text clipboard rows must render their body in the right preview")
+        XCTAssertEqual(state.text, body)
+        XCTAssertFalse(state.textIsMonospaced)
+        XCTAssertFalse(state.swatchVisible)
+
+        panel.selectSyntheticResultForBenchmark(at: 1)
+        state = panel.previewPaneClipboardStateForTesting
+        XCTAssertTrue(state.textVisible)
+        XCTAssertTrue(state.textIsMonospaced, "Code-like clipboard text uses a monospaced font")
+
+        panel.selectSyntheticResultForBenchmark(at: 2)
+        state = panel.previewPaneClipboardStateForTesting
+        XCTAssertTrue(state.swatchVisible)
+        XCTAssertEqual(state.swatchLabel, "#3366FF")
+        XCTAssertFalse(state.textVisible)
+
+        panel.selectSyntheticResultForBenchmark(at: 3)
+        waitUntil { !panel.previewPaneClipboardStateForTesting.imageIsSymbol }
+        state = panel.previewPaneClipboardStateForTesting
+        XCTAssertTrue(state.imageVisible)
+        XCTAssertFalse(state.imageIsSymbol, "Image clipboard rows show the real thumbnail, not the generic symbol")
+        XCTAssertFalse(state.textVisible)
+        XCTAssertFalse(state.swatchVisible)
+
+        panel.selectSyntheticResultForBenchmark(at: 4)
+        state = panel.previewPaneClipboardStateForTesting
+        XCTAssertTrue(state.imageVisible)
+        XCTAssertTrue(state.path.contains("/tmp/FinderX Fixture/report.pdf"))
+        XCTAssertTrue(state.path.contains("/tmp/FinderX Fixture/notes.txt"))
+
+        // Back to text, then leave clipboard mode: no stale clipboard content.
+        panel.selectSyntheticResultForBenchmark(at: 0)
+        XCTAssertTrue(panel.previewPaneClipboardStateForTesting.textVisible)
+        panel.installPrefixQueryFixtureForTesting("clean browser")
+        XCTAssertEqual(panel.displayedResultIDsForTesting.first, "maintenance:clean")
+        state = panel.previewPaneClipboardStateForTesting
+        XCTAssertFalse(state.textVisible)
+        XCTAssertEqual(state.text, "")
+        XCTAssertFalse(state.swatchVisible)
+        XCTAssertTrue(state.imageIsSymbol)
+    }
+
+    @MainActor
+    func testClipboardPrefixSpaceTypesWhileEditingAndPreviewsWhileNavigating() throws {
+        let items = [clipItem("a", preview: "alpha test"), clipItem("b", preview: "beta test"), clipItem("c", preview: "gamma test")]
+        let panel = clipboardPanelFixture { search in
+            guard let search else { return items }
+            return items.filter { $0.previewText.localizedCaseInsensitiveContains(search) }
+        }
+        defer { panel.orderOut(nil); panel.close(); FilePreviewController.shared.closeEntryPreviewIfOwned(by: panel) }
+        panel.installPrefixQueryFixtureForTesting("cb")
+        waitUntil { panel.displayedResultIDsForTesting.count == 3 }
+        panel.focusSearchFieldForTesting()
+        let input = panel.appGridInputForKeyboardTesting
+        let editor = try XCTUnwrap(input.currentEditor() as? NSTextView)
+        // Focusing selects all text; put the caret at the end like continued typing.
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+
+        func key(_ code: UInt16, _ chars: String, mods: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
+                characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code))
+            panel.sendEvent(event)
+        }
+        func type(_ string: String) throws {
+            for ch in string {
+                if ch == " " { try key(49, " ") } else { editor.insertText(String(ch), replacementRange: editor.selectedRange()) }
+            }
+        }
+        // Typing "cb test": the space right after the prefix is a literal space.
+        XCTAssertFalse(panel.isNavigatingResultsForTesting)
+        try key(49, " ")
+        XCTAssertEqual(panel.searchTextForTesting, "cb ")
+        XCTAssertFalse(previewOpen())
+        try type("test")
+        XCTAssertEqual(panel.searchTextForTesting, "cb test")
+        waitUntil { panel.displayedResultIDsForTesting.count == 3 }
+        XCTAssertEqual(panel.displayedResultIDsForTesting, ["clipboard:a", "clipboard:b", "clipboard:c"])
+
+        // Dedicated preview shortcuts work even while typing (no navigation yet).
+        func previewOpen() -> Bool { FilePreviewController.shared.hasVisibleEntryPreview(ownedBy: panel) }
+        try key(49, " ", mods: .shift)
+        waitUntil { previewOpen() }
+        XCTAssertTrue(previewOpen(), "Shift-Space previews the selected clipboard item while typing")
+        XCTAssertEqual(panel.searchTextForTesting, "cb test")
+        FilePreviewController.shared.closeEntryPreviewIfOwned(by: panel)
+        waitUntil { !previewOpen() }
+        panel.orderFrontRegardless()
+        panel.focusSearchFieldForTesting()
+        try key(16, "y", mods: .command)
+        waitUntil { previewOpen() }
+        XCTAssertTrue(previewOpen(), "Command-Y previews the selected clipboard item")
+        XCTAssertEqual(panel.searchTextForTesting, "cb test")
+        FilePreviewController.shared.closeEntryPreviewIfOwned(by: panel)
+        waitUntil { !previewOpen() }
+        panel.orderFrontRegardless()
+        panel.focusSearchFieldForTesting()
+
+        // Arrow navigation + Space opens the clipboard Quick Look without typing.
+        try key(125, "\u{F701}", mods: [.numericPad, .function])
+        XCTAssertTrue(panel.isNavigatingResultsForTesting)
+        XCTAssertEqual(panel.selectedSearchResultIDForBenchmark, "clipboard:b")
+        try key(49, " ")
+        XCTAssertEqual(panel.searchTextForTesting, "cb test", "Space while navigating must not leak into the query")
+        waitUntil { previewOpen() }
+        XCTAssertTrue(previewOpen(), "Space while navigating previews the selected clipboard item")
+        FilePreviewController.shared.closeEntryPreviewIfOwned(by: panel)
+        waitUntil { !previewOpen() }
+        panel.orderFrontRegardless()
+        panel.focusSearchFieldForTesting()
+        XCTAssertEqual(panel.displayedResultIDsForTesting, ["clipboard:a", "clipboard:b", "clipboard:c"])
+
+        // Typing after navigating returns to editing; Space is literal again.
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+        try type("s")
+        XCTAssertFalse(panel.isNavigatingResultsForTesting)
+        try key(49, " ")
+        XCTAssertEqual(panel.searchTextForTesting, "cb tests ")
+        XCTAssertFalse(previewOpen())
+    }
+
+    @MainActor
+    func testClipboardPrefixQueryFiltersItemsAndPlainSpaceNeverPreviewsFiles() throws {
+        let items = [clipItem("a", preview: "alpha"), clipItem("b", preview: "beta test note"), clipItem("c", preview: "gamma")]
+        var requested: [String?] = []
+        let panel = panelFixture()
+        defer { panel.orderOut(nil); panel.close() }
+        panel.clipboardPrefixFetchForTesting = { search in
+            requested.append(search)
+            guard let search else { return items }
+            return items.filter { $0.previewText.localizedCaseInsensitiveContains(search) }
+        }
+        panel.installPrefixQueryFixtureForTesting("cb test")
+        waitUntil { panel.displayedResultIDsForTesting == ["clipboard:b"] }
+        XCTAssertEqual(requested.last!, Optional("test"))
+        XCTAssertEqual(panel.displayedResultIDsForTesting, ["clipboard:b"])
+    }
     #endif
 }

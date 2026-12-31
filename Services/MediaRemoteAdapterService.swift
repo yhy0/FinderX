@@ -36,7 +36,14 @@ struct MediaRemoteSnapshot: Equatable, Sendable {
 
         let artist = (payload["artist"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let playing: Bool
-        if let flag = payload["playing"] as? Bool {
+        // QQ Music 11.12 leaves kMRMediaRemoteNowPlayingInfoPlaybackRate at 1
+        // after pausing (elapsed time also resets to 0), so the rate alone
+        // reports a paused player as playing. MRNowPlayingRequest.localIsPlaying
+        // is the system Now Playing application's real transport state; prefer
+        // it whenever the bridge supplies it.
+        if let live = payload["applicationIsPlaying"] as? Bool {
+            playing = live
+        } else if let flag = payload["playing"] as? Bool {
             playing = flag
         } else if let rate = (payload["playbackRate"] as? NSNumber)?.doubleValue {
             playing = rate > 0.01
@@ -601,6 +608,14 @@ final class MediaRemoteAdapterService {
                     let elapsed = num("kMRMediaRemoteNowPlayingInfoElapsedTime");
                     let rate = num("kMRMediaRemoteNowPlayingInfoPlaybackRate");
                     let playing = (rate !== null) ? (rate > 0.01) : false;
+                    let applicationIsPlaying = (() => {
+                        try {
+                            const live = reqCls.localIsPlaying;
+                            if (live === true || live === false) return live;
+                            if (typeof live === "number") return live !== 0;
+                        } catch (e) {}
+                        return null;
+                    })();
                     let bundleIdentifier = "";
                     let appName = "";
                     try {
@@ -631,6 +646,7 @@ final class MediaRemoteAdapterService {
                         elapsedTime: elapsed,
                         playbackRate: rate,
                         playing: playing,
+                        applicationIsPlaying: applicationIsPlaying,
                         bundleIdentifier: bundleIdentifier,
                         appName: appName,
                         artworkData: artworkData

@@ -137,7 +137,7 @@ final class PixelInputHeatmapView: NSView {
             rankLabel.widthAnchor.constraint(equalToConstant: 18).isActive = true
             badge.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .bold)
             badge.alignment = .center; badge.textColor = .white; badge.wantsLayer = true
-            badge.layer?.cornerRadius = 3; badge.layer?.borderWidth = 1
+            badge.layer?.cornerRadius = 3; badge.layer?.cornerCurve = .continuous; badge.layer?.borderWidth = 1
             badge.layer?.borderColor = NSColor.black.withAlphaComponent(0.35).cgColor
             badge.widthAnchor.constraint(equalToConstant: 44).isActive = true
             count.font = .monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
@@ -772,6 +772,7 @@ private final class SecureInputWarningBanner: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
         layer?.borderWidth = 1
 
         if let img = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: nil) {

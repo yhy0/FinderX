@@ -248,6 +248,9 @@ final class SpatialDockMediaService {
     private var lastQQProbe: TimeInterval = -.infinity
     private var lastQQDiscovery: TimeInterval = -.infinity
     private var qqContinuity = SpatialQQMusicPolicy.Continuity()
+    /// Last system Now Playing transport state while QQ Music was the Now
+    /// Playing application. nil when the feed belongs to another player.
+    private var qqRemotePlaying: Bool?
     private var runningSources: Set<SpatialMediaSource> = []
     private var preferredRunningSource: SpatialMediaSource?
     private var lastRunningDiscovery: TimeInterval = -.infinity
@@ -442,6 +445,7 @@ final class SpatialDockMediaService {
             qqQueue.async { [qqControls] in qqControls.reset() }
         }
         lastQQProbe = -.infinity; qqContinuity = .init()
+        qqRemotePlaying = nil
         qqTarget=nil;qqOutput=nil;qqReceivedSignal=false
         if state.tracks[.qqMusic] != nil {state.receive(nil,source:.qqMusic);publish()}
     }
@@ -559,8 +563,9 @@ final class SpatialDockMediaService {
 
     private func receiveQQPlayback(_ playback: SpatialQQMusicPolicy.Playback, output: Bool?,
                                    previous: SpatialMediaTrack?, now: TimeInterval, emit: Bool) {
-        let track = qqContinuity.resolve(playback, output: output, previous: previous,
-                                         now: now, keepsPaused: keepsPaused)
+        let resolved = qqContinuity.resolve(playback, output: output, previous: previous,
+                                            now: now, keepsPaused: keepsPaused)
+        let track = SpatialQQRemotePlaybackPolicy.reconcile(resolved, remotePlaying: qqRemotePlaying)
         guard track != previous else { return }
         state.receive(track, source: .qqMusic)
         if let track, emit || SpatialMediaRecoveryPolicy.changedSongOrPlayback(previous, track) {
@@ -584,6 +589,11 @@ final class SpatialDockMediaService {
     func recoveryFixtureReceiveQQ(_ playback: SpatialQQMusicPolicy.Playback, output: Bool?, at now: TimeInterval) {
         receiveQQPlayback(playback, output: output, previous: state.tracks[.qqMusic], now: now, emit: false)
     }
+    func recoveryFixtureReceiveRemote(_ snapshot: MediaRemoteSnapshot?) {
+        receiveMediaRemoteSnapshot(snapshot)
+    }
+    var recoveryFixtureQQTrack: SpatialMediaTrack? { state.tracks[.qqMusic] }
+    var recoveryFixtureSystemTrack: SpatialMediaTrack? { state.tracks[.system] }
     #endif
 
     private func seedIfNeeded() {
@@ -670,7 +680,12 @@ final class SpatialDockMediaService {
     /// Receives universal Now Playing updates from MediaRemoteAdapterService
     /// (NetEase Cloud Music, browsers, YouTube Music, IINA, VLC, etc.).
     private func receiveMediaRemoteSnapshot(_ snapshot: MediaRemoteSnapshot?) {
-        guard !distributed.isEmpty else { return }
+        #if DEBUG
+        let fixtureActive = isRecoveryFixture
+        #else
+        let fixtureActive = false
+        #endif
+        guard !distributed.isEmpty || fixtureActive else { return }
         guard let snapshot else {
             if state.tracks[.system] != nil {
                 state.receive(nil, source: .system)
@@ -678,10 +693,22 @@ final class SpatialDockMediaService {
             }
             return
         }
+        let remoteQQ = snapshot.bundleIdentifier.map {
+            SpatialMediaSource.qqMusic.bundleID.caseInsensitiveCompare($0) == .orderedSame
+        } ?? false
+        qqRemotePlaying = remoteQQ ? snapshot.playing : nil
         // Avoid duplicating tracks already handled natively by Apple Music, Spotify, or QQ Music.
         if let bid = snapshot.bundleIdentifier,
            let known = SpatialMediaSource.knownApps.first(where: { $0.bundleID.caseInsensitiveCompare(bid) == .orderedSame }),
            let existing = state.tracks[known] {
+            if known == .qqMusic, let corrected = SpatialQQRemotePlaybackPolicy.reconcile(existing, remotePlaying: qqRemotePlaying),
+               corrected != existing {
+                state.receive(corrected, source: .qqMusic)
+                for callback in Array(eventSubscribers.values) { callback(corrected) }
+                if state.tracks[.system] != nil { state.receive(nil, source: .system) }
+                publish()
+                return
+            }
             // A system feed identifying the same app can expose a new track
             // before its native notification. Keep native transport/metadata
             // authoritative; immediately verify rather than suppress the hint.

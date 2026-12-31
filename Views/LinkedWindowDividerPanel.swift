@@ -388,8 +388,10 @@ private final class LinkedWindowDividerBridgeView: NSView {
             self.capsuleView.setCornerRadius(cornerRadius)
             self.reduceTransparencyLayer.frame = self.capsuleView.contentContainer.bounds
             self.reduceTransparencyLayer.cornerRadius = cornerRadius
+            self.reduceTransparencyLayer.cornerCurve = .continuous
             self.contrastBorderLayer.frame = self.capsuleView.bounds
             self.contrastBorderLayer.cornerRadius = cornerRadius
+            self.contrastBorderLayer.cornerCurve = .continuous
             self.layoutGripDots(in: capsuleRect)
             self.layoutRatioBadge(capsuleRect: capsuleRect)
         }

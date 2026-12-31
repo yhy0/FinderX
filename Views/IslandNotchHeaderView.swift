@@ -69,6 +69,7 @@ final class IslandNotchHeaderView: NSView {
         artwork.imageScaling = .scaleProportionallyUpOrDown
         artwork.wantsLayer = true
         artwork.layer?.cornerRadius = 5
+        artwork.layer?.cornerCurve = .continuous
         artwork.layer?.masksToBounds = true
         trailing.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         trailing.textColor = .white

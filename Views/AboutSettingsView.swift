@@ -64,6 +64,11 @@ enum SupportSponsorResources {
     }
 
     /// Builds a clean, uncropped glass QR code tile preserving each code's original aspect ratio.
+    nonisolated static let qrTileGeometry = LiquidGlassTokens.ContainerGeometry(
+        outerRadius: LiquidGlassTokens.Radius.sectionCard,
+        inset: LiquidGlassTokens.Spacing.control
+    )
+
     static func makeQRTile(
         image: NSImage?,
         title: String,
@@ -74,7 +79,7 @@ enum SupportSponsorResources {
         let tile = AppearanceAwareView()
         tile.translatesAutoresizingMaskIntoConstraints = false
         tile.wantsLayer = true
-        tile.layer?.cornerRadius = 12
+        tile.layer?.cornerRadius = qrTileGeometry.outerRadius
         tile.layer?.cornerCurve = .continuous
         let updateStyle: () -> Void = { [weak tile] in
             tile?.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -92,7 +97,7 @@ enum SupportSponsorResources {
         imageView.imageAlignment = .alignCenter
         imageView.image = image
         imageView.wantsLayer = true
-        imageView.layer?.cornerRadius = 8
+        imageView.layer?.cornerRadius = qrTileGeometry.innerRadius
         imageView.layer?.cornerCurve = .continuous
         imageView.layer?.masksToBounds = true
 
@@ -126,10 +131,10 @@ enum SupportSponsorResources {
             tile.widthAnchor.constraint(equalToConstant: width),
             imageView.widthAnchor.constraint(equalToConstant: width - 16),
             imageView.heightAnchor.constraint(equalToConstant: imageHeight),
-            stack.topAnchor.constraint(equalTo: tile.topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(equalTo: tile.bottomAnchor, constant: -8),
-            stack.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -8)
+            stack.topAnchor.constraint(equalTo: tile.topAnchor, constant: qrTileGeometry.inset),
+            stack.bottomAnchor.constraint(equalTo: tile.bottomAnchor, constant: -qrTileGeometry.inset),
+            stack.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: qrTileGeometry.inset),
+            stack.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -qrTileGeometry.inset)
         ])
         return tile
     }

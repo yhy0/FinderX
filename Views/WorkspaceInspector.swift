@@ -6,7 +6,8 @@ private final class InspectorPreviewBoxView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = LiquidGlassTokens.Radius.card
+        layer?.cornerCurve = .continuous
         updateColors()
     }
 

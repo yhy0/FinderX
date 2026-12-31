@@ -162,7 +162,8 @@ enum DesignSystemComplianceAudit {
             for view in views {
                 if let card=view as? SpaceRoundedCardView, let radius=card.layer?.cornerRadius {
                     result.cardCount+=1
-                    if abs(radius-LiquidGlassTokens.Radius.small)>0.5 && abs(radius-LiquidGlassTokens.Radius.card)>0.5 {
+                    let isExplicitConcentric = card.explicitGeometry.map { abs(radius - $0.outerRadius) <= 0.5 } ?? false
+                    if !isExplicitConcentric && abs(radius-LiquidGlassTokens.Radius.small)>0.5 && abs(radius-LiquidGlassTokens.Radius.card)>0.5 {
                         result.inconsistentCardRadius+=1
                         append("card radius \(radius)")
                     }

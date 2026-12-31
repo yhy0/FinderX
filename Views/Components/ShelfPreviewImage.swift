@@ -158,6 +158,7 @@ final class ShelfPreviewImageView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.cornerRadius = isThumbnail ? min(5, min(artworkView.frame.width, artworkView.frame.height) * 0.24) : 0
+        layer.cornerCurve = .continuous
         layer.masksToBounds = isThumbnail
         layer.borderWidth = isThumbnail ? 1 / (window?.backingScaleFactor ?? 2) : 0
         effectiveAppearance.performAsCurrentDrawingAppearance {

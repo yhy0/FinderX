@@ -120,7 +120,7 @@ final class FileOutlineView: NSOutlineView {
             : NSColor.black.withAlphaComponent(isLiquidGlass ? 0.032 : 0.040)
         let horizontalInset: CGFloat = 6
         let verticalInset: CGFloat = 1.5
-        let cornerRadius: CGFloat = 7
+        let cornerRadius: CGFloat = LiquidGlassTokens.Radius.concentric(outer: LiquidGlassTokens.SplitPane.cornerRadius, inset: LiquidGlassTokens.Spacing.control)
 
         let step = rowHeight + intercellSpacing.height
         guard step > 0 else { return }

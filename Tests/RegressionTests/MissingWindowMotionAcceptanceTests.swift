@@ -401,10 +401,10 @@ final class MissingWindowMotionAcceptanceTests: XCTestCase {
                         print("WINDOW_CARD_NATIVE_CAPTURE \(name) status=\(capture.terminationStatus)")
                     }
                 }
-                XCTAssertEqual(root.bounds.height, profiles == nil ? 96 : 186, accuracy: 1)
+                XCTAssertEqual(root.bounds.height, profiles == nil ? 92 : 182, accuracy: 1)
                 if caseName == "pair" {
                     XCTAssertLessThanOrEqual(root.bounds.width, 318)
-                    XCTAssertGreaterThanOrEqual(root.bounds.width, 286)
+                    XCTAssertGreaterThanOrEqual(root.bounds.width, 280)
                 } else { XCTAssertLessThanOrEqual(root.bounds.width, 530) }
                 print("WINDOW_CARD_LAYOUT \(caseName) \(name) \(root.bounds.size)")
             }

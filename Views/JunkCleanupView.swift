@@ -910,7 +910,11 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private let landingMaintenanceBtn = SpacePillButton(title: L("系统维护工具箱", "Maintenance"), symbol: "wrench.and.screwdriver", tone: .subtle)
 
     // History & Trend Stats Card inside Landing View
-    private let historyCard = SpaceRoundedCardView(cornerRadius: LiquidGlassTokens.Radius.card, showsBorder: true)
+    private static let nestedSectionGeometry = LiquidGlassTokens.ContainerGeometry(
+        outerRadius: LiquidGlassTokens.Radius.sectionCard,
+        inset: LiquidGlassTokens.Spacing.tight
+    )
+    private let historyCard = SpaceRoundedCardView(geometry: JunkCleanupView.nestedSectionGeometry, showsBorder: true)
     private let totalFreedValueLabel = RollingNumberLabel(
         initialText: "0 B",
         font: RollingNumberLabel.makeRoundedTabularFont(size: 18, weight: .bold),
@@ -1652,8 +1656,8 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         NSLayoutConstraint.activate([
             vStack.topAnchor.constraint(equalTo: historyCard.topAnchor, constant: 14),
             vStack.bottomAnchor.constraint(equalTo: historyCard.bottomAnchor, constant: -14),
-            vStack.leadingAnchor.constraint(equalTo: historyCard.leadingAnchor, constant: 16),
-            vStack.trailingAnchor.constraint(equalTo: historyCard.trailingAnchor, constant: -16),
+            vStack.leadingAnchor.constraint(equalTo: historyCard.leadingAnchor, constant: LiquidGlassTokens.Spacing.related),
+            vStack.trailingAnchor.constraint(equalTo: historyCard.trailingAnchor, constant: -LiquidGlassTokens.Spacing.related),
 
             kpiRow.widthAnchor.constraint(equalTo: vStack.widthAnchor),
             insightRow.widthAnchor.constraint(equalTo: vStack.widthAnchor),
@@ -1854,12 +1858,12 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         actionBar.addSubview(actionFlow)
         actionBar.addSubview(scanProgressBar)
         NSLayoutConstraint.activate([
-            actionFlow.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: 14),
-            actionFlow.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -14),
+            actionFlow.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: LiquidGlassTokens.Spacing.related),
+            actionFlow.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -LiquidGlassTokens.Spacing.related),
             actionFlow.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
 
-            scanProgressBar.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: 14),
-            scanProgressBar.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -14),
+            scanProgressBar.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: LiquidGlassTokens.Spacing.related),
+            scanProgressBar.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -LiquidGlassTokens.Spacing.related),
             scanProgressBar.bottomAnchor.constraint(equalTo: actionBar.bottomAnchor, constant: -1),
             scanProgressBar.heightAnchor.constraint(equalToConstant: 3)
         ])

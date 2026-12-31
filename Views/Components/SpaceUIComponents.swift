@@ -138,6 +138,7 @@ final class VolumeCapacityBar: NSView {
 /// Clean adaptive light/dark card container: crisp and flat at rest (no permanent milky sheen/glow stacks),
 /// while interactive cards reveal a subtle hover micro-lift, cursor-tracked surface lens spotlight, and rim glint.
 final class SpaceRoundedCardView: NSView {
+    let explicitGeometry: LiquidGlassTokens.ContainerGeometry?
     private let cornerRadius: CGFloat
     private let showsBorder: Bool
     private let isInteractive: Bool
@@ -159,12 +160,28 @@ final class SpaceRoundedCardView: NSView {
     private static let spotlightRadius: CGFloat = 120
 
     init(cornerRadius: CGFloat = LiquidGlassTokens.Radius.card, showsBorder: Bool = true, isInteractive: Bool = false, castsShadow: Bool = false, groupedCell: Bool = false) {
+        self.explicitGeometry = nil
         self.cornerRadius = cornerRadius <= LiquidGlassTokens.Radius.small ? LiquidGlassTokens.Radius.small : LiquidGlassTokens.Radius.card
         self.showsBorder = showsBorder
         self.isInteractive = isInteractive
         self.castsShadow = castsShadow
         self.groupedCell = groupedCell
         super.init(frame: .zero)
+        commonInit()
+    }
+
+    init(geometry: LiquidGlassTokens.ContainerGeometry, showsBorder: Bool = true, isInteractive: Bool = false, castsShadow: Bool = false, groupedCell: Bool = false) {
+        self.explicitGeometry = geometry
+        self.cornerRadius = geometry.outerRadius
+        self.showsBorder = showsBorder
+        self.isInteractive = isInteractive
+        self.castsShadow = castsShadow
+        self.groupedCell = groupedCell
+        super.init(frame: .zero)
+        commonInit()
+    }
+
+    private func commonInit() {
         wantsLayer = true
         configureLayer()
         if !groupedCell { setupTopSpecularLayer() }
@@ -357,6 +374,7 @@ final class SpaceRoundedCardView: NSView {
         if let host = opticalHostLayer {
             host.frame = bounds
             host.cornerRadius = cornerRadius
+            host.cornerCurve = .continuous
         }
         CATransaction.commit()
         if let rim = rimGlintView, let flow = flowBorderView,
@@ -2680,22 +2698,22 @@ extension SpaceRoundedCardView {
 
             NSLayoutConstraint.activate([
                 topRow.topAnchor.constraint(equalTo: card.topAnchor, constant: grouped ? 8 : 12),
-                topRow.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-                topRow.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -14),
+                topRow.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: LiquidGlassTokens.Spacing.related),
+                topRow.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -LiquidGlassTokens.Spacing.related),
 
                 upperSpacer.topAnchor.constraint(equalTo: topRow.bottomAnchor),
                 upperSpacer.heightAnchor.constraint(greaterThanOrEqualToConstant: grouped ? 2 : 4),
 
                 valueView.topAnchor.constraint(equalTo: upperSpacer.bottomAnchor),
-                valueView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-                valueView.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -14),
+                valueView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: LiquidGlassTokens.Spacing.related),
+                valueView.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -LiquidGlassTokens.Spacing.related),
 
                 lowerSpacer.topAnchor.constraint(equalTo: valueView.bottomAnchor),
                 lowerSpacer.heightAnchor.constraint(equalTo: upperSpacer.heightAnchor),
 
                 footLabel.topAnchor.constraint(equalTo: lowerSpacer.bottomAnchor),
-                footLabel.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-                footLabel.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+                footLabel.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: LiquidGlassTokens.Spacing.related),
+                footLabel.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -LiquidGlassTokens.Spacing.related),
                 footLabel.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: grouped ? -8 : -12)
             ])
         } else {

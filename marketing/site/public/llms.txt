@@ -4,7 +4,7 @@
 
 > Finder X 是免费、GPL-3.0 开源的原生 macOS 多分区文件管理器与访达替代品，使用 Swift 与 AppKit 开发（非 Electron），支持 2/3/4 分区工作区与液态玻璃界面，并内置磁盘空间分析与垃圾清理、文件暂存架、剪贴板历史、目录对比与同步、系统状态监控和 Spatial Dock。需要 macOS 13 及以上，支持 Apple Silicon 与 Intel。
 
-- Current version / 当前版本: v0.7.3
+- Current version / 当前版本: v0.7.4
 - Official site / 官网: https://finderx.fireline.fun/
 - Source code / 源码: https://github.com/yhy0/FinderX
 - Downloads / 下载: https://github.com/yhy0/FinderX/releases/latest

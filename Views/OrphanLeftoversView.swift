@@ -265,8 +265,8 @@ final class OrphanLeftoversView: NSView, NSTableViewDataSource, NSTableViewDeleg
         barStack.translatesAutoresizingMaskIntoConstraints = false
         actionBar.addSubview(barStack)
         NSLayoutConstraint.activate([
-            barStack.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: 10),
-            barStack.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -10),
+            barStack.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor, constant: LiquidGlassTokens.Spacing.related),
+            barStack.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor, constant: -LiquidGlassTokens.Spacing.related),
             barStack.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor)
         ])
         scanMotion.attachProgressBar(to: actionBar, edge: .bottom, height: 3)

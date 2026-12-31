@@ -347,6 +347,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         let box = AppearanceAwareView()
         box.wantsLayer = true
         box.layer?.cornerRadius = 8
+        box.layer?.cornerCurve = .continuous
         let updateBg: () -> Void = { [weak box] in
             box?.effectiveAppearance.performAsCurrentDrawingAppearance {
                 box?.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor

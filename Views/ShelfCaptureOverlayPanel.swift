@@ -303,6 +303,7 @@ final class ShelfCaptureOverlayController: NSObject {
             badge.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
             badge.alignmentMode = .center
             badge.cornerRadius = 9
+            badge.cornerCurve = .continuous
             badge.contentsScale = screen.backingScaleFactor
             badge.frame = CGRect(x: dropletSize - 28, y: dropletSize - 22, width: 24, height: 18)
             droplet.addSublayer(badge)

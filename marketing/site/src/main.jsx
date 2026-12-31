@@ -249,7 +249,7 @@ function App() {
                 <span>{t('下载 Finder X', 'Download Finder X')}</span>
               </EngravedEyeButton>
               <span className="orbit-wing right" aria-hidden="true" />
-              <span className="orbit-meta">v0.7.3 · macOS 13+</span>
+              <span className="orbit-meta">v0.7.4 · macOS 13+</span>
             </div>
           </div>
 

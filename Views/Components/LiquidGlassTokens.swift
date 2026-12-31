@@ -55,10 +55,26 @@ enum NativeControlShape {
 // MARK: - Design System Tokens
 
 enum LiquidGlassTokens {
-    /// 2-tier corner radius tokens across the app.
+    /// Corner radius tokens and concentric derivation helpers across the app.
     enum Radius {
         static let small: CGFloat = 6
         static let card: CGFloat = 10
+
+        static let largePanel: CGFloat = 26
+        static let primaryPanel: CGFloat = 22
+        static let popover: CGFloat = 20
+        static let menu: CGFloat = 14
+        static let sectionCard: CGFloat = 14
+
+        /// Derives an inner corner radius concentric with `outer` when inset by `inset`.
+        static func concentric(outer: CGFloat, inset: CGFloat, min minimum: CGFloat = 4) -> CGFloat {
+            max(minimum, outer - inset)
+        }
+
+        /// Full capsule corner radius for a rectangle of `size`.
+        static func capsule(_ size: CGSize) -> CGFloat {
+            max(0, min(size.width, size.height) / 2)
+        }
     }
 
     /// Semantic spacing scale: short label/icon relationships, controls in
@@ -67,10 +83,51 @@ enum LiquidGlassTokens {
     /// intentional optical corrections rather than rounding them globally.
     enum Spacing {
         static let tight: CGFloat = 4
+        static let menuInset: CGFloat = 6
         static let control: CGFloat = 8
         static let related: CGFloat = 12
         static let inset: CGFloat = 16
         static let section: CGFloat = 24
+    }
+
+    /// Concentric container geometry describing an outer surface, its inner
+    /// padding/inset, derived inner corner radius, and optional content alignment spine.
+    struct ContainerGeometry: Equatable {
+        let outerRadius: CGFloat
+        let inset: CGFloat
+        let minimumInnerRadius: CGFloat
+        let contentInset: CGFloat
+
+        init(
+            outerRadius: CGFloat,
+            inset: CGFloat,
+            minimumInnerRadius: CGFloat = 4,
+            contentInset: CGFloat = 0
+        ) {
+            self.outerRadius = outerRadius
+            self.inset = inset
+            self.minimumInnerRadius = minimumInnerRadius
+            self.contentInset = contentInset
+        }
+
+        var innerRadius: CGFloat {
+            Radius.concentric(outer: outerRadius, inset: inset, min: minimumInnerRadius)
+        }
+
+        /// Distance from the container's leading/trailing edge to the shared content alignment spine.
+        var contentSpine: CGFloat {
+            inset + contentInset
+        }
+
+        /// Derives a nested child container geometry starting from this container's `innerRadius`.
+        func nested(inset childInset: CGFloat, minimumInnerRadius: CGFloat = 4, contentInset: CGFloat = 0) -> ContainerGeometry {
+            ContainerGeometry(
+                outerRadius: innerRadius,
+                inset: childInset,
+                minimumInnerRadius: minimumInnerRadius,
+                contentInset: contentInset
+            )
+        }
     }
 
     /// 3-tier typography scale (secondary, body, display title).

@@ -225,6 +225,7 @@ final class PixelPetPanel: NSPanel {
 
         bubbleContainer.wantsLayer = true
         bubbleContainer.layer?.cornerRadius = 9
+        bubbleContainer.layer?.cornerCurve = .continuous
         bubbleContainer.layer?.borderWidth = 0.75
         bubbleContainer.isHidden = true
         bubbleContainer.translatesAutoresizingMaskIntoConstraints = false

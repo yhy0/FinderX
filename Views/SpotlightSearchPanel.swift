@@ -133,6 +133,20 @@ private enum CommandResultItem: Equatable {
     }
 }
 
+// MARK: - Concentric Geometry & Alignment Spine
+
+private enum SpotlightGeometry {
+    static let expandedPanel = LiquidGlassTokens.ContainerGeometry(
+        outerRadius: LiquidGlassTokens.Radius.primaryPanel,
+        inset: LiquidGlassTokens.Spacing.control,
+        contentInset: 10
+    )
+    static var outerRadius: CGFloat { expandedPanel.outerRadius }
+    static var rowInset: CGFloat { expandedPanel.inset }
+    static var innerRadius: CGFloat { expandedPanel.innerRadius }
+    static var contentSpine: CGFloat { expandedPanel.contentSpine }
+}
+
 // MARK: - Circular Liquid Glass Action Bubble (Collapsed Bar Trailing Buttons)
 
 private final class SpotlightActionBubbleView: NSView {
@@ -394,7 +408,7 @@ private final class SpotlightResultRowView: NSView {
     required init?(coder: NSCoder) { nil }
 
     private func setupSubviews(isHero: Bool) {
-        bgLayer.cornerRadius = 11
+        bgLayer.cornerRadius = SpotlightGeometry.innerRadius
         bgLayer.cornerCurve = .continuous
         layer?.addSublayer(bgLayer)
 
@@ -439,7 +453,7 @@ private final class SpotlightResultRowView: NSView {
 
         let iconSize: CGFloat = isHero ? 36 : 32
         NSLayoutConstraint.activate([
-            iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: SpotlightGeometry.contentSpine),
             iconContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconContainer.widthAnchor.constraint(equalToConstant: iconSize),
             iconContainer.heightAnchor.constraint(equalToConstant: iconSize),
@@ -457,7 +471,7 @@ private final class SpotlightResultRowView: NSView {
             subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
             subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeContainer.leadingAnchor, constant: -10),
 
-            trailingLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            trailingLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -SpotlightGeometry.contentSpine),
             trailingLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             badgeContainer.trailingAnchor.constraint(equalTo: trailingLabel.leadingAnchor, constant: -8),
@@ -667,7 +681,7 @@ private final class SpotlightResultRowView: NSView {
 
     override func layout() {
         super.layout()
-        let frame = bounds.insetBy(dx: 8, dy: 2)
+        let frame = bounds.insetBy(dx: SpotlightGeometry.rowInset, dy: 2)
         if bgLayer.frame != frame {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -760,7 +774,7 @@ private final class SpotlightAppTileView: NSView {
     private(set) var index: Int
     private var representedApp: InstalledAppEntry
     private let bgLayer = CALayer()
-    private let flowBorderView = BorderFlowLightView(cornerRadius: 14, restingLineWidth: 1.25)
+    private let flowBorderView = BorderFlowLightView(cornerRadius: SpotlightGeometry.innerRadius, restingLineWidth: 1.25)
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
     private var trackingAreaRef: NSTrackingArea?
@@ -786,7 +800,7 @@ private final class SpotlightAppTileView: NSView {
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        bgLayer.cornerRadius = 14
+        bgLayer.cornerRadius = SpotlightGeometry.innerRadius
         bgLayer.cornerCurve = .continuous
         layer?.addSublayer(bgLayer)
 
@@ -954,7 +968,7 @@ private final class SpotlightSectionHeaderView: NSView {
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: SpotlightGeometry.contentSpine),
             label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
         ])
     }
@@ -984,6 +998,14 @@ private final class SpotlightPreviewPaneView: NSView {
     private var currentPathToken: String?
     private var thumbnailTask: Task<Void, Never>?
 
+    // Clipboard content preview (mirrors the clipboard drawer's card body).
+    private let clipboardScroll = NSScrollView()
+    private let clipboardTextView = NSTextView()
+    private let clipboardSwatch = NSView()
+    private let clipboardSwatchLabel = NSTextField(labelWithString: "")
+    private var clipboardThumbnailRequest: ClipboardThumbnailRequest?
+    private var clipboardPreviewToken: String?
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -995,7 +1017,7 @@ private final class SpotlightPreviewPaneView: NSView {
 
     private func setupUI() {
         thumbCard.wantsLayer = true
-        thumbCard.layer?.cornerRadius = 14
+        thumbCard.layer?.cornerRadius = SpotlightGeometry.innerRadius
         thumbCard.layer?.cornerCurve = .continuous
         thumbCard.layer?.masksToBounds = true
         thumbCard.translatesAutoresizingMaskIntoConstraints = false
@@ -1004,6 +1026,43 @@ private final class SpotlightPreviewPaneView: NSView {
         thumbImageView.imageScaling = .scaleProportionallyUpOrDown
         thumbImageView.translatesAutoresizingMaskIntoConstraints = false
         thumbCard.addSubview(thumbImageView)
+
+        clipboardTextView.isEditable = false
+        clipboardTextView.isSelectable = true
+        clipboardTextView.drawsBackground = false
+        clipboardTextView.textContainerInset = NSSize(width: 8, height: 8)
+        clipboardTextView.isVerticallyResizable = true
+        clipboardTextView.isHorizontallyResizable = false
+        clipboardTextView.autoresizingMask = [.width]
+        clipboardTextView.minSize = NSSize(width: 0, height: 0)
+        clipboardTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        clipboardTextView.textContainer?.widthTracksTextView = true
+        clipboardTextView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        clipboardScroll.documentView = clipboardTextView
+        clipboardScroll.drawsBackground = false
+        clipboardScroll.hasVerticalScroller = true
+        clipboardScroll.autohidesScrollers = true
+        clipboardScroll.scrollerStyle = .overlay
+        clipboardScroll.borderType = .noBorder
+        clipboardScroll.translatesAutoresizingMaskIntoConstraints = false
+        clipboardScroll.isHidden = true
+        thumbCard.addSubview(clipboardScroll)
+
+        clipboardSwatch.wantsLayer = true
+        clipboardSwatch.layer?.cornerRadius = 10
+        clipboardSwatch.layer?.cornerCurve = .continuous
+        clipboardSwatch.layer?.borderWidth = 0.75
+        clipboardSwatch.translatesAutoresizingMaskIntoConstraints = false
+        clipboardSwatch.isHidden = true
+        thumbCard.addSubview(clipboardSwatch)
+
+        clipboardSwatchLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
+        clipboardSwatchLabel.textColor = .labelColor
+        clipboardSwatchLabel.alignment = .center
+        clipboardSwatchLabel.lineBreakMode = .byTruncatingMiddle
+        clipboardSwatchLabel.translatesAutoresizingMaskIntoConstraints = false
+        clipboardSwatchLabel.isHidden = true
+        thumbCard.addSubview(clipboardSwatchLabel)
 
         titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
         titleLabel.textColor = .labelColor
@@ -1017,6 +1076,7 @@ private final class SpotlightPreviewPaneView: NSView {
         kindBadge.alignment = .center
         kindBadge.wantsLayer = true
         kindBadge.layer?.cornerRadius = 5
+        kindBadge.layer?.cornerCurve = .continuous
         kindBadge.translatesAutoresizingMaskIntoConstraints = false
 
         metaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -1071,6 +1131,19 @@ private final class SpotlightPreviewPaneView: NSView {
             thumbImageView.widthAnchor.constraint(lessThanOrEqualTo: thumbCard.widthAnchor, constant: -12),
             thumbImageView.heightAnchor.constraint(lessThanOrEqualTo: thumbCard.heightAnchor, constant: -12),
 
+            clipboardScroll.leadingAnchor.constraint(equalTo: thumbCard.leadingAnchor),
+            clipboardScroll.trailingAnchor.constraint(equalTo: thumbCard.trailingAnchor),
+            clipboardScroll.topAnchor.constraint(equalTo: thumbCard.topAnchor),
+            clipboardScroll.bottomAnchor.constraint(equalTo: thumbCard.bottomAnchor),
+
+            clipboardSwatch.centerXAnchor.constraint(equalTo: thumbCard.centerXAnchor),
+            clipboardSwatch.centerYAnchor.constraint(equalTo: thumbCard.centerYAnchor, constant: -12),
+            clipboardSwatch.widthAnchor.constraint(equalToConstant: 76),
+            clipboardSwatch.heightAnchor.constraint(equalToConstant: 76),
+            clipboardSwatchLabel.topAnchor.constraint(equalTo: clipboardSwatch.bottomAnchor, constant: 8),
+            clipboardSwatchLabel.leadingAnchor.constraint(equalTo: thumbCard.leadingAnchor, constant: 8),
+            clipboardSwatchLabel.trailingAnchor.constraint(equalTo: thumbCard.trailingAnchor, constant: -8),
+
             titleLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
             metaLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
             pathLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor)
@@ -1094,6 +1167,121 @@ private final class SpotlightPreviewPaneView: NSView {
                 ? NSColor.white.withAlphaComponent(0.10)
                 : NSColor.black.withAlphaComponent(0.07)).cgColor
             kindBadge.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.06).cgColor
+            clipboardSwatch.layer?.borderColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.22)
+                : NSColor.black.withAlphaComponent(0.14)).cgColor
+        }
+    }
+
+    /// Hides every clipboard-only preview subview so no stale text, image or
+    /// swatch leaks into another result type.
+    private func resetClipboardPreview() {
+        clipboardThumbnailRequest?.cancel()
+        clipboardThumbnailRequest = nil
+        clipboardPreviewToken = nil
+        clipboardScroll.isHidden = true
+        clipboardTextView.string = ""
+        clipboardSwatch.isHidden = true
+        clipboardSwatchLabel.isHidden = true
+        clipboardSwatchLabel.stringValue = ""
+        thumbImageView.isHidden = false
+    }
+
+    private func showClipboardText(_ text: String, monospaced: Bool, color: NSColor) {
+        thumbImageView.isHidden = true
+        thumbImageView.image = nil
+        clipboardScroll.isHidden = false
+        clipboardTextView.font = monospaced
+            ? .monospacedSystemFont(ofSize: 11, weight: .regular)
+            : .systemFont(ofSize: 12, weight: .regular)
+        clipboardTextView.textColor = color
+        clipboardTextView.string = text
+        clipboardTextView.scroll(.zero)
+    }
+
+    private func showClipboardSymbol(_ item: ClipboardItem) {
+        thumbImageView.isHidden = false
+        let cfg = NSImage.SymbolConfiguration(pointSize: 44, weight: .medium)
+        thumbImageView.image = NSImage(systemSymbolName: item.kind.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        thumbImageView.contentTintColor = item.kind.accentColor
+    }
+
+    private func showClipboardImage(_ image: NSImage) {
+        clipboardScroll.isHidden = true
+        thumbImageView.isHidden = false
+        SpotlightIconHydrator.shared.cancel(thumbImageView)
+        thumbImageView.contentTintColor = nil
+        thumbImageView.image = image
+    }
+
+    private func loadClipboardThumbnail(for item: ClipboardItem) {
+        if let cached = item.cachedThumbnailImage(maxPixelSize: 320) {
+            showClipboardImage(cached)
+            return
+        }
+        let token = item.eventID
+        clipboardThumbnailRequest = item.loadThumbnailImageAsync(maxPixelSize: 320) { [weak self] thumb in
+            guard let self, self.clipboardPreviewToken == token, let thumb else { return }
+            self.showClipboardImage(thumb)
+        }
+    }
+
+    private static func clipboardTextLooksLikeCode(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) { return true }
+        if trimmed.hasPrefix("<") && trimmed.hasSuffix(">") { return true }
+        if trimmed.contains("\n") && trimmed.contains(";") { return true }
+        if trimmed.contains("{\n") || trimmed.contains("\n}") { return true }
+        let indented = text.components(separatedBy: "\n").filter { $0.hasPrefix("    ") || $0.hasPrefix("\t") }.count
+        return indented >= 2
+    }
+
+    private func updateClipboardPreview(_ item: ClipboardItem) {
+        clipboardPreviewToken = item.eventID
+        switch item.kind {
+        case .text, .richText, .link:
+            var text = item.resolvedPlainText()
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = item.previewText }
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                showClipboardSymbol(item)
+                return
+            }
+            if text.count > 20000 { text = String(text.prefix(20000)) + "…" }
+            let isLink = item.kind == .link
+            showClipboardText(text, monospaced: !isLink && Self.clipboardTextLooksLikeCode(text),
+                              color: isLink ? .linkColor : .labelColor)
+        case .image:
+            showClipboardSymbol(item)
+            loadClipboardThumbnail(for: item)
+        case .color:
+            if let color = item.parsedColor() {
+                thumbImageView.isHidden = true
+                thumbImageView.image = nil
+                clipboardSwatch.isHidden = false
+                clipboardSwatchLabel.isHidden = false
+                clipboardSwatch.layer?.backgroundColor = color.cgColor
+                clipboardSwatchLabel.stringValue = item.previewText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            } else {
+                let text = item.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty { showClipboardSymbol(item) } else { showClipboardText(text, monospaced: true, color: .labelColor) }
+            }
+        case .file:
+            let urls = item.resolvedFileURLs()
+            if item.mayHaveImageThumbnail {
+                showClipboardSymbol(item)
+                loadClipboardThumbnail(for: item)
+            } else if let first = urls.first {
+                thumbImageView.contentTintColor = nil
+                thumbImageView.image = FileIconCache.shared.icon(forPath: first.path, pointSize: 64)
+            } else {
+                showClipboardSymbol(item)
+            }
+            let paths = urls.isEmpty ? item.previewText : urls.map(\.path).joined(separator: "\n")
+            if !paths.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pathLabel.stringValue = paths
+                pathLabel.toolTip = paths
+            }
         }
     }
 
@@ -1101,6 +1289,8 @@ private final class SpotlightPreviewPaneView: NSView {
         thumbnailTask?.cancel()
         thumbnailTask = nil
         SpotlightIconHydrator.shared.cancel(thumbImageView)
+        resetClipboardPreview()
+        pathLabel.toolTip = nil
         guard let item else {
             currentPathToken = nil
             thumbImageView.image = nil
@@ -1236,6 +1426,7 @@ private final class SpotlightPreviewPaneView: NSView {
             let cfg = NSImage.SymbolConfiguration(pointSize: 44, weight: .medium)
             thumbImageView.image = NSImage(systemSymbolName: item.kind.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
             thumbImageView.contentTintColor = item.kind.accentColor
+            updateClipboardPreview(item)
 
         case .maintenance(let entry):
             currentPathToken = nil
@@ -1269,6 +1460,30 @@ private final class SpotlightPreviewPaneView: NSView {
             thumbImageView.contentTintColor = .systemIndigo
         }
     }
+
+    #if DEBUG
+    struct ClipboardPreviewStateForTesting {
+        let text: String
+        let textVisible: Bool
+        let textIsMonospaced: Bool
+        let imageVisible: Bool
+        let imageIsSymbol: Bool
+        let swatchVisible: Bool
+        let swatchLabel: String
+        let path: String
+    }
+    var clipboardPreviewStateForTesting: ClipboardPreviewStateForTesting {
+        ClipboardPreviewStateForTesting(
+            text: clipboardTextView.string,
+            textVisible: !clipboardScroll.isHidden,
+            textIsMonospaced: clipboardTextView.font?.isFixedPitch ?? false,
+            imageVisible: !thumbImageView.isHidden && thumbImageView.image != nil,
+            imageIsSymbol: thumbImageView.contentTintColor != nil,
+            swatchVisible: !clipboardSwatch.isHidden,
+            swatchLabel: clipboardSwatchLabel.stringValue,
+            path: pathLabel.stringValue)
+    }
+    #endif
 
     private func loadPreviewThumbnail(for url: URL, isDirectory: Bool) {
         thumbImageView.contentTintColor = nil
@@ -1407,6 +1622,18 @@ final class SpotlightSearchPanel: NSPanel,
     var clipboardPrefixActivationForTesting: ((ClipboardItem) -> Void)?
     var maintenanceOpenForTesting: ((Bool, String, URL?) -> Void)?
     var displayedResultIDsForTesting: [String] { displayItems.map(\.stableID) }
+    var isNavigatingResultsForTesting: Bool { isNavigatingResults }
+    var searchTextForTesting: String { searchInput.stringValue }
+    var previewPaneClipboardStateForTesting: (text: String, textVisible: Bool, textIsMonospaced: Bool, imageVisible: Bool, imageIsSymbol: Bool, swatchVisible: Bool, swatchLabel: String, path: String) {
+        previewPane.layoutSubtreeIfNeeded()
+        let s = previewPane.clipboardPreviewStateForTesting
+        return (s.text, s.textVisible, s.textIsMonospaced, s.imageVisible, s.imageIsSymbol, s.swatchVisible, s.swatchLabel, s.path)
+    }
+    var previewPaneIsVisibleForTesting: Bool { !previewPane.isHidden }
+    func focusSearchFieldForTesting() {
+        makeKey()
+        makeFirstResponder(searchInput)
+    }
     #endif
     private var isCapturingWindowCommandTarget = false
     private var queryGeneration = 0
@@ -2357,8 +2584,8 @@ final class SpotlightSearchPanel: NSPanel,
             clearButton.widthAnchor.constraint(equalToConstant: 22),
             clearButton.heightAnchor.constraint(equalToConstant: 22),
 
-            topRow.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 18),
-            topRow.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16),
+            topRow.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: SpotlightGeometry.contentSpine),
+            topRow.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -SpotlightGeometry.contentSpine),
             topRow.centerYAnchor.constraint(equalTo: topBar.centerYAnchor)
         ])
 
@@ -2535,8 +2762,8 @@ final class SpotlightSearchPanel: NSPanel,
             expandedContainer.heightAnchor.constraint(equalToConstant: Self.expandedWindowHeight - 8 - Self.collapsedBarHeight),
 
             subHeaderBar.topAnchor.constraint(equalTo: expandedContainer.topAnchor, constant: 2),
-            subHeaderBar.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 16),
-            subHeaderBar.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -16),
+            subHeaderBar.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: SpotlightGeometry.contentSpine),
+            subHeaderBar.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -SpotlightGeometry.contentSpine),
             subHeaderBar.heightAnchor.constraint(equalToConstant: 32),
 
             topDivider.topAnchor.constraint(equalTo: subHeaderBar.bottomAnchor, constant: 6),
@@ -2571,8 +2798,8 @@ final class SpotlightSearchPanel: NSPanel,
             footerDivider.bottomAnchor.constraint(equalTo: footerStack.topAnchor, constant: -6),
             footerDivider.heightAnchor.constraint(equalToConstant: 1),
 
-            footerStack.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 16),
-            footerStack.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -16),
+            footerStack.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: SpotlightGeometry.contentSpine),
+            footerStack.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -SpotlightGeometry.contentSpine),
             footerStack.bottomAnchor.constraint(equalTo: expandedContainer.bottomAnchor, constant: -8),
             footerStack.heightAnchor.constraint(equalToConstant: 24)
         ])
@@ -2638,7 +2865,10 @@ final class SpotlightSearchPanel: NSPanel,
         let targetWinH = expanded ? Self.expandedWindowHeight : Self.collapsedWindowHeight
         let targetGlassW = expanded ? (Self.expandedWindowWidth - 8) : Self.collapsedCapsuleWidth
         let targetGlassH = expanded ? (Self.expandedWindowHeight - 8) : Self.collapsedBarHeight
-        let targetCorner: CGFloat = expanded ? 22 : 28
+        let collapsedCorner = LiquidGlassTokens.Radius.capsule(
+            CGSize(width: Self.collapsedCapsuleWidth, height: Self.collapsedBarHeight)
+        )
+        let targetCorner: CGFloat = expanded ? SpotlightGeometry.outerRadius : collapsedCorner
 
         mainGlass.setCornerRadius(targetCorner)
         bubblesStack.isHidden = expanded
@@ -3136,13 +3366,27 @@ final class SpotlightSearchPanel: NSPanel,
             }
             if handlePhysicalResultKey(event) { return }
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let isPreviewShortcut = (mods.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "y")
-                || (event.keyCode == 49 && mods.contains(.shift))
+            let previewVisible = FilePreviewController.shared.hasVisibleEntryPreview(ownedBy: self)
+            let isPreviewShortcut = (mods == .command && event.charactersIgnoringModifiers?.lowercased() == "y")
+                || (event.keyCode == 49 && mods == .shift)
+            // Plain Space is Quick Look only while the person is navigating the
+            // results (or a preview is already open). While typing it must stay
+            // a literal space, e.g. "cb test" or "gh foo bar".
             let isSpaceWhenNavigating = event.keyCode == 49
-                && mods.isDisjoint(with: [.command, .option, .control])
-                && (isNavigatingResults || FilePreviewController.shared.hasVisibleEntryPreview(ownedBy: self) || searchInput.stringValue.isEmpty)
+                && mods.isDisjoint(with: [.command, .option, .control, .shift])
+                && (isNavigatingResults || previewVisible)
             if isPreviewShortcut || isSpaceWhenNavigating {
-                if toggleSelectedFilePreview() {
+                if toggleSelectedPreview() {
+                    return
+                }
+                if isPreviewShortcut {
+                    // A dedicated preview shortcut never types into the query.
+                    return
+                }
+                if isSpaceWhenNavigating, isNavigatingResults, !previewVisible,
+                   selectedIndex >= 0, selectedIndex < displayItems.count {
+                    // Navigating: Space must not leak into the search field for
+                    // rows that have no preview (apps, maintenance, …).
                     return
                 }
             }
@@ -3151,13 +3395,20 @@ final class SpotlightSearchPanel: NSPanel,
     }
 
     @discardableResult
-    private func toggleSelectedFilePreview() -> Bool {
-        guard selectedIndex >= 0, selectedIndex < displayItems.count,
-              let file = displayItems[selectedIndex].fileItem else {
+    private func toggleSelectedPreview() -> Bool {
+        guard selectedIndex >= 0, selectedIndex < displayItems.count else { return false }
+        let urls: [URL]
+        switch displayItems[selectedIndex] {
+        case .file(let file):
+            urls = [file.url]
+        case .clipboard(let item):
+            urls = SpotlightClipboardPreviewFiles.previewURLs(for: item)
+        default:
             return false
         }
+        guard !urls.isEmpty else { return false }
         FilePreviewController.shared.toggle(
-            [file.url],
+            urls,
             relativeTo: self,
             onStepPreview: { [weak self] delta in
                 guard let self else { return nil }
@@ -3169,9 +3420,20 @@ final class SpotlightSearchPanel: NSPanel,
 
     private func stepFilePreview(delta: Int) -> [URL]? {
         guard !displayItems.isEmpty else { return nil }
+        let clipboardMode = selectedIndex >= 0 && selectedIndex < displayItems.count
+            && { if case .clipboard = displayItems[selectedIndex] { return true } else { return false } }()
         var idx = selectedIndex + delta
         while idx >= 0 && idx < displayItems.count {
-            if let file = displayItems[idx].fileItem {
+            if clipboardMode {
+                if case .clipboard(let item) = displayItems[idx] {
+                    let urls = SpotlightClipboardPreviewFiles.previewURLs(for: item)
+                    if !urls.isEmpty {
+                        isNavigatingResults = true
+                        selectItem(at: idx, scrollIntoView: true)
+                        return urls
+                    }
+                }
+            } else if let file = displayItems[idx].fileItem {
                 isNavigatingResults = true
                 selectItem(at: idx, scrollIntoView: true)
                 return [file.url]
@@ -3188,8 +3450,10 @@ final class SpotlightSearchPanel: NSPanel,
             cancelOperation(nil)
             return
         }
-        if event.keyCode == 49, isExpanded {
-            if toggleSelectedFilePreview() {
+        // Reached only when no text editor consumed the key.
+        if event.keyCode == 49, isExpanded,
+           event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
+            if toggleSelectedPreview() {
                 return
             }
         }
@@ -4479,5 +4743,70 @@ enum SpotlightClipboardPresentation {
         if !item.categoryTag.isEmpty { parts.append("#" + item.categoryTag) }
         if item.isPinned { parts.insert(L("已置顶", "Pinned"), at: 0) }
         return parts.joined(separator: " · ")
+    }
+}
+
+
+/// Quick Look sources for clipboard rows in Spotlight, mirroring the clipboard
+/// drawer's Space preview: files preview in place, images use their stored
+/// bitmap, and text-like items are written to a temporary preview file.
+enum SpotlightClipboardPreviewFiles {
+    static func previewURLs(for item: ClipboardItem) -> [URL] {
+        switch item.kind {
+        case .file:
+            let existing = item.resolvedFileURLs().filter { FileManager.default.fileExists(atPath: $0.path) }
+            if !existing.isEmpty { return existing }
+            return write(for: item, text: item.resolvedFileURLs().map(\.path).joined(separator: "\n"), ext: "txt")
+        case .image:
+            if let path = item.filePath, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+                return [URL(fileURLWithPath: path)]
+            }
+            if let data = item.resolvedData() {
+                return write(for: item, data: data, ext: "png")
+            }
+            return []
+        case .richText:
+            if item.storageKind == .file, let path = item.filePath, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+                return [URL(fileURLWithPath: path)]
+            }
+            if item.pasteboardType == .rtf, let data = item.resolvedData() {
+                return write(for: item, data: data, ext: "rtf")
+            }
+            return write(for: item, text: item.resolvedPlainText(), ext: "txt")
+        case .text, .link, .color:
+            let text = item.resolvedPlainText()
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return [] }
+            let ext: String
+            if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+               let data = trimmed.data(using: .utf8), (try? JSONSerialization.jsonObject(with: data)) != nil {
+                ext = "json"
+            } else if trimmed.lowercased().hasPrefix("<!doctype html") || trimmed.lowercased().hasPrefix("<html") {
+                ext = "html"
+            } else if trimmed.hasPrefix("# ") || trimmed.hasPrefix("## ") {
+                ext = "md"
+            } else {
+                ext = "txt"
+            }
+            return write(for: item, text: text, ext: ext)
+        }
+    }
+
+    private static func write(for item: ClipboardItem, text: String, ext: String) -> [URL] {
+        guard let data = text.data(using: .utf8) else { return [] }
+        return write(for: item, data: data, ext: ext)
+    }
+
+    private static func write(for item: ClipboardItem, data: Data, ext: String) -> [URL] {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXClipboardPreview", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safeID = item.contentID.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        let fileURL = dir.appendingPathComponent("Clipboard-\(safeID.prefix(16)).\(ext)")
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            return [fileURL]
+        } catch {
+            return []
+        }
     }
 }

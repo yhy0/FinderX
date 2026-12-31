@@ -268,6 +268,20 @@ enum SpatialQQMusicPolicy {
     }
 }
 
+/// QQ Music's accessibility play/pause label and MediaRemote playbackRate can
+/// both keep reporting playback after the player has paused. The system Now
+/// Playing transport state (MRNowPlayingRequest.localIsPlaying) does not.
+/// When that feed identifies QQ Music itself and reports paused, a QQ track
+/// that still claims to be playing is corrected to paused. A remote "playing"
+/// report never promotes a QQ track, so the verified AX state stays in charge
+/// of resuming.
+enum SpatialQQRemotePlaybackPolicy {
+    static func reconcile(_ track: SpatialMediaTrack?, remotePlaying: Bool?) -> SpatialMediaTrack? {
+        guard let track, track.source == .qqMusic, track.playing, remotePlaying == false else { return track }
+        return track.settingPlayback(false, at: track.updatedAt)
+    }
+}
+
 /// All AX reads and listener changes are confined to the QQ serial queue.
 /// Inspect explicitly named native playback strips, or the exact verified
 /// main window's bottom current-play web card. Never read playlist/library

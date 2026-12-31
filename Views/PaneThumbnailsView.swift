@@ -332,6 +332,7 @@ private final class ThumbnailCell: NSCollectionViewItem {
         let root = AppearanceAwareView()
         root.wantsLayer = true
         root.layer?.cornerRadius = 6
+        root.layer?.cornerCurve = .continuous
         root.onAppearanceChanged = { [weak self] in
             self?.updateSelection()
         }

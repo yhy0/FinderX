@@ -913,6 +913,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             selectionCapsule?.setSuppressed(row == tableView.selectedRow)
             rowView.wantsLayer = true
             rowView.layer?.cornerRadius = 6
+            rowView.layer?.cornerCurve = .continuous
             rowView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.28).cgColor
         }
     }

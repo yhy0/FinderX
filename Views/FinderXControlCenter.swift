@@ -49,7 +49,7 @@ private final class BentoGlassCardView: NSView {
     private var trackingAreaRef: NSTrackingArea?
     var onClick: (() -> Void)?
 
-    init(cornerRadius: CGFloat = 15, interactive: Bool = false) {
+    init(cornerRadius: CGFloat = FinderXControlCenter.panelGeometry.innerRadius, interactive: Bool = false) {
         self.cornerRadius = cornerRadius
         self.interactive = interactive
         super.init(frame: .zero)
@@ -382,6 +382,7 @@ private final class BentoStateTileButton: NSButton {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer?.cornerRadius = pillCornerRadius
+            layer?.cornerCurve = .continuous
             layer?.backgroundColor = bg.cgColor
             layer?.borderWidth = 0.5
             layer?.borderColor = border.cgColor
@@ -871,6 +872,12 @@ final class FinderXControlCenter: NSObject {
 
     // 顶栏与分区一：系统与电源 Bento 双卡（含左卡点击原地展开 1 行温度 + 风扇档位微控）
     private var keepAwakeBadge: NSImageView?
+    nonisolated static let panelGeometry = LiquidGlassTokens.ContainerGeometry(
+        outerRadius: LiquidGlassTokens.Radius.largePanel,
+        inset: LiquidGlassTokens.Spacing.related,
+        contentInset: LiquidGlassTokens.Spacing.related
+    )
+
     private var thermalIconButton: GlassIconCircleButton?
     private var thermalFanRow: BentoGlassCardView?
     private var thermalSummaryLabel: NSTextField?
@@ -1248,7 +1255,7 @@ final class FinderXControlCenter: NSObject {
 
         // 严格坚守单层 ReadableLiquidGlassCapsuleView，绝不在内部嵌套第二层毛玻璃。
         let initialWidth = preferredPanelWidth(for: screen)
-        let glass = ReadableLiquidGlassCapsuleView(cornerRadius: 22, readableControls: true)
+        let glass = ReadableLiquidGlassCapsuleView(cornerRadius: Self.panelGeometry.outerRadius, readableControls: true)
         glass.frame = CGRect(x: 0, y: 0, width: initialWidth, height: 320)
         p.contentView = glass; surface = glass
 
@@ -1259,15 +1266,16 @@ final class FinderXControlCenter: NSObject {
         stack.detachesHiddenViews = true
         stack.translatesAutoresizingMaskIntoConstraints = false
         glass.contentContainer.addSubview(stack)
-        let topInset: CGFloat = notch == nil ? 14 : 16
+        let topInset: CGFloat = notch == nil ? Self.panelGeometry.inset : 16
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: glass.contentContainer.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: glass.contentContainer.trailingAnchor, constant: -14),
+            stack.leadingAnchor.constraint(equalTo: glass.contentContainer.leadingAnchor, constant: Self.panelGeometry.inset),
+            stack.trailingAnchor.constraint(equalTo: glass.contentContainer.trailingAnchor, constant: -Self.panelGeometry.inset),
             stack.topAnchor.constraint(equalTo: glass.contentContainer.topAnchor, constant: topInset)])
         if let notch {
             let lip = NSView(); lip.wantsLayer = true
             lip.layer?.backgroundColor = NSColor.black.cgColor
             lip.layer?.cornerRadius = 4
+            lip.layer?.cornerCurve = .continuous
             lip.layer?.maskedCorners = [.layerMinXMinYCorner,.layerMaxXMinYCorner]
             lip.translatesAutoresizingMaskIntoConstraints = false
             glass.contentContainer.addSubview(lip)
@@ -1410,7 +1418,7 @@ final class FinderXControlCenter: NSObject {
         }
         headerViews += [settings, more]
         let headerRow = row(headerViews, spacing: 6)
-        headerRow.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
+        headerRow.edgeInsets = NSEdgeInsets(top: 0, left: Self.panelGeometry.contentInset, bottom: 0, right: 0)
         line(stack, headerRow, height: 26)
         if live {
             installPeekSensor(on: headerRow) { [weak self] inside in self?.hoverPeek(.calendar, inside) }
@@ -1421,7 +1429,7 @@ final class FinderXControlCenter: NSObject {
         }
 
         // 分区一：系统与电源 Bento 双卡（左右并排 2 张等高圆角玻璃卡）
-        let sysCard = BentoGlassCardView(cornerRadius: 15, interactive: live)
+        let sysCard = BentoGlassCardView(cornerRadius: Self.panelGeometry.innerRadius, interactive: live)
         if live {
             sysCard.onClick = { [weak self] in self?.toggleThermalFanRow() }
             sysCard.toolTip = L("点击展开温度与风扇档位微控", "Click to toggle temperature & fan controls")
@@ -1449,8 +1457,8 @@ final class FinderXControlCenter: NSObject {
 
         NSLayoutConstraint.activate([
             sysTopRow.topAnchor.constraint(equalTo: sysCard.topAnchor, constant: 9),
-            sysTopRow.leadingAnchor.constraint(equalTo: sysCard.leadingAnchor, constant: 11),
-            sysTopRow.trailingAnchor.constraint(equalTo: sysCard.trailingAnchor, constant: -8),
+            sysTopRow.leadingAnchor.constraint(equalTo: sysCard.leadingAnchor, constant: Self.panelGeometry.contentInset),
+            sysTopRow.trailingAnchor.constraint(equalTo: sysCard.trailingAnchor, constant: -Self.panelGeometry.contentInset),
             sysTopRow.heightAnchor.constraint(equalToConstant: 18),
 
             ring.topAnchor.constraint(equalTo: sysTopRow.bottomAnchor, constant: 4),
@@ -1460,7 +1468,7 @@ final class FinderXControlCenter: NSObject {
         ])
 
         // 右卡：电源与电池（电量 + 功率/续航副文 + 2 枚苹果原味状态磁贴按钮）
-        let powerCard = BentoGlassCardView(cornerRadius: 15)
+        let powerCard = BentoGlassCardView(cornerRadius: Self.panelGeometry.innerRadius)
         let batIcon = NSImageView(
             image: NSImage(systemSymbolName: "battery.75percent", accessibilityDescription: L("电池", "Battery"))?
                 .withSymbolConfiguration(.init(pointSize: 13.5, weight: .semibold)) ?? NSImage()
@@ -1516,17 +1524,17 @@ final class FinderXControlCenter: NSObject {
 
             NSLayoutConstraint.activate([
                 battTopRow.topAnchor.constraint(equalTo: powerCard.topAnchor, constant: 9),
-                battTopRow.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: 10),
-                battTopRow.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -10),
+                battTopRow.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: Self.panelGeometry.contentInset),
+                battTopRow.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -Self.panelGeometry.contentInset),
                 battTopRow.heightAnchor.constraint(equalToConstant: 18),
 
                 detail.topAnchor.constraint(equalTo: battTopRow.bottomAnchor, constant: 2),
-                detail.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: 11),
-                detail.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -10),
+                detail.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: Self.panelGeometry.contentInset),
+                detail.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -Self.panelGeometry.contentInset),
                 detail.heightAnchor.constraint(equalToConstant: 14),
 
-                togglesRow.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: 9),
-                togglesRow.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -9),
+                togglesRow.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: Self.panelGeometry.contentInset),
+                togglesRow.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -Self.panelGeometry.contentInset),
                 togglesRow.bottomAnchor.constraint(equalTo: powerCard.bottomAnchor, constant: -9),
                 togglesRow.heightAnchor.constraint(equalToConstant: 26)
             ])
@@ -1535,12 +1543,12 @@ final class FinderXControlCenter: NSObject {
             detail.stringValue = L("电池守护", "Power Guard")
             NSLayoutConstraint.activate([
                 battTopRow.topAnchor.constraint(equalTo: powerCard.topAnchor, constant: 14),
-                battTopRow.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: 11),
-                battTopRow.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -10),
+                battTopRow.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: Self.panelGeometry.contentInset),
+                battTopRow.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -Self.panelGeometry.contentInset),
 
                 detail.topAnchor.constraint(equalTo: battTopRow.bottomAnchor, constant: 4),
-                detail.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: 11),
-                detail.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -10)
+                detail.leadingAnchor.constraint(equalTo: powerCard.leadingAnchor, constant: Self.panelGeometry.contentInset),
+                detail.trailingAnchor.constraint(equalTo: powerCard.trailingAnchor, constant: -Self.panelGeometry.contentInset)
             ])
         }
 
@@ -1559,7 +1567,7 @@ final class FinderXControlCenter: NSObject {
 
         // 原地展开的 1 行温度 + 风扇档位 Bento 微卡（默认隐藏占 0pt，关闭面板自动收起）
         if live {
-            let thermalBox = BentoGlassCardView(cornerRadius: 13)
+            let thermalBox = BentoGlassCardView(cornerRadius: Self.panelGeometry.innerRadius)
             let tIcon = NSImageView(
                 image: NSImage(systemSymbolName: "fanblades.fill", accessibilityDescription: L("散热", "Thermal"))?
                     .withSymbolConfiguration(.init(pointSize: 11.5, weight: .semibold)) ?? NSImage()
@@ -1598,8 +1606,8 @@ final class FinderXControlCenter: NSObject {
             tRow.translatesAutoresizingMaskIntoConstraints = false
             thermalBox.addSubview(tRow)
             NSLayoutConstraint.activate([
-                tRow.leadingAnchor.constraint(equalTo: thermalBox.leadingAnchor, constant: 11),
-                tRow.trailingAnchor.constraint(equalTo: thermalBox.trailingAnchor, constant: -9),
+                tRow.leadingAnchor.constraint(equalTo: thermalBox.leadingAnchor, constant: Self.panelGeometry.contentInset),
+                tRow.trailingAnchor.constraint(equalTo: thermalBox.trailingAnchor, constant: -Self.panelGeometry.contentInset),
                 tRow.centerYAnchor.constraint(equalTo: thermalBox.centerYAnchor)
             ])
             thermalFanRow = thermalBox
@@ -1609,7 +1617,7 @@ final class FinderXControlCenter: NSObject {
         }
 
         // 分区二-A：「显示」Bento 卡片 + 满槽圆润液态玻璃胶囊滑块
-        let displayCard = BentoGlassCardView(cornerRadius: 15)
+        let displayCard = BentoGlassCardView(cornerRadius: Self.panelGeometry.innerRadius)
         let displayInner = NSStackView()
         displayInner.orientation = .vertical
         displayInner.alignment = .leading
@@ -1648,7 +1656,7 @@ final class FinderXControlCenter: NSObject {
 
         // 分区二-B：「声音」Bento 卡片 + 满槽液态玻璃音量滑块 + 无截断无灰框原地输出切换（仅 live 挂载以保持 fixture 滑块断言一致）
         if live {
-            let soundCard = BentoGlassCardView(cornerRadius: 15)
+            let soundCard = BentoGlassCardView(cornerRadius: Self.panelGeometry.innerRadius)
             // 使用 detachesHiddenViews 垂直栈托管常规音量行与原地输出列表，切换返回时隐藏视图零占高、绝不撑高残留。
             let soundHost = NSStackView()
             soundHost.orientation = .vertical
@@ -1745,7 +1753,7 @@ final class FinderXControlCenter: NSObject {
         media.isHidden = true
 
         if live {
-            let meetingBox = BentoGlassCardView(cornerRadius: 14)
+            let meetingBox = BentoGlassCardView(cornerRadius: Self.panelGeometry.innerRadius)
             let calIcon = NSImageView(
                 image: NSImage(systemSymbolName: "calendar.badge.clock", accessibilityDescription: L("日程", "Calendar"))?
                     .withSymbolConfiguration(.init(pointSize: 13.5, weight: .semibold)) ?? NSImage()
@@ -1778,8 +1786,8 @@ final class FinderXControlCenter: NSObject {
             mRow.translatesAutoresizingMaskIntoConstraints = false
             meetingBox.addSubview(mRow)
             NSLayoutConstraint.activate([
-                mRow.leadingAnchor.constraint(equalTo: meetingBox.leadingAnchor, constant: 11),
-                mRow.trailingAnchor.constraint(equalTo: meetingBox.trailingAnchor, constant: -9),
+                mRow.leadingAnchor.constraint(equalTo: meetingBox.leadingAnchor, constant: Self.panelGeometry.contentInset),
+                mRow.trailingAnchor.constraint(equalTo: meetingBox.trailingAnchor, constant: -Self.panelGeometry.contentInset),
                 mRow.centerYAnchor.constraint(equalTo: meetingBox.centerYAnchor)
             ])
             meetingRow = meetingBox
@@ -1787,7 +1795,7 @@ final class FinderXControlCenter: NSObject {
             meetingBox.isHidden = true
         }
 
-        let tCard = BentoGlassCardView(cornerRadius: 14, interactive: true)
+        let tCard = BentoGlassCardView(cornerRadius: Self.panelGeometry.innerRadius, interactive: true)
         tCard.onClick = { [weak self] in self?.openTransfers() }
         let transfer = ActionButton(title: L("传输", "Transfers"), target: self, action: #selector(openTransfers))
         transfer.isBordered = false
@@ -1799,8 +1807,8 @@ final class FinderXControlCenter: NSObject {
         transfer.translatesAutoresizingMaskIntoConstraints = false
         tCard.addSubview(transfer)
         NSLayoutConstraint.activate([
-            transfer.leadingAnchor.constraint(equalTo: tCard.leadingAnchor, constant: 11),
-            transfer.trailingAnchor.constraint(lessThanOrEqualTo: tCard.trailingAnchor, constant: -11),
+            transfer.leadingAnchor.constraint(equalTo: tCard.leadingAnchor, constant: Self.panelGeometry.contentInset),
+            transfer.trailingAnchor.constraint(lessThanOrEqualTo: tCard.trailingAnchor, constant: -Self.panelGeometry.contentInset),
             transfer.centerYAnchor.constraint(equalTo: tCard.centerYAnchor)
         ])
         transferButton = transfer
@@ -2384,7 +2392,7 @@ final class FinderXControlCenter: NSObject {
             return
         }
         for vol in volumes {
-            let card = BentoGlassCardView(cornerRadius: 14)
+            let card = BentoGlassCardView(cornerRadius: Self.panelGeometry.innerRadius)
             let openBtn = ActionButton(title: " " + vol.name, target: self, action: #selector(openRemovableVolumeClicked(_:)))
             openBtn.isBordered = false
             openBtn.alignment = .left
@@ -2407,8 +2415,8 @@ final class FinderXControlCenter: NSObject {
             r.translatesAutoresizingMaskIntoConstraints = false
             card.addSubview(r)
             NSLayoutConstraint.activate([
-                r.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 11),
-                r.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
+                r.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: Self.panelGeometry.contentInset),
+                r.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -Self.panelGeometry.contentInset),
                 r.centerYAnchor.constraint(equalTo: card.centerYAnchor)
             ])
             line(stack, card, height: 38)
@@ -2829,8 +2837,8 @@ final class FinderXControlCenter: NSObject {
         p.contentView?.needsLayout = true
         p.contentView?.layoutSubtreeIfNeeded()
         let contentHeight = ceil(c.fittingSize.height)
-        let topInset: CGFloat = presentationNotch == nil ? 14 : 16
-        let bottomInset: CGFloat = 14
+        let topInset: CGFloat = presentationNotch == nil ? Self.panelGeometry.inset : 16
+        let bottomInset: CGFloat = Self.panelGeometry.inset
         let maxHeight = max(240, screen.visibleFrame.height - 24)
         let targetHeight = min(maxHeight, max(200, contentHeight + topInset + bottomInset))
         let size = CGSize(width: width, height: targetHeight)

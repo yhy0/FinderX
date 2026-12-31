@@ -1,4 +1,26 @@
 import AppKit
+
+private enum ClipboardDrawerGeometry {
+    static let drawer = LiquidGlassTokens.ContainerGeometry(
+        outerRadius: LiquidGlassTokens.Radius.largePanel,
+        inset: LiquidGlassTokens.Spacing.related
+    )
+    static let selection = drawer.nested(inset: 2)
+
+    static var outerRadius: CGFloat { drawer.outerRadius }        // 26
+    static var outerInset: CGFloat { drawer.inset }               // 12
+    static var selectionRadius: CGFloat { drawer.innerRadius }    // 14
+    static var cardRadius: CGFloat { selection.innerRadius }      // 12
+    static var cardContentInset: CGFloat { LiquidGlassTokens.Spacing.related } // 12
+
+    // ClipboardCardItem insets selectionFrameView by 4pt horizontally and 6pt at the bottom.
+    // Keep visual left/right/bottom clearance at 12pt while leaving room for the overlay horizontal scroller.
+    static let selectionHorizontalPadding: CGFloat = 4
+    static let selectionBottomPadding: CGFloat = 6
+    static var collectionHorizontalInset: CGFloat { outerInset - selectionHorizontalPadding } // 8 (+ 4 = 12)
+    static let scrollViewBottomInset: CGFloat = 2
+    static var collectionBottomInset: CGFloat { outerInset - selectionBottomPadding - scrollViewBottomInset } // 4 (+ 6 + 2 = 12)
+}
 import ApplicationServices
 import Foundation
 import QuartzCore
@@ -435,10 +457,10 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
     var onCommitCustomTitle: ((String) -> Void)?
 
     private let selectionFrameView = NSView()
-    private let flowBorderView = BorderFlowLightView(cornerRadius: 15, restingLineWidth: 1.5)
+    private let flowBorderView = BorderFlowLightView(cornerRadius: ClipboardDrawerGeometry.selectionRadius, restingLineWidth: 1.5)
     private let cardSurfaceView = NSView()
     private let rimGlintView = GlassRimGlintView(
-        cornerRadius: 13,
+        cornerRadius: ClipboardDrawerGeometry.cardRadius,
         lineWidth: 1.5,
         glowRadius: 112,
         tintColor: .controlAccentColor,
@@ -509,14 +531,14 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
 
     private func setupUI() {
         selectionFrameView.wantsLayer = true
-        selectionFrameView.layer?.cornerRadius = 15
+        selectionFrameView.layer?.cornerRadius = ClipboardDrawerGeometry.selectionRadius
         selectionFrameView.layer?.cornerCurve = .continuous
         selectionFrameView.layer?.masksToBounds = false
         selectionFrameView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(selectionFrameView)
 
         cardSurfaceView.wantsLayer = true
-        cardSurfaceView.layer?.cornerRadius = 13
+        cardSurfaceView.layer?.cornerRadius = ClipboardDrawerGeometry.cardRadius
         cardSurfaceView.layer?.cornerCurve = .continuous
         cardSurfaceView.layer?.masksToBounds = true
         cardSurfaceView.translatesAutoresizingMaskIntoConstraints = false
@@ -715,6 +737,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         kindPill.alignment = .center
         kindPill.wantsLayer = true
         kindPill.layer?.cornerRadius = 5
+        kindPill.layer?.cornerCurve = .continuous
         kindPill.setContentHuggingPriority(.required, for: .horizontal)
         kindPill.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -728,6 +751,7 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         shortcutPill.alignment = .center
         shortcutPill.wantsLayer = true
         shortcutPill.layer?.cornerRadius = 5
+        shortcutPill.layer?.cornerCurve = .continuous
         shortcutPill.setContentHuggingPriority(.required, for: .horizontal)
 
         footerRow.orientation = .horizontal
@@ -792,8 +816,8 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
             headerBanner.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor),
             headerBanner.heightAnchor.constraint(equalToConstant: 48),
 
-            headerRow.leadingAnchor.constraint(equalTo: headerBanner.leadingAnchor, constant: 11),
-            headerRow.trailingAnchor.constraint(equalTo: headerBanner.trailingAnchor, constant: -9),
+            headerRow.leadingAnchor.constraint(equalTo: headerBanner.leadingAnchor, constant: ClipboardDrawerGeometry.cardContentInset),
+            headerRow.trailingAnchor.constraint(equalTo: headerBanner.trailingAnchor, constant: -ClipboardDrawerGeometry.cardContentInset),
             headerRow.centerYAnchor.constraint(equalTo: headerBanner.centerYAnchor),
 
             titleEditField.leadingAnchor.constraint(equalTo: titleCol.leadingAnchor, constant: -2),
@@ -802,17 +826,17 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
             titleEditField.heightAnchor.constraint(equalToConstant: 20),
 
             bodyContainer.topAnchor.constraint(equalTo: headerBanner.bottomAnchor, constant: 10),
-            bodyContainer.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 12),
-            bodyContainer.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -12),
+            bodyContainer.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: ClipboardDrawerGeometry.cardContentInset),
+            bodyContainer.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -ClipboardDrawerGeometry.cardContentInset),
             bodyBottomConstraint,
 
-            footerSep.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 10),
-            footerSep.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -10),
+            footerSep.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: ClipboardDrawerGeometry.cardContentInset),
+            footerSep.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -ClipboardDrawerGeometry.cardContentInset),
             footerSep.heightAnchor.constraint(equalToConstant: 1),
             footerSep.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -6),
 
-            footerRow.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: 11),
-            footerRow.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -11),
+            footerRow.leadingAnchor.constraint(equalTo: cardSurfaceView.leadingAnchor, constant: ClipboardDrawerGeometry.cardContentInset),
+            footerRow.trailingAnchor.constraint(equalTo: cardSurfaceView.trailingAnchor, constant: -ClipboardDrawerGeometry.cardContentInset),
             footerRow.bottomAnchor.constraint(equalTo: cardSurfaceView.bottomAnchor, constant: -8),
             footerRow.heightAnchor.constraint(equalToConstant: 18),
 
@@ -1128,7 +1152,8 @@ private final class ClipboardCardItem: NSCollectionViewItem, NSTextFieldDelegate
         guard let layer = selectionFrameView.layer else { return }
         let rect = selectionFrameView.bounds
         guard rect.width > 0, rect.height > 0 else { return }
-        layer.shadowPath = CGPath(roundedRect: rect, cornerWidth: 15, cornerHeight: 15, transform: nil)
+        let shadowRadius = ClipboardDrawerGeometry.selectionRadius
+        layer.shadowPath = CGPath(roundedRect: rect, cornerWidth: shadowRadius, cornerHeight: shadowRadius, transform: nil)
     }
 
     private func updateAppearanceColors() {
@@ -1490,7 +1515,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         // the placement actually changed.
         guard contentContainer.layer?.maskedCorners != corners else { return }
         contentContainer.layer?.maskedCorners = corners
-        glassBackdrop?.setCornerRadius(18, maskedCorners: corners)
+        glassBackdrop?.setCornerRadius(ClipboardDrawerGeometry.outerRadius, maskedCorners: corners)
     }
 
     @objc private func screenParametersDidChange() {
@@ -1726,7 +1751,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         let container = NSView(frame: host.bounds)
         container.autoresizingMask = [.width, .height]
         container.wantsLayer = true
-        container.layer?.cornerRadius = 18
+        container.layer?.cornerRadius = ClipboardDrawerGeometry.outerRadius
         container.layer?.cornerCurve = .continuous
         container.layer?.maskedCorners = corners
         container.layer?.masksToBounds = true
@@ -1734,7 +1759,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
 
         let glass = GlassSurfaceView(
             role: .floatingPanel,
-            cornerRadius: 18,
+            cornerRadius: ClipboardDrawerGeometry.outerRadius,
             maskedCorners: corners
         )
         glass.translatesAutoresizingMaskIntoConstraints = false
@@ -1845,7 +1870,12 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         layout.itemSize = NSSize(width: Self.cardWidth, height: Self.cardHeight)
         layout.minimumInteritemSpacing = 8
         layout.minimumLineSpacing = 12
-        layout.sectionInset = NSEdgeInsets(top: 6, left: 16, bottom: 10, right: 16)
+        layout.sectionInset = NSEdgeInsets(
+            top: 6,
+            left: ClipboardDrawerGeometry.collectionHorizontalInset,
+            bottom: ClipboardDrawerGeometry.collectionBottomInset,
+            right: ClipboardDrawerGeometry.collectionHorizontalInset
+        )
 
         collectionView.collectionViewLayout = layout
         collectionView.backgroundColors = [.clear]
@@ -1896,14 +1926,14 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
             topBorder.trailingAnchor.constraint(equalTo: glassContent.trailingAnchor),
             topBorder.heightAnchor.constraint(equalToConstant: 1),
 
-            topRow.topAnchor.constraint(equalTo: glassContent.topAnchor, constant: 12),
-            topRow.leadingAnchor.constraint(equalTo: glassContent.leadingAnchor, constant: 16),
-            topRow.trailingAnchor.constraint(equalTo: glassContent.trailingAnchor, constant: -14),
+            topRow.topAnchor.constraint(equalTo: glassContent.topAnchor, constant: ClipboardDrawerGeometry.outerInset),
+            topRow.leadingAnchor.constraint(equalTo: glassContent.leadingAnchor, constant: ClipboardDrawerGeometry.outerInset),
+            topRow.trailingAnchor.constraint(equalTo: glassContent.trailingAnchor, constant: -ClipboardDrawerGeometry.outerInset),
 
             scrollView.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
             scrollView.leadingAnchor.constraint(equalTo: glassContent.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: glassContent.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: glassContent.bottomAnchor, constant: -8),
+            scrollView.bottomAnchor.constraint(equalTo: glassContent.bottomAnchor, constant: -ClipboardDrawerGeometry.scrollViewBottomInset),
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor)
@@ -2659,7 +2689,7 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
         // Flow layout is a fixed, single horizontal row. A keyboard repeat
         // must not force a full layout merely to locate the next card.
         let ip = IndexPath(item: index, section: 0)
-        let margin: CGFloat = 16
+        let margin: CGFloat = ClipboardDrawerGeometry.collectionHorizontalInset
         let itemFrame: NSRect
         if let attrs = collectionView.layoutAttributesForItem(at: ip), attrs.frame.width > 0 {
             itemFrame = attrs.frame

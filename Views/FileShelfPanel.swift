@@ -221,7 +221,7 @@ private final class ShelfDragAllGripView: NSView, NSDraggingSource {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 6
+        layer?.cornerRadius = FileShelfController.panelGeometry.innerRadius
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.8
         translatesAutoresizingMaskIntoConstraints = false
@@ -494,7 +494,7 @@ private final class ShelfQuickActionDropZoneView: NSView {
         super.init(frame: .zero)
         self.toolTip = toolTip
         wantsLayer = true
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = FileShelfController.panelGeometry.innerRadius
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 1.0
         translatesAutoresizingMaskIntoConstraints = false
@@ -1223,9 +1223,14 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
     private weak var rootDropView: ShelfDropContainerView?
     private var retainedRootView: ShelfDropContainerView?
     private var backingReleaseWork: DispatchWorkItem?
+    nonisolated static let panelGeometry = LiquidGlassTokens.ContainerGeometry(
+        outerRadius: LiquidGlassTokens.Radius.popover,
+        inset: LiquidGlassTokens.Spacing.related
+    )
+
     private let glassBackdrop = GlassSurfaceView(
         role: .floatingPanel,
-        cornerRadius: 16,
+        cornerRadius: FileShelfController.panelGeometry.outerRadius,
         enablesRimGlint: true,
         allowsNonKeyGlint: true
     )
@@ -2524,8 +2529,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             collapsedStack.centerYAnchor.constraint(equalTo: collapsedPillContainer.centerYAnchor),
 
             headerRow.topAnchor.constraint(equalTo: expandedContainer.topAnchor, constant: 10),
-            headerRow.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 12),
-            headerRow.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -10),
+            headerRow.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: Self.panelGeometry.inset),
+            headerRow.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -Self.panelGeometry.inset),
 
             topSep.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 8),
             topSep.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
@@ -2547,8 +2552,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             emptyStack.leadingAnchor.constraint(greaterThanOrEqualTo: emptyZone.leadingAnchor, constant: 16),
             emptyStack.trailingAnchor.constraint(lessThanOrEqualTo: emptyZone.trailingAnchor, constant: -16),
 
-            quickActionRow.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 10),
-            quickActionRow.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -10),
+            quickActionRow.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: Self.panelGeometry.inset),
+            quickActionRow.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -Self.panelGeometry.inset),
             quickActionRow.bottomAnchor.constraint(equalTo: bottomSep.topAnchor, constant: -7),
 
             bottomSep.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor),
@@ -2556,9 +2561,9 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             bottomSep.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -8),
             bottomSep.heightAnchor.constraint(equalToConstant: 1),
 
-            footerRow.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: 10),
-            footerRow.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -10),
-            footerRow.bottomAnchor.constraint(equalTo: expandedContainer.bottomAnchor, constant: -10)
+            footerRow.leadingAnchor.constraint(equalTo: expandedContainer.leadingAnchor, constant: Self.panelGeometry.inset),
+            footerRow.trailingAnchor.constraint(equalTo: expandedContainer.trailingAnchor, constant: -Self.panelGeometry.inset),
+            footerRow.bottomAnchor.constraint(equalTo: expandedContainer.bottomAnchor, constant: -Self.panelGeometry.inset)
         ])
 
         self.panel = p
@@ -3807,8 +3812,8 @@ final class ShelfItemCellView: NSTableCellView {
         addSubview(row)
 
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: FileShelfController.panelGeometry.inset),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -FileShelfController.panelGeometry.inset),
             row.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
         updateActionVisibility()

@@ -286,6 +286,7 @@ final class SystemMaintenanceSheetController: NSWindowController, NSTableViewDat
                 let pill = NSView()
                 pill.wantsLayer = true
                 pill.layer?.cornerRadius = 5
+                pill.layer?.cornerCurve = .continuous
                 pill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.14).cgColor
                 pill.translatesAutoresizingMaskIntoConstraints = false
                 let badgeLbl = NSTextField(labelWithString: L("需管理员", "Admin"))

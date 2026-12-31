@@ -3,6 +3,22 @@ import ApplicationServices
 import CoreGraphics
 import QuartzCore
 
+// MARK: - Concentric Geometry
+
+enum DockHoverGeometry {
+    static let panel = LiquidGlassTokens.ContainerGeometry(
+        outerRadius: LiquidGlassTokens.Radius.popover,
+        inset: LiquidGlassTokens.Spacing.control
+    )
+    static let previewWell = panel.nested(inset: LiquidGlassTokens.Spacing.tight)
+
+    static var panelRadius: CGFloat { panel.outerRadius }        // 20
+    static var panelInset: CGFloat { panel.inset }               // 8
+    static var cardRadius: CGFloat { panel.innerRadius }         // 12
+    static var wellInset: CGFloat { previewWell.inset }          // 4
+    static var wellRadius: CGFloat { previewWell.innerRadius }   // 8
+}
+
 // MARK: - Geometry and presentation policy (synthetic-testable)
 
 struct DockHoverLayout {
@@ -70,37 +86,40 @@ struct DockHoverLayout {
     }
 
     static func listMetrics(rowCount: Int, hasMore: Bool, maxHeight: CGFloat) -> (count: Int, footer: Bool, height: CGFloat)? {
-        guard maxHeight.isFinite, maxHeight >= 68, rowCount > 0 else { return nil }
-        let visibleRows = min(rowCount, maxRows, Int(min(CGFloat(maxRows), floor((maxHeight - 37) / 31))))
+        let chromeHeight = DockHoverGeometry.panelInset * 2 + 17 // 8 top + 17 caption + 8 bottom = 33
+        guard maxHeight.isFinite, maxHeight >= chromeHeight + 31, rowCount > 0 else { return nil }
+        let visibleRows = min(rowCount, maxRows, Int(min(CGFloat(maxRows), floor((maxHeight - chromeHeight) / 31))))
         let more = hasMore || visibleRows < rowCount
         var count = visibleRows
         // Reserve the overflow indicator when possible; never squeeze or clip a
         // clickable row merely because the display's usable height is smaller.
-        if more, count > 1, CGFloat(37 + count * 31 + 19) > maxHeight { count -= 1 }
-        let footer = more && CGFloat(37 + count * 31 + 19) <= maxHeight
-        return (count, footer, CGFloat(37 + count * 31 + (footer ? 19 : 0)))
+        if more, count > 1, chromeHeight + CGFloat(count * 31 + 19) > maxHeight { count -= 1 }
+        let footer = more && chromeHeight + CGFloat(count * 31 + 19) <= maxHeight
+        return (count, footer, chromeHeight + CGFloat(count * 31 + (footer ? 19 : 0)))
     }
 
     struct CardMetrics {
+        static let headerChromeHeight: CGFloat = DockHoverGeometry.panelInset * 2 + 17 + 5 // 38
+
         let columns: Int
         let cardWidth: CGFloat
         let cardHeight: CGFloat
         let documentHeight: CGFloat
         let viewportHeight: CGFloat
         let width: CGFloat
-        var height: CGFloat { viewportHeight + 42 }
+        var height: CGFloat { viewportHeight + Self.headerChromeHeight }
         var needsScroll: Bool { documentHeight > viewportHeight + 0.5 }
     }
 
     static func cardMetrics(rowCount: Int, available: CGSize, preferredCardWidth: CGFloat = 144,
                             showsProfiles: Bool = false, preview: Bool = false) -> CardMetrics? {
         let gap = LiquidGlassTokens.Spacing.control
-        let inset: CGFloat = 22, minimumWidth: CGFloat = 128
+        let inset: CGFloat = DockHoverGeometry.panelInset * 2, minimumWidth: CGFloat = 128
         // Preview cards add a 16:10 thumbnail well above the title line.
         let titleBand: CGFloat = showsProfiles ? 68 : 54
         let previewWidth: CGFloat = preview ? 168 : 0
         let height: CGFloat = preview ? (previewWidth * 10 / 16).rounded() + 30 : titleBand
-        let header: CGFloat = 42
+        let header: CGFloat = CardMetrics.headerChromeHeight
         guard rowCount > 0, available.width.isFinite, available.height.isFinite,
               preferredCardWidth.isFinite, available.width >= minimumWidth + inset,
               available.height >= height + header else { return nil }
@@ -1075,7 +1094,8 @@ private final class DockHoverRowButton: NSButton {
         cardStyle = true; previewStyle = true; cardSelected = focused
         previewThumbnail = thumbnail; previewMinimized = minimized
         wantsLayer = true
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = DockHoverGeometry.cardRadius
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
@@ -1085,13 +1105,14 @@ private final class DockHoverRowButton: NSButton {
         setAccessibilityHelp(status)
         cell?.setAccessibilityLabel(accessibleTitle)
         cell?.setAccessibilityHelp(status)
-        let inset: CGFloat = 6
+        let inset: CGFloat = DockHoverGeometry.wellInset
         let footer: CGFloat = profileName == nil ? 26 : 38
         let well = NSView(frame: CGRect(x: inset, y: isFlipped ? inset : footer,
                                        width: bounds.width - inset * 2, height: bounds.height - footer - inset))
         well.identifier = .init("dockHover.previewWell")
         well.wantsLayer = true
-        well.layer?.cornerRadius = 7
+        well.layer?.cornerRadius = DockHoverGeometry.wellRadius
+        well.layer?.cornerCurve = .continuous
         well.layer?.masksToBounds = true
         well.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
         addSubview(well)
@@ -1122,6 +1143,7 @@ private final class DockHoverRowButton: NSButton {
                 badge.alignment = .center
                 badge.wantsLayer = true
                 badge.layer?.cornerRadius = 7
+                badge.layer?.cornerCurve = .continuous
                 badge.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.72).cgColor
                 badge.sizeToFit()
                 let width = min(well.bounds.width - 8, badge.frame.width + 12)
@@ -1136,7 +1158,7 @@ private final class DockHoverRowButton: NSButton {
         title.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
         title.textColor = .labelColor
         title.lineBreakMode = .byTruncatingTail
-        title.frame = CGRect(x: inset + 2, y: titleY, width: bounds.width - inset * 2 - 4 - statusWidth, height: 15)
+        title.frame = CGRect(x: inset, y: titleY, width: bounds.width - inset * 2 - statusWidth, height: 15)
         title.toolTip = rowTitle
         title.setAccessibilityElement(false)
         addSubview(title)
@@ -1146,7 +1168,7 @@ private final class DockHoverRowButton: NSButton {
             profile.font = .systemFont(ofSize: 10, weight: .medium)
             profile.textColor = LiquidGlassTokens.readableSecondaryText
             profile.lineBreakMode = .byTruncatingTail
-            profile.frame = CGRect(x: inset + 2, y: isFlipped ? titleY - 14 : 4, width: bounds.width - inset * 2 - 4, height: 13)
+            profile.frame = CGRect(x: inset, y: isFlipped ? titleY - 14 : 4, width: bounds.width - inset * 2, height: 13)
             profile.setAccessibilityElement(false)
             addSubview(profile)
         }
@@ -1186,7 +1208,8 @@ private final class DockHoverRowButton: NSButton {
     func configureCard(rowTitle: String, focused: Bool, minimized: Bool, profileName: String? = nil) {
         cardStyle = true; cardSelected = focused
         wantsLayer = true
-        layer?.cornerRadius = 9
+        layer?.cornerRadius = DockHoverGeometry.cardRadius
+        layer?.cornerCurve = .continuous
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         let accessibleTitle = profileName.map { rowTitle + ", " + L("个人资料", "Profile") + ": " + $0 } ?? rowTitle
@@ -1393,7 +1416,7 @@ private final class DockHoverCardGrid: NSView {
 
 @MainActor
 private final class DockHoverPanel: NSPanel {
-    private let glass = GlassSurfaceView(role: .popoverCard, cornerRadius: 15, enablesRimGlint: true, allowsNonKeyGlint: true)
+    private let glass = GlassSurfaceView(role: .popoverCard, cornerRadius: DockHoverGeometry.panelRadius, enablesRimGlint: true, allowsNonKeyGlint: true)
     private let stack = NSStackView()
     var onChoose: ((UUID) -> Void)?
     var onCloseWindow: ((UUID) -> Void)?
@@ -1489,10 +1512,10 @@ private final class DockHoverPanel: NSPanel {
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 5; stack.translatesAutoresizingMaskIntoConstraints = false
         glass.contentContainer.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: glass.contentContainer.leadingAnchor, constant: 11),
-            stack.trailingAnchor.constraint(equalTo: glass.contentContainer.trailingAnchor, constant: -11),
-            stack.topAnchor.constraint(equalTo: glass.contentContainer.topAnchor, constant: 10),
-            stack.bottomAnchor.constraint(equalTo: glass.contentContainer.bottomAnchor, constant: -10)
+            stack.leadingAnchor.constraint(equalTo: glass.contentContainer.leadingAnchor, constant: DockHoverGeometry.panelInset),
+            stack.trailingAnchor.constraint(equalTo: glass.contentContainer.trailingAnchor, constant: -DockHoverGeometry.panelInset),
+            stack.topAnchor.constraint(equalTo: glass.contentContainer.topAnchor, constant: DockHoverGeometry.panelInset),
+            stack.bottomAnchor.constraint(equalTo: glass.contentContainer.bottomAnchor, constant: -DockHoverGeometry.panelInset)
         ])
     }
     private(set) var previewCards = false
@@ -1566,7 +1589,8 @@ private final class DockHoverPanel: NSPanel {
             button.image = NSImage(systemSymbolName: row.minimized ? "minus.rectangle" : "macwindow", accessibilityDescription: row.minimized ? L("已最小化", "Minimized") : L("窗口", "Window"))
             button.imagePosition = .imageLeading
             button.wantsLayer = true
-            button.layer?.cornerRadius = 6
+            button.layer?.cornerRadius = DockHoverGeometry.cardRadius
+            button.layer?.cornerCurve = .continuous
             button.onTrackingChange = { [weak self] tracking in self?.onRowTracking?(tracking) }
             button.onDragBegan = { [weak self] id, title, size, pt in self?.onDragBegan?(id, title, size, pt) }
             button.onDragMoved = { [weak self] pt in self?.onDragMoved?(pt) }
@@ -1649,7 +1673,7 @@ private final class DockHoverPanel: NSPanel {
         scroll.drawsBackground = false; scroll.borderType = .noBorder
         scroll.hasVerticalScroller = metrics.needsScroll; scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
-        let grid = DockHoverCardGrid(frame: CGRect(x: 0, y: 0, width: metrics.width - 22, height: metrics.documentHeight))
+        let grid = DockHoverCardGrid(frame: CGRect(x: 0, y: 0, width: metrics.width - DockHoverGeometry.panelInset * 2, height: metrics.documentHeight))
         scroll.documentView = grid
         dropGrid = grid
         grid.dropPanel = self
