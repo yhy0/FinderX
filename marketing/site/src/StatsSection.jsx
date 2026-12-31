@@ -324,17 +324,22 @@ function DownloadChart({ releases, language, t }) {
 
 function WorldMap({ countries, countryCount, language, t, loading }) {
   const [hover, setHover] = useState(null)
-  const rows = (countries || []).map((row) => {
-    const code = String(row.country || '').toUpperCase()
-    const meta = COUNTRY_META[code]
-    const lat = row.lat == null ? meta?.lat : Number(row.lat)
-    const lon = row.lon == null ? meta?.lon : Number(row.lon)
-    return { ...row, code, lat, lon, views: Number(row.views || 0) }
-  }).filter((row) => Number.isFinite(row.lat) && Number.isFinite(row.lon))
+  // Ignore coordinates even if an older cached API response still contains
+  // them. Every plotted point is a static country/region centre; unlisted
+  // regions still have their aggregate count in the scrollable country list.
+  const totals = (countries || []).map((row) => ({
+    code: String(row.country || '').toUpperCase(),
+    views: Number(row.views || 0),
+  }))
+  const rows = totals.flatMap((row) => {
+    const meta = COUNTRY_META[row.code]
+    return meta && Number.isFinite(meta.lat) && Number.isFinite(meta.lon)
+      ? [{ ...row, lat: meta.lat, lon: meta.lon }]
+      : []
+  })
   const max = Math.max(1, ...rows.map((r) => r.views))
   const active = hover == null ? null : rows.find((r) => r.code === hover) || null
-  const top = (countries || []).slice(0, 8)
-  const topMax = Math.max(1, ...top.map((r) => Number(r.views || 0)))
+  const topMax = Math.max(1, ...totals.map((r) => r.views))
 
   return (
     <div className="obsidian-window lit fx-map-card">
@@ -345,7 +350,7 @@ function WorldMap({ countries, countryCount, language, t, loading }) {
         </div>
         <div className="fx-map-count">
           <Globe size={14} />
-          <span>{formatNumber(countryCount || rows.length)}</span>
+          <span>{formatNumber(countryCount || totals.length)}</span>
           <em>{t('个国家与地区', 'countries & regions')}</em>
         </div>
       </div>
@@ -394,18 +399,18 @@ function WorldMap({ countries, countryCount, language, t, loading }) {
             </div>
           )}
           {!loading && rows.length === 0 && (
-            <p className="fx-map-empty">{t('访问数据正在积累，国家分布会显示在这张地图上。', 'Visit data is still accumulating. Countries will appear on this map.')}</p>
+            <p className="fx-map-empty">{totals.length > 0
+              ? t('暂无预设国家中心点，访问量见右侧列表。', 'No preset country centres available; see the country totals in the list.')
+              : t('访问数据正在积累，国家分布会显示在这张地图上。', 'Visit data is still accumulating. Countries will appear on this map.')}</p>
           )}
         </div>
         <div className="fx-country-list">
           <p className="fx-card-kicker">{t('主要来源', 'Top countries')}</p>
-          {top.length === 0 ? (
+          {totals.length === 0 ? (
             <p className="fx-country-empty">{loading ? t('正在读取…', 'Loading…') : t('暂无国家数据', 'No country data yet')}</p>
           ) : (
-            <ul>
-              {top.map((row) => {
-                const code = String(row.country || '').toUpperCase()
-                const views = Number(row.views || 0)
+            <ul tabIndex={totals.length > 8 ? 0 : undefined} aria-label={t('国家与地区访问量', 'Country and region visit totals')}>
+              {totals.map(({ code, views }) => {
                 return (
                   <li key={code} onMouseEnter={() => setHover(code)} onMouseLeave={() => setHover(null)}>
                     <span className="fx-country-name">{flagFor(code)} {countryLabel(code, language)}</span>
@@ -416,7 +421,7 @@ function WorldMap({ countries, countryCount, language, t, loading }) {
               })}
             </ul>
           )}
-          <p className="fx-privacy-note">{t('仅统计国家/地区汇总，不保存 IP、不使用 Cookie。', 'Country-level totals only. No IP addresses and no cookies.')}</p>
+          <p className="fx-privacy-note">{t('仅统计国家/地区汇总，地图采用固定中心点；不保存 IP、不使用 Cookie。', 'Country-level totals only, mapped to fixed centres. No IP addresses and no cookies.')}</p>
         </div>
       </div>
     </div>

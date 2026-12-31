@@ -62,34 +62,12 @@ const FALLBACK_GITHUB = {
 };
 
 
-const COUNTRY_CENTROIDS = {
-  CN: [35.0, 104.2], US: [39.8, -98.6], JP: [36.2, 138.3], HK: [22.3, 114.2],
-  TW: [23.7, 121.0], MO: [22.2, 113.5], SG: [1.4, 103.8], GB: [55.4, -3.4],
-  DE: [51.2, 10.4], FR: [46.2, 2.2], CA: [56.1, -106.3], AU: [-25.3, 133.8],
-  KR: [35.9, 127.8], NL: [52.1, 5.3], IN: [20.6, 79.0], RU: [61.5, 105.3],
-  BR: [-14.2, -51.9], SE: [60.1, 18.6], CH: [46.8, 8.2], MY: [4.2, 101.9],
-  TH: [15.9, 100.9], VN: [14.1, 108.3], ID: [-0.8, 113.9], PH: [12.9, 121.8],
-  IT: [41.9, 12.6], ES: [40.5, -3.7], PL: [51.9, 19.1], UA: [48.4, 31.2],
-  TR: [38.9, 35.2], AE: [23.4, 53.8], IL: [31.0, 34.8], MX: [23.6, -102.5],
-  AR: [-38.4, -63.6], ZA: [-30.6, 22.9], NZ: [-40.9, 174.9], IE: [53.1, -7.7],
-  FI: [61.9, 25.7], NO: [60.5, 8.5], DK: [56.3, 9.5], BE: [50.5, 4.5],
-  AT: [47.5, 14.5], CZ: [49.8, 15.5], PT: [39.4, -8.2], RO: [45.9, 24.9],
-  CL: [-35.7, -71.5], CO: [4.6, -74.3], SA: [23.9, 45.1],
-};
-
-function round1(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return null;
-  return Math.round(n * 10) / 10;
-}
-
+// Only the country/region code is collected. Request-level coordinates must
+// never be consulted, persisted, or returned; the client owns static centroids.
 function coarseCountry(request) {
-  const cf = request.cf || {};
-  const country = String(cf.country || "").toUpperCase();
+  const country = String(request.cf?.country || "").toUpperCase();
   if (!/^[A-Z]{2}$/.test(country) || country === "XX" || country === "T1") return null;
-  const known = COUNTRY_CENTROIDS[country];
-  if (known) return { country, lat: known[0], lon: known[1] };
-  return { country, lat: round1(cf.latitude), lon: round1(cf.longitude) };
+  return country;
 }
 
 function jsonResponse(body, headers = {}) {
@@ -312,14 +290,12 @@ async function readVisits(env) {
     let countryCount = 0;
     try {
       const countryRows = await env.DB.prepare(
-        "SELECT country, views, lat, lon FROM country_visits ORDER BY views DESC LIMIT 30"
+        "SELECT country, views FROM country_visits ORDER BY views DESC LIMIT 30"
       ).all();
       const countRow = await env.DB.prepare("SELECT COUNT(*) AS countryCount FROM country_visits").first();
       countries = (countryRows.results || []).map((row) => ({
         country: row.country,
         views: Number(row.views || 0),
-        lat: row.lat == null ? null : Number(row.lat),
-        lon: row.lon == null ? null : Number(row.lon),
       }));
       countryCount = Number(countRow?.countryCount || countries.length);
     } catch {
@@ -429,19 +405,19 @@ async function handleVisit(request, env) {
   } catch {
     // Counting must never break the page.
   }
-  const geo = coarseCountry(request);
-  if (geo) {
+  const country = coarseCountry(request);
+  if (country) {
     try {
       await env.DB.prepare(
-        `INSERT INTO country_visits (country, views, lat, lon, updated_at)
-         VALUES (?, 1, ?, ?, ?)
+        // Keep the existing aggregate row's bookkeeping timestamp for schema
+        // compatibility; historical location columns are deliberately untouched.
+        `INSERT INTO country_visits (country, views, updated_at)
+         VALUES (?, 1, ?)
          ON CONFLICT(country) DO UPDATE SET
            views = views + 1,
-           lat = COALESCE(excluded.lat, country_visits.lat),
-           lon = COALESCE(excluded.lon, country_visits.lon),
            updated_at = excluded.updated_at`
       )
-        .bind(geo.country, geo.lat, geo.lon, new Date().toISOString())
+        .bind(country, new Date().toISOString())
         .run();
     } catch {
       // Country totals are best-effort and store no IP or cookie.
