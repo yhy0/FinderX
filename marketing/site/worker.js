@@ -22,21 +22,23 @@ const GH_FRESH_MS = 60 * 60 * 1000;
 const GH_STALE_MS = 24 * 60 * 60 * 1000;
 const GH_FALLBACK_MS = 60 * 1000;
 
-// Verified public snapshot used only when the GitHub API is temporarily unavailable.
+// Last-resort public snapshot, used only if GitHub and D1 are both unavailable.
+// Refresh D1 locally with: python3 refresh-github-stats.py --apply
 const FALLBACK_GITHUB = {
-  stars: 16,
-  forks: 2,
+  stars: 20,
+  forks: 4,
   openIssues: 0,
-  pushedAt: "2026-12-30T16:09:54Z",
-  totalDownloads: 641,
-  latestRelease: "v0.7.2",
+  pushedAt: "2026-12-31T08:50:14Z",
+  totalDownloads: 713,
+  latestRelease: "v0.7.3",
   starHistory: [
     { date: "2026-12-01", count: 1, cumulative: 1 },
     { date: "2026-12-02", count: 1, cumulative: 2 },
     { date: "2026-12-07", count: 1, cumulative: 3 },
     { date: "2026-12-14", count: 1, cumulative: 4 },
     { date: "2026-12-29", count: 6, cumulative: 10 },
-    { date: "2026-12-30", count: 6, cumulative: 16 },
+    { date: "2026-12-30", count: 9, cumulative: 19 },
+    { date: "2026-12-31", count: 1, cumulative: 20 },
   ],
   releases: [
     { tag: "v0.1.0", publishedAt: "2026-12-01T17:57:22Z", downloads: 5, cumulativeDownloads: 5 },
@@ -57,7 +59,8 @@ const FALLBACK_GITHUB = {
     { tag: "v0.6.9", publishedAt: "2026-12-23T09:22:00Z", downloads: 74, cumulativeDownloads: 414 },
     { tag: "v0.7.0", publishedAt: "2026-12-27T04:43:15Z", downloads: 38, cumulativeDownloads: 452 },
     { tag: "v0.7.1", publishedAt: "2026-12-27T18:49:31Z", downloads: 36, cumulativeDownloads: 488 },
-    { tag: "v0.7.2", publishedAt: "2026-12-29T11:04:35Z", downloads: 153, cumulativeDownloads: 641 },
+    { tag: "v0.7.2", publishedAt: "2026-12-29T11:04:35Z", downloads: 159, cumulativeDownloads: 647 },
+    { tag: "v0.7.3", publishedAt: "2026-12-30T18:39:25Z", downloads: 66, cumulativeDownloads: 713 },
   ],
 };
 
@@ -125,22 +128,29 @@ async function ghJson(path) {
   return res.json();
 }
 
-function groupStarHistory(events, stars) {
+function groupStarHistory(events, stars, previous = FALLBACK_GITHUB.starHistory) {
   const watches = events
     .filter((e) => e && e.type === "WatchEvent" && e.payload && e.payload.action === "started" && e.created_at)
     .sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
   const byDay = new Map();
+  const firstDay = watches.length ? watches[0].created_at.slice(0, 10) : null;
+  // GitHub's public event feed expires; retain earlier days from the snapshot.
+  if (firstDay) {
+    for (const row of previous || []) {
+      if (row && row.date < firstDay) byDay.set(row.date, Number(row.count || 0));
+    }
+  }
   for (const event of watches) {
     const day = event.created_at.slice(0, 10);
     byDay.set(day, (byDay.get(day) || 0) + 1);
   }
   const history = [];
   let cumulative = 0;
-  for (const [date, count] of byDay) {
+  for (const [date, count] of [...byDay].sort(([a], [b]) => a.localeCompare(b))) {
     cumulative += count;
     history.push({ date, count, cumulative });
   }
-  if (!history.length) return FALLBACK_GITHUB.starHistory.map((row) => ({ ...row }));
+  if (!history.length) return previous.map((row) => ({ ...row }));
   const last = history[history.length - 1];
   if (typeof stars === "number" && last.cumulative !== stars) {
     const today = new Date().toISOString().slice(0, 10);
@@ -191,14 +201,15 @@ async function fetchReleases() {
   return { rows, totalDownloads: cumulative, latestRelease: rows.length ? rows[rows.length - 1].tag : null };
 }
 
-async function loadGitHubStats() {
+async function loadGitHubStats(snapshot) {
   const [repo, releaseData, events] = await Promise.all([
     ghJson("/repos/yhy0/FinderX"),
     fetchReleases(),
     fetchStarEvents().catch(() => null),
   ]);
   const stars = repo.stargazers_count || 0;
-  const starHistory = events ? groupStarHistory(events, stars) : FALLBACK_GITHUB.starHistory.map((row) => ({ ...row }));
+  const previous = snapshot?.starHistory?.length ? snapshot.starHistory : FALLBACK_GITHUB.starHistory;
+  const starHistory = events ? groupStarHistory(events, stars, previous) : previous.map((row) => ({ ...row }));
   return {
     fetchedAt: new Date().toISOString(),
     stars,
@@ -211,11 +222,12 @@ async function loadGitHubStats() {
     releases: releaseData.rows,
     fallback: false,
     starHistorySource: events ? "events" : "snapshot",
+    source: "github",
   };
 }
 
 function githubCacheKey(origin) {
-  return new Request(origin + "/__internal/github-stats", { method: "GET" });
+  return new Request(origin + "/__internal/github-stats-v2", { method: "GET" });
 }
 
 async function readCachedGitHub(origin) {
@@ -237,39 +249,97 @@ async function writeCachedGitHub(origin, payload, ttlSeconds) {
   await caches.default.put(githubCacheKey(origin), response);
 }
 
-async function getGitHubStats(origin, ctx) {
-  const cached = await readCachedGitHub(origin);
-  if (cached && cached.payload) {
-    const ttl = cached.payload.fallback ? GH_FALLBACK_MS : GH_FRESH_MS;
-    if (cached.age >= 0 && cached.age < ttl) {
-      return { data: cached.payload, cache: "HIT" };
-    }
-    const staleLimit = cached.payload.fallback ? GH_FALLBACK_MS : GH_FRESH_MS + GH_STALE_MS;
-    if (cached.age >= 0 && cached.age < staleLimit) {
-      ctx.waitUntil(
-        refreshGitHub(origin).catch(() => {})
-      );
-      return { data: cached.payload, cache: "STALE" };
-    }
+async function readGitHubSnapshot(env) {
+  if (!env.DB) return null;
+  try {
+    const row = await env.DB.prepare("SELECT payload, updated_at FROM github_snapshot WHERE id = 'latest'").first();
+    if (!row) return null;
+    const data = JSON.parse(row.payload);
+    if (!data || typeof data.stars !== "number" || typeof data.totalDownloads !== "number" ||
+        !Array.isArray(data.releases) || !Array.isArray(data.starHistory)) return null;
+    return {
+      ...data,
+      fetchedAt: data.fetchedAt || row.updated_at,
+      fallback: false,
+      source: "d1-snapshot",
+    };
+  } catch {
+    return null;
   }
-  return refreshGitHub(origin);
 }
 
-async function refreshGitHub(origin) {
+async function saveGitHubSnapshot(env, data) {
+  if (!env.DB) return;
+  await env.DB.prepare(
+    "INSERT INTO github_snapshot (id, payload, updated_at) VALUES ('latest', ?, ?) " +
+    "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at " +
+    "WHERE excluded.updated_at >= github_snapshot.updated_at"
+  ).bind(JSON.stringify(data), data.fetchedAt).run();
+}
+
+function snapshotTime(data) {
+  const time = Date.parse(data?.fetchedAt || "");
+  return Number.isFinite(time) ? time : 0;
+}
+
+async function getGitHubStats(origin, ctx, env) {
+  const [snapshot, cached] = await Promise.all([
+    readGitHubSnapshot(env),
+    readCachedGitHub(origin),
+  ]);
+  let result = null;
+  if (cached && cached.payload) {
+    const ttl = cached.payload.fallback || cached.payload.source === "d1-snapshot" ? GH_FALLBACK_MS : GH_FRESH_MS;
+    if (cached.age >= 0 && cached.age < ttl) {
+      result = { data: cached.payload, cache: "HIT" };
+    } else {
+      const shortLived = cached.payload.fallback || cached.payload.source === "d1-snapshot";
+      const staleLimit = shortLived ? GH_FALLBACK_MS : GH_FRESH_MS + GH_STALE_MS;
+      if (cached.age >= 0 && cached.age < staleLimit) {
+        ctx.waitUntil(refreshGitHub(origin, ctx, env, snapshot).catch(() => {}));
+        result = { data: cached.payload, cache: "STALE" };
+      }
+    }
+  }
+  if (!result) result = await refreshGitHub(origin, ctx, env, snapshot);
+
+  // A manually refreshed D1 snapshot takes effect without waiting for edge caches.
+  if (snapshot && (result.data.fallback || snapshotTime(snapshot) > snapshotTime(result.data) ||
+      (result.data.source === "d1-snapshot" && snapshotTime(snapshot) >= snapshotTime(result.data)))) {
+    return {
+      data: snapshot,
+      cache: result.cache === "FALLBACK" ? "D1" : result.cache,
+    };
+  }
+  return result;
+}
+
+async function refreshGitHub(origin, ctx, env, snapshot) {
+  let data;
   try {
-    const data = await loadGitHubStats();
-    await writeCachedGitHub(origin, data, 3600);
-    return { data, cache: "MISS" };
+    // Timestamp the start so a newer manual upload is not overwritten by this fetch.
+    const startedAt = new Date().toISOString();
+    data = await loadGitHubStats(snapshot);
+    data.fetchedAt = startedAt;
   } catch {
-    const data = {
+    const latest = (await readGitHubSnapshot(env)) || snapshot;
+    if (latest) {
+      await writeCachedGitHub(origin, latest, 60);
+      return { data: latest, cache: "D1" };
+    }
+    const fallback = {
       ...FALLBACK_GITHUB,
       fetchedAt: new Date().toISOString(),
       fallback: true,
       starHistorySource: "snapshot",
+      source: "static-fallback",
     };
-    await writeCachedGitHub(origin, data, 60);
-    return { data, cache: "FALLBACK" };
+    await writeCachedGitHub(origin, fallback, 60);
+    return { data: fallback, cache: "FALLBACK" };
   }
+  ctx.waitUntil(saveGitHubSnapshot(env, data).catch(() => {}));
+  await writeCachedGitHub(origin, data, 3600);
+  return { data, cache: "MISS" };
 }
 
 async function readVisits(env) {
@@ -320,7 +390,7 @@ async function handleStats(request, env, ctx) {
   }
   const url = new URL(request.url);
   const [{ data, cache }, visits, brewInstalls] = await Promise.all([
-    getGitHubStats(url.origin, ctx),
+    getGitHubStats(url.origin, ctx, env),
     readVisits(env),
     readBrewInstalls(env),
   ]);
@@ -338,6 +408,7 @@ async function handleStats(request, env, ctx) {
     visits,
     brewInstalls,
     fallback: Boolean(data.fallback),
+    source: data.source || (data.fallback ? "static-fallback" : "github"),
     starHistorySource: data.starHistorySource || "events",
   };
   const headers = {

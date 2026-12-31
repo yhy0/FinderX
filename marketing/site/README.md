@@ -15,6 +15,20 @@ npm run preview
 
 测试使用 Playwright；本机有 Google Chrome 时自动使用。其他平台可先执行 `npx playwright install chromium`，或设置 `CHROME_PATH`。测试覆盖十个交互流程、取消/撤销、双语、深浅色与移动端溢出。隐私回归需 Node.js 22.13+（内置 SQLite）及已构建的 dist，使用独立内存数据库和浏览器合成数据，不访问线上统计。
 
+## GitHub 统计快照
+
+GitHub 统计保存在 finderx-analytics D1 的 github_snapshot 表（id = 'latest'）。Worker 成功访问公开 GitHub API 时会自动更新快照；GitHub 限流或失败时读取 D1，D1 也不可用时才使用 Worker 内置快照。接口返回 D1 与缓存/实时数据中较新的一份，Worker 不需要任何 GitHub Token。
+
+在 marketing/site 本地手动刷新（需要 Python 3 和已登录 Cloudflare 的 Wrangler）：
+
+```sh
+python3 refresh-github-stats.py --output /tmp/finderx-github-stats.sql
+python3 refresh-github-stats.py --apply
+```
+
+第一条仅生成 SQL，不会修改线上数据；第二条直接更新远程 D1，无需重新部署 Worker。公开接口无法读取 Star 列表时，脚本会使用公开 Events，并保留已有的早期历史。
+
+
 ## Cloudflare
 
 使用 Cloudflare Workers 静态资源（已提供 `wrangler.jsonc`）或 Pages：
