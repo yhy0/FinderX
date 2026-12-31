@@ -90,7 +90,12 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
 
     private final class WorkspaceRoot: NSView {
         var didLayout: (() -> Void)?
+        var appearanceChanged: (() -> Void)?
         override func layout() { super.layout(); didLayout?() }
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            appearanceChanged?()
+        }
     }
 
     // Native split views own divider geometry only. Pane views live permanently in a
@@ -102,23 +107,184 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             return hit === self ? nil : hit // pass divider gaps through to NSSplitView
         }
     }
-    private final class PaneClip: NSView {
+    /// Rounded 14pt continuous glass card. The fill is a translucent tint over
+    /// the shared window glass (no nested live blur); content is clipped by the card.
+    final class PaneClip: NSView {
         override var isFlipped: Bool { true }
+        private let specularLayer = CALayer()
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.masksToBounds = true
+            layer?.cornerCurve = .continuous
+            layer?.cornerRadius = LiquidGlassTokens.SplitPane.cornerRadius
+            specularLayer.actions = ["bounds": NSNull(), "position": NSNull(), "backgroundColor": NSNull()]
+            layer?.addSublayer(specularLayer)
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func layout() {
+            super.layout()
+            updateCardChrome()
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            updateCardChrome()
+        }
+
+
+        func updateCardChrome() {
+            guard let layer else { return }
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            let pixel = 1 / max(1, scale)
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.cornerRadius = LiquidGlassTokens.SplitPane.cornerRadius
+                layer.cornerCurve = .continuous
+                layer.backgroundColor = LiquidGlassTokens.SplitPane.cardFill.cgColor
+                layer.borderColor = LiquidGlassTokens.SplitPane.cardOutline.cgColor
+                layer.borderWidth = LiquidGlassTokens.SplitPane.cardOutlineWidth(pixelScale: scale)
+                let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+                let inset = LiquidGlassTokens.SplitPane.cornerRadius
+                // Flipped view: layer coordinates may still be bottom-up.
+                let topY = layer.isGeometryFlipped ? bounds.minY : bounds.maxY - pixel
+                specularLayer.frame = CGRect(x: inset, y: topY, width: max(0, bounds.width - inset * 2), height: pixel)
+                specularLayer.backgroundColor = reduceTransparency ? nil : LiquidGlassTokens.SplitPane.cardTopSpecular.cgColor
+                specularLayer.isHidden = reduceTransparency
+                CATransaction.commit()
+            }
+            // Keep the hairline above pane content.
+            if specularLayer.superlayer === layer, layer.sublayers?.last !== specularLayer {
+                specularLayer.removeFromSuperlayer()
+                layer.addSublayer(specularLayer)
+            }
+        }
     }
     /// Reserve a real gutter in the split geometry instead of expanding the
     /// invisible hit area over live file rows. Native NSSplitView still owns
     /// mouse tracking, resize cursors, constraints and divider positions.
+    /// The 8pt channel stays clean glass; only a centered pill grab handle is drawn.
     private final class WorkspaceSplitView: NSSplitView {
+        override var dividerThickness: CGFloat { LiquidGlassTokens.SplitPane.channel }
+
+        private var trackingAreaRef: NSTrackingArea?
+        private var hoveredDivider: Int?
+        private var draggingDivider: Int?
+        private var handleLayers: [CAShapeLayer] = []
+        var onResetDivider: ((NSSplitView) -> Void)?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
         override func drawDivider(in rect: NSRect) {
-            // A generous target need not look like a thick separator.
-            let line: NSRect
-            if isVertical {
-                line = NSRect(x: rect.midX - 0.5, y: rect.minY, width: 1, height: rect.height)
-            } else {
-                line = NSRect(x: rect.minX, y: rect.midY - 0.5, width: rect.width, height: 1)
+            // Intentionally empty: the channel shows the shared glass bed.
+        }
+
+        private func dividerRects() -> [NSRect] {
+            let visible = arrangedSubviews.filter { !$0.isHidden }
+            guard visible.count >= 2 else { return [] }
+            var rects: [NSRect] = []
+            for i in 0..<(visible.count - 1) {
+                let a = visible[i].frame
+                let b = visible[i + 1].frame
+                if isVertical {
+                    let x0 = min(a.maxX, b.maxX), x1 = max(a.minX, b.minX)
+                    rects.append(NSRect(x: x0, y: bounds.minY, width: max(0, x1 - x0), height: bounds.height))
+                } else {
+                    let y0 = min(a.maxY, b.maxY), y1 = max(a.minY, b.minY)
+                    rects.append(NSRect(x: bounds.minX, y: y0, width: bounds.width, height: max(0, y1 - y0)))
+                }
             }
-            NSColor.separatorColor.setFill()
-            line.fill()
+            return rects
+        }
+
+        override func layout() {
+            super.layout()
+            syncHandles(animated: false)
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            syncHandles(animated: false)
+        }
+
+        func setHandlesHidden(_ hidden: Bool) {
+            for h in handleLayers { h.isHidden = hidden }
+        }
+
+        private func syncHandles(animated: Bool) {
+            let rects = dividerRects()
+            while handleLayers.count < rects.count {
+                let h = CAShapeLayer()
+                h.actions = ["path": NSNull(), "position": NSNull(), "bounds": NSNull()]
+                layer?.addSublayer(h)
+                handleLayers.append(h)
+            }
+            while handleLayers.count > rects.count {
+                handleLayers.removeLast().removeFromSuperlayer()
+            }
+            let thickness = LiquidGlassTokens.SplitPane.handleThickness
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                for (i, rect) in rects.enumerated() {
+                    let h = handleLayers[i]
+                    let dragging = draggingDivider == i
+                    let hovered = hoveredDivider == i
+                    let length = dragging ? LiquidGlassTokens.SplitPane.handleDragLength : LiquidGlassTokens.SplitPane.handleLength
+                    let size = isVertical ? CGSize(width: thickness, height: length) : CGSize(width: length, height: thickness)
+                    let frame = CGRect(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2, width: size.width, height: size.height)
+                    let color: NSColor = dragging ? .controlAccentColor
+                        : (hovered ? LiquidGlassTokens.SplitPane.handleHover : LiquidGlassTokens.SplitPane.handleResting)
+                    let duration: CFTimeInterval = (animated && !FinderMotion.shouldReduceMotion) ? 0.12 : 0
+                    CATransaction.begin()
+                    CATransaction.setAnimationDuration(duration)
+                    CATransaction.setDisableActions(duration == 0)
+                    h.frame = frame
+                    h.path = CGPath(roundedRect: CGRect(origin: .zero, size: size), cornerWidth: thickness / 2, cornerHeight: thickness / 2, transform: nil)
+                    h.fillColor = color.cgColor
+                    CATransaction.commit()
+                }
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            refreshTrackingArea(&trackingAreaRef, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect])
+        }
+
+        private func dividerIndex(at point: NSPoint) -> Int? {
+            dividerRects().firstIndex { $0.insetBy(dx: -1, dy: -1).contains(point) }
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            let idx = dividerIndex(at: convert(event.locationInWindow, from: nil))
+            if idx != hoveredDivider { hoveredDivider = idx; syncHandles(animated: true) }
+            super.mouseMoved(with: event)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            if hoveredDivider != nil { hoveredDivider = nil; syncHandles(animated: true) }
+            super.mouseExited(with: event)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            guard let idx = dividerIndex(at: point) else { super.mouseDown(with: event); return }
+            if event.clickCount == 2 {
+                onResetDivider?(self)
+                return
+            }
+            draggingDivider = idx
+            syncHandles(animated: true)
+            super.mouseDown(with: event) // native tracking loop owns the drag
+            draggingDivider = nil
+            hoveredDivider = dividerIndex(at: convert(window?.mouseLocationOutsideOfEventStream ?? point, from: nil))
+            syncHandles(animated: true)
         }
     }
 
@@ -272,6 +438,23 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         onStateChanged?()
     }
 
+    private func updateSharedBed() {
+        rootContainer.effectiveAppearance.performAsCurrentDrawingAppearance {
+            rootContainer.layer?.backgroundColor = LiquidGlassTokens.SplitPane.bedTint.cgColor
+        }
+    }
+
+
+    private func resetDividerToEqual(_ split: NSSplitView) {
+        guard focusedPaneIndex == nil else { return }
+        let total = split.isVertical ? split.bounds.width : split.bounds.height
+        guard total > 0 else { return }
+        split.setPosition(round((total - split.dividerThickness) / 2.0), ofDividerAt: 0)
+        split.layoutSubtreeIfNeeded()
+        syncPaneCanvas()
+        FinderHaptics.alignment()
+    }
+
     private func setupSplitsContainer() {
         topRowSplit.isVertical = true
         topRowSplit.dividerStyle = .paneSplitter
@@ -284,20 +467,26 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         verticalSplit.isVertical = false
         verticalSplit.dividerStyle = .paneSplitter
         verticalSplit.delegate = self
+        for split in [topRowSplit, bottomRowSplit, verticalSplit] {
+            split.onResetDivider = { [weak self] target in self?.resetDividerToEqual(target) }
+        }
         verticalSplit.addArrangedSubview(topRowSplit)
         verticalSplit.addArrangedSubview(bottomRowSplit)
         verticalSplit.translatesAutoresizingMaskIntoConstraints = false
 
         view.addSubview(verticalSplit)
+        rootContainer.wantsLayer = true
+        updateSharedBed()
         paneCanvas.wantsLayer = true
         paneCanvas.layer?.masksToBounds = true
         view.addSubview(paneCanvas, positioned: .above, relativeTo: verticalSplit)
         rootContainer.didLayout = { [weak self] in self?.syncPaneCanvas() }
+        rootContainer.appearanceChanged = { [weak self] in self?.updateSharedBed() }
         NSLayoutConstraint.activate([
-            verticalSplit.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            verticalSplit.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            verticalSplit.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            verticalSplit.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            verticalSplit.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: LiquidGlassTokens.SplitPane.outerMargin),
+            verticalSplit.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -LiquidGlassTokens.SplitPane.outerMargin),
+            verticalSplit.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: LiquidGlassTokens.SplitPane.outerMargin),
+            verticalSplit.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -LiquidGlassTokens.SplitPane.outerMargin)
         ])
     }
 
@@ -357,8 +546,6 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
                 bottomRowSplit.addArrangedSubview(slot)
             }
             let clip = PaneClip()
-            clip.wantsLayer = true
-            clip.layer?.masksToBounds = true
             clip.isHidden = true
             paneClips.append(clip)
             paneCanvas.addSubview(clip)
@@ -534,6 +721,13 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         isMorphing = false
         morphInitialGeometry.removeAll(keepingCapacity: true)
         verticalSplit.alphaValue = shouldShowSplitDividers ? 1 : 0
+        setDividerHandlesHidden(false)
+    }
+
+    private func setDividerHandlesHidden(_ hidden: Bool) {
+        topRowSplit.setHandlesHidden(hidden)
+        bottomRowSplit.setHandlesHidden(hidden)
+        verticalSplit.setHandlesHidden(hidden)
     }
 
     private var shouldShowSplitDividers: Bool {
@@ -567,7 +761,10 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             if let layer = clip.layer {
                 if layer.opacity != 1 { layer.opacity = 1 }
                 if layer.zPosition != 0 { layer.zPosition = 0 }
-                if layer.cornerRadius != 0 { layer.cornerRadius = 0 }
+                if layer.cornerRadius != LiquidGlassTokens.SplitPane.cornerRadius {
+                    layer.cornerRadius = LiquidGlassTokens.SplitPane.cornerRadius
+                }
+                layer.cornerCurve = .continuous
             }
             guard let rect = target[idx] else {
                 clip.isHidden = true
@@ -648,7 +845,9 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         let containerBounds = paneCanvas.bounds
         guard containerBounds.width > 10, containerBounds.height > 10 else { clearMorphOverlay(); return }
         isMorphing = true
-        verticalSplit.alphaValue = 0 // Hide final divider lines until presentation catches up.
+        // Keep the split view (and the clean glass channel) visible; only the pill
+        // handles hide during the morph so destination handles never sit in moving gaps.
+        setDividerHandlesHidden(true)
         morphTransitionGeneration &+= 1
         let gen = morphTransitionGeneration
         let shield = MotionTransitionShieldView(frame: paneCanvas.frame)
@@ -691,7 +890,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             let model = CGRect(x: finish.minX, y: finish.minY, width: max(1, finish.width), height: max(1, finish.height))
             clip.frame = model
             guard let layer = clip.layer else { continue }
-            layer.cornerRadius = 9
+            layer.cornerRadius = LiquidGlassTokens.SplitPane.cornerRadius
             layer.cornerCurve = .continuous
             layer.zPosition = idx == focusAnchor ? 20 : (destination == nil ? 5 : previous == nil ? 8 : 10)
             let endOpacity: Float = destination == nil ? 0 : 1

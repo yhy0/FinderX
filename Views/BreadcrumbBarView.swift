@@ -107,6 +107,9 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
     func setActive(_ active: Bool) {
         guard isActivePane != active else { return }
         isActivePane = active
+        for case let button as NSButton in components where button.identifier?.rawValue == "breadcrumb.current" {
+            button.font = .systemFont(ofSize: 12, weight: active ? .semibold : .medium)
+        }
         // Selection only changes the surrounding pane appearance. Keep the
         // actual buttons mounted so an inactive pane can open its folder menu
         // on that very first click (the menu anchor must remain in the window).
@@ -351,9 +354,10 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             let button = NSButton(title: item.title, target: self, action: #selector(breadcrumbClicked(_:)))
             button.isBordered = false
             button.bezelStyle = .inline
-            button.font = .systemFont(ofSize: 12, weight: isLast ? .medium : .regular)
+            button.font = .systemFont(ofSize: 12, weight: isLast ? (isActivePane ? .semibold : .medium) : .regular)
             button.contentTintColor = isLast ? primaryColor : secondaryColor
             button.toolTip = item.url.path
+            if isLast { button.identifier = NSUserInterfaceItemIdentifier("breadcrumb.current") }
             button.setAccessibilityLabel(item.title)
             button.representedObject = item.url
             button.cell?.lineBreakMode = .byTruncatingMiddle

@@ -14,6 +14,10 @@ final class BorderFlowLightView: NSView {
     private var cornerRadius: CGFloat
     private let restingLineWidth: CGFloat
     private var tintColorOverride: NSColor?
+    /// Quiet mode: no comet sweep, a crisp 1pt rim tinted with the accent.
+    private let quietRim: Bool
+    private var windowIsKey = true
+    private var dropTarget = false
 
     private var isActive = false
     private var hasAppliedState = false
@@ -22,8 +26,10 @@ final class BorderFlowLightView: NSView {
     init(
         cornerRadius: CGFloat = 9.0,
         restingLineWidth: CGFloat = 1.5,
-        tintColor: NSColor? = nil
+        tintColor: NSColor? = nil,
+        quietRim: Bool = false
     ) {
+        self.quietRim = quietRim
         self.cornerRadius = cornerRadius
         self.restingLineWidth = restingLineWidth
         self.tintColorOverride = tintColor
@@ -34,6 +40,7 @@ final class BorderFlowLightView: NSView {
     required init?(coder: NSCoder) {
         self.cornerRadius = 9.0
         self.restingLineWidth = 1.5
+        self.quietRim = false
         self.tintColorOverride = nil
         super.init(coder: coder)
         setupLayers()
@@ -98,6 +105,39 @@ final class BorderFlowLightView: NSView {
         updateGeometry()
     }
 
+    func setWindowKey(_ key: Bool) {
+        guard windowIsKey != key else { return }
+        windowIsKey = key
+        updateColors()
+    }
+
+    func setDropTarget(_ active: Bool) {
+        guard dropTarget != active else { return }
+        dropTarget = active
+        refreshQuietVisibility()
+    }
+
+    private func refreshQuietVisibility() {
+        guard quietRim else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trailLayer.opacity = 0
+        sweepLayer.opacity = 0
+        if dropTarget {
+            isHidden = true
+            borderLayer.opacity = 0
+        } else if isActive {
+            isHidden = false
+            borderLayer.opacity = 1
+            borderLayer.lineWidth = restingLineWidth
+        } else {
+            borderLayer.opacity = 0
+            isHidden = true
+        }
+        CATransaction.commit()
+        updateColors()
+    }
+
     /// Activates or deactivates the persistent focus/selection border.
     /// When transitioning from inactive -> active with `animated == true`, plays the perimeter comet sweep.
     func setActive(_ active: Bool, animated: Bool) {
@@ -105,6 +145,10 @@ final class BorderFlowLightView: NSView {
         let wasActive = isActive
         isActive = active
         hasAppliedState = true
+        if quietRim {
+            refreshQuietVisibility()
+            return
+        }
         guard changed else { return }
 
         updateColors()
@@ -296,6 +340,21 @@ final class BorderFlowLightView: NSView {
             let isDark = isDarkAppearance
             let accent = tintColorOverride ?? NSColor.controlAccentColor
             let specular = accent.blended(withFraction: isDark ? 0.62 : 0.50, of: .white) ?? .white
+            if quietRim {
+                let rim: NSColor
+                if !windowIsKey {
+                    rim = isDark ? NSColor.white.withAlphaComponent(0.28) : NSColor.black.withAlphaComponent(0.22)
+                } else if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+                    rim = accent
+                } else {
+                    rim = LiquidGlassTokens.SplitPane.activeRim(isDark: isDark, accent: accent)
+                }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                borderLayer.strokeColor = rim.cgColor
+                CATransaction.commit()
+                return
+            }
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)

@@ -3196,3 +3196,351 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
         return accepted
     }
 }
+
+// MARK: - Unified Spatial Dock repeat-click toggle
+
+/// Decision table for a normal left click on a unified-mode application tile.
+/// Pure so the three-click cycle can be verified without live windows.
+enum SpatialDockUnifiedTogglePolicy {
+    enum Action: Equatable, Sendable { case proceed, restore, minimize, hide }
+
+    struct Input: Equatable, Sendable {
+        var enabled: Bool
+        var excluded: Bool
+        var behavior: DockClickBehavior
+        /// Windows this feature minimized earlier and that are still minimized.
+        var hasRecordedMinimizedWindows: Bool
+        var hidden: Bool
+        /// Frontmost application captured at click time.
+        var frontmost: Bool
+        var hasVisibleWindowsOnCurrentSpace: Bool
+        var isFinder: Bool
+    }
+
+    static func action(_ input: Input) -> Action {
+        guard input.enabled, !input.excluded else { return .proceed }
+        // Only windows this feature minimized are restored; manually minimized
+        // windows never enter the record.
+        if input.hasRecordedMinimizedWindows { return .restore }
+        // Hidden, background, or windows living on another Space: this click
+        // shows/focuses/migrates through the existing open flow.
+        if input.hidden || !input.frontmost || !input.hasVisibleWindowsOnCurrentSpace { return .proceed }
+        // Finder cannot be hidden; fall back to minimizing its current windows.
+        if input.behavior == .hideApplication && !input.isFinder { return .hide }
+        return .minimize
+    }
+
+    static func isFinder(bundleIdentifier: String?) -> Bool {
+        bundleIdentifier?.lowercased() == "com.apple.finder"
+    }
+}
+
+enum SpatialDockUnifiedToggleOutcome: Equatable, Sendable {
+    /// Minimized, hid or restored. The click is finished; never open again.
+    case consumed
+    /// Not a toggle click. Continue with the existing open/focus/migration.
+    case proceed
+}
+
+/// Ledgers for the unified repeat-click toggle. External AX handles are only
+/// touched on the window index's serial queue; own window numbers only on main.
+enum SpatialDockUnifiedToggleStorage {
+    struct ExternalRecord {
+        let handle: AXUIElement
+        let acceptedAt: TimeInterval
+        var confirmed: Bool
+    }
+    struct ExternalLedger {
+        let identity: SpatialDockProcessIdentity
+        var windows: [CGWindowID: ExternalRecord]
+    }
+    struct OwnRecord {
+        let acceptedAt: TimeInterval
+        var confirmed: Bool
+    }
+    nonisolated(unsafe) static var external: [pid_t: ExternalLedger] = [:]
+    @MainActor static var own: [Int: OwnRecord] = [:]
+}
+
+extension SpatialDockWindowIndex {
+    /// Normal left click on a unified application tile. Evaluates the repeat
+    /// click behavior and either consumes the click (minimize/hide/restore) or
+    /// asks the caller to continue with the ordinary open flow.
+    func performUnifiedClickToggle(pid: pid_t, identity: SpatialDockProcessIdentity, display: CGDirectDisplayID,
+                                   displays: [SpatialDockDisplay], behavior: DockClickBehavior, fallbackToHide: Bool,
+                                   frontmostAtClick: Bool, hiddenAtClick: Bool, token: UInt64,
+                                   completion: @escaping @MainActor @Sendable (SpatialDockUnifiedToggleOutcome) -> Void) {
+        if pid == getpid() {
+            // Finder X's own windows: native AppKit only, always on main.
+            DispatchQueue.main.async { [self] in
+                MainActor.assumeIsolated {
+                    completion(self.unifiedOwnToggleNow(behavior: behavior, fallbackToHide: fallbackToHide,
+                                                        frontmostAtClick: frontmostAtClick, hiddenAtClick: hiddenAtClick,
+                                                        token: token))
+                }
+            }
+            return
+        }
+        queue.async { [self] in
+            let outcome = unifiedExternalToggleNow(pid: pid, identity: identity, display: display, displays: displays,
+                                                   behavior: behavior, fallbackToHide: fallbackToHide,
+                                                   frontmostAtClick: frontmostAtClick, hiddenAtClick: hiddenAtClick, token: token)
+            DispatchQueue.main.async { completion(outcome) }
+        }
+    }
+
+    private func unifiedExternalToggleNow(pid: pid_t, identity: SpatialDockProcessIdentity, display: CGDirectDisplayID,
+                                          displays: [SpatialDockDisplay], behavior: DockClickBehavior, fallbackToHide: Bool,
+                                          frontmostAtClick: Bool, hiddenAtClick: Bool, token: UInt64) -> SpatialDockUnifiedToggleOutcome {
+        guard pid != getpid(), isInteractionCurrent(token),
+              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+              SpatialDockProcessIdentity.read(app) == identity else { return .proceed }
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // Reconcile: keep only windows that are still minimized.
+        var recorded: [CGWindowID: SpatialDockUnifiedToggleStorage.ExternalRecord] = [:]
+        if let ledger = SpatialDockUnifiedToggleStorage.external[pid] {
+            if ledger.identity == identity {
+                for (id, record) in ledger.windows {
+                    var entry = record
+                    switch DockWindowActionExecutor.minimizedState(record.handle) {
+                    case .minimized:
+                        entry.confirmed = true; recorded[id] = entry
+                    case .visible:
+                        if !entry.confirmed, now - entry.acceptedAt < 0.9 { recorded[id] = entry }
+                    case .unavailable:
+                        if entry.confirmed { recorded[id] = entry }
+                    case .gone:
+                        continue
+                    }
+                }
+            }
+            if recorded.isEmpty { SpatialDockUnifiedToggleStorage.external.removeValue(forKey: pid) }
+            else { SpatialDockUnifiedToggleStorage.external[pid] = .init(identity: identity, windows: recorded) }
+        }
+        // Windows parked by the scoped rail's repeat click are also ours.
+        let parkedOwned = parked.filter { $0.value.window.pid == pid && $0.value.identity == identity &&
+            DockWindowActionExecutor.minimizedState($0.value.handle) == .minimized }
+
+        let hidden = hiddenAtClick || app.isHidden
+        let frontmost = frontmostAtClick && !hidden
+        var visible: [SpatialDockWindow] = []
+        if recorded.isEmpty && parkedOwned.isEmpty && frontmost {
+            visible = unifiedCurrentSpaceWindows(pid: pid, display: display, displays: displays)
+        }
+        let action = SpatialDockUnifiedTogglePolicy.action(.init(
+            enabled: true, excluded: false, behavior: behavior,
+            hasRecordedMinimizedWindows: !recorded.isEmpty || !parkedOwned.isEmpty,
+            hidden: hidden, frontmost: frontmost,
+            hasVisibleWindowsOnCurrentSpace: !visible.isEmpty,
+            isFinder: SpatialDockUnifiedTogglePolicy.isFinder(bundleIdentifier: app.bundleIdentifier)))
+        DebugLog.info("SpatialDock", "unifiedToggle pid=\(pid) action=\(action) recorded=\(recorded.count) parked=\(parkedOwned.count) frontmost=\(frontmost) hidden=\(hidden) visible=\(visible.count)")
+        guard action != .proceed else { return .proceed }
+        guard AXIsProcessTrusted() || action == .hide else { return .proceed }
+
+        switch action {
+        case .proceed:
+            return .proceed
+        case .restore:
+            if app.isHidden { _ = app.unhide() }
+            var restored: AXUIElement?
+            for (_, record) in recorded where isInteractionCurrent(token) {
+                if AXUIElementSetAttributeValue(record.handle, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
+                    restored = restored ?? record.handle
+                }
+            }
+            for (id, entry) in parkedOwned where isInteractionCurrent(token) {
+                if AXUIElementSetAttributeValue(entry.handle, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
+                    parked.removeValue(forKey: id)
+                    restored = restored ?? entry.handle
+                }
+            }
+            SpatialDockUnifiedToggleStorage.external.removeValue(forKey: pid)
+            guard let restored else { return .proceed }
+            _ = focusWindow(restored, app: app, token: token)
+            if !app.isActive { _ = app.activate(options: []) }
+            return .consumed
+        case .hide:
+            guard DockNativeWindowPolicy.permitsHide(bundleIdentifier: app.bundleIdentifier, explicitlyRequested: true,
+                                                    fallbackEnabled: false, allEligibleUnsupported: false),
+                  isInteractionCurrent(token) else { return .proceed }
+            return app.hide() ? .consumed : .proceed
+        case .minimize:
+            return unifiedExternalMinimize(app: app, identity: identity, visible: visible,
+                                           fallbackToHide: fallbackToHide, token: token)
+        }
+    }
+
+    /// On-screen standard windows of this pid that belong to the clicked
+    /// display's current Space.
+    private func unifiedCurrentSpaceWindows(pid: pid_t, display: CGDirectDisplayID, displays: [SpatialDockDisplay]) -> [SpatialDockWindow] {
+        guard let live = Self.currentWindows(regularPIDs: [pid]) else { return [] }
+        let scope = SpatialDockSpaceScope.membership(displays: displays, pids: [pid])
+        let assigned = scope?.assignedIDs(pid: pid, display: display)
+        return live.filter { window in
+            if let assigned { return assigned.contains(window.id) }
+            guard window.scopeSpaceID == nil else { return false }
+            return SpatialDockPolicy.owner(of: window.bounds, displays: displays, previous: display) == display
+        }
+    }
+
+    private func unifiedExternalMinimize(app: NSRunningApplication, identity: SpatialDockProcessIdentity,
+                                         visible: [SpatialDockWindow],
+                                         fallbackToHide: Bool, token: UInt64) -> SpatialDockUnifiedToggleOutcome {
+        let pid = app.processIdentifier
+        guard pid != getpid(), isInteractionCurrent(token), !visible.isEmpty else { return .proceed }
+        let axApp = DockWindowActionExecutor.makeAXApp(pid)
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.85
+        var handles = DockWindowActionExecutor.windows(of: axApp) ?? []
+        if handles.isEmpty {
+            let references = SpatialDockMenuAXReferences(app: axApp, pid: pid, deadline: deadline)
+            handles = Self.menuWindowHandles(app: axApp, references: references, deadline: deadline)
+        }
+        // Electron apps may not expose AXFocusedWindow; it only affects order.
+        var focusedValue: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedValue)
+        let focusedHandle: AXUIElement? = focusedValue.flatMap {
+            CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil
+        }
+
+        var matches: [CGWindowID: [AXUIElement]] = [:]
+        var standardVisible: [AXUIElement] = []
+        for handle in handles {
+            guard isInteractionCurrent(token), ProcessInfo.processInfo.systemUptime < deadline else { break }
+            AXUIElementSetMessagingTimeout(handle, 0.12)
+            var ownerPID: pid_t = 0
+            guard AXUIElementGetPid(handle, &ownerPID) == .success, ownerPID == pid,
+                  DockWindowActionExecutor.isStandard(handle),
+                  DockWindowActionExecutor.minimizedState(handle) == .visible else { continue }
+            var full: CFTypeRef?
+            if AXUIElementCopyAttributeValue(handle, "AXFullScreen" as CFString, &full) == .success,
+               (full as? NSNumber)?.boolValue == true { continue }
+            standardVisible.append(handle)
+            let bridged = SpatialDockAXWindowID.read(handle)
+            let frame = bridged == nil ? DockWindowActionExecutor.frame(of: handle) : nil
+            guard let match = SpatialDockPolicy.windowMatch(id: bridged, frame: frame, candidates: visible) else { continue }
+            matches[match.id, default: []].append(handle)
+        }
+        var targets: [(CGWindowID, AXUIElement)] = matches.compactMap { id, list in list.count == 1 ? (id, list[0]) : nil }
+        // Frontmost app with visible current-Space windows, but AX could not be
+        // matched by ID or geometry (Electron/custom windows): accept the
+        // visible standard AX windows that are not provably on another Space.
+        if targets.isEmpty, app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            let knownOther = Set((Self.currentWindows(regularPIDs: [pid]) ?? []).map(\.id)).subtracting(visible.map(\.id))
+            let loose = standardVisible.filter { handle in
+                if let id = SpatialDockAXWindowID.read(handle), knownOther.contains(id) { return false }
+                return true
+            }
+            if !loose.isEmpty, loose.count == visible.count {
+                targets = loose.enumerated().map { index, handle in
+                    (SpatialDockAXWindowID.read(handle) ?? visible[index].id, handle)
+                }
+            }
+            DebugLog.info("SpatialDock", "unifiedToggleLooseMatch pid=\(pid) loose=\(loose.count) visible=\(visible.count)")
+        }
+        guard !targets.isEmpty else { return .proceed }
+        if let focusedHandle {
+            targets.sort { !CFEqual($0.1, focusedHandle) && CFEqual($1.1, focusedHandle) }
+        }
+
+        var accepted: [CGWindowID: SpatialDockUnifiedToggleStorage.ExternalRecord] = [:]
+        var unsupported = 0
+        for (id, handle) in targets {
+            guard isInteractionCurrent(token), ProcessInfo.processInfo.systemUptime < deadline + 0.4 else { break }
+            var settable = DarwinBoolean(false)
+            let capability = AXUIElementIsAttributeSettable(handle, kAXMinimizedAttribute as CFString, &settable)
+            if (capability == .success && !settable.boolValue) || capability == .attributeUnsupported || capability == .notImplemented {
+                unsupported += 1; continue
+            }
+            guard capability == .success, settable.boolValue,
+                  AXUIElementSetAttributeValue(handle, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success else { continue }
+            let stamp = ProcessInfo.processInfo.systemUptime
+            accepted[id] = .init(handle: handle, acceptedAt: stamp, confirmed: false)
+        }
+        if !accepted.isEmpty {
+            let confirmationDeadline = ProcessInfo.processInfo.systemUptime + 0.55
+            repeat {
+                for (id, record) in accepted where !record.confirmed {
+                    if DockWindowActionExecutor.minimizedState(record.handle) == .minimized {
+                        var updated = record; updated.confirmed = true; accepted[id] = updated
+                    }
+                }
+                if accepted.values.allSatisfy(\.confirmed) { break }
+                usleep(35_000)
+            } while ProcessInfo.processInfo.systemUptime < confirmationDeadline
+            var ledger = SpatialDockUnifiedToggleStorage.external[pid].flatMap { $0.identity == identity ? $0.windows : nil } ?? [:]
+            for (id, record) in accepted { ledger[id] = record }
+            SpatialDockUnifiedToggleStorage.external[pid] = .init(identity: identity, windows: ledger)
+            DebugLog.info("SpatialDock", "unifiedToggleMinimize pid=\(pid) accepted=\(accepted.count) confirmed=\(accepted.values.filter(\.confirmed).count)")
+            return .consumed
+        }
+        if unsupported > 0, unsupported == targets.count, fallbackToHide,
+           DockNativeWindowPolicy.permitsHide(bundleIdentifier: app.bundleIdentifier, explicitlyRequested: false,
+                                              fallbackEnabled: true, allEligibleUnsupported: true),
+           isInteractionCurrent(token) {
+            return app.hide() ? .consumed : .proceed
+        }
+        return .proceed
+    }
+
+    @MainActor
+    private func unifiedOwnToggleNow(behavior: DockClickBehavior, fallbackToHide: Bool,
+                                     frontmostAtClick: Bool, hiddenAtClick: Bool, token: UInt64) -> SpatialDockUnifiedToggleOutcome {
+        guard isInteractionCurrent(token) else { return .proceed }
+        let now = ProcessInfo.processInfo.systemUptime
+        var recorded: [Int: SpatialDockUnifiedToggleStorage.OwnRecord] = [:]
+        for (number, record) in SpatialDockUnifiedToggleStorage.own {
+            var entry = record
+            switch DockWindowActionExecutor.ownWindowState(number) {
+            case .minimized: entry.confirmed = true; recorded[number] = entry
+            case .visible: if !entry.confirmed, now - entry.acceptedAt < 0.9 { recorded[number] = entry }
+            case .gone, .unavailable: continue
+            }
+        }
+        SpatialDockUnifiedToggleStorage.own = recorded
+        let hidden = hiddenAtClick || NSApp.isHidden
+        let frontmost = (frontmostAtClick || NSApp.isActive) && !hidden
+        let manageable = NSApp.windows.filter { DockWindowActionExecutor.isManageableOwnWindow($0) && $0.windowNumber > 0 }
+        let visible = manageable.filter {
+            $0.isVisible && !$0.isMiniaturized && !$0.styleMask.contains(.fullScreen) && $0.isOnActiveSpace
+        }
+        let action = SpatialDockUnifiedTogglePolicy.action(.init(
+            enabled: true, excluded: false, behavior: behavior, hasRecordedMinimizedWindows: !recorded.isEmpty,
+            hidden: hidden, frontmost: frontmost, hasVisibleWindowsOnCurrentSpace: !visible.isEmpty, isFinder: false))
+        DebugLog.info("SpatialDock", "unifiedToggleOwn action=\(action) recorded=\(recorded.count) frontmost=\(frontmost) hidden=\(hidden) visible=\(visible.count)")
+        switch action {
+        case .proceed:
+            return .proceed
+        case .restore:
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            var restored: [NSWindow] = []
+            for number in recorded.keys.sorted() {
+                guard let window = NSApp.windows.first(where: { $0.windowNumber == number }) else { continue }
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                restored.append(window)
+            }
+            SpatialDockUnifiedToggleStorage.own.removeAll()
+            guard !restored.isEmpty else { return .proceed }
+            NSApp.activate(ignoringOtherApps: true)
+            (restored.first(where: { $0.canBecomeKey }) ?? restored[0]).makeKeyAndOrderFront(nil)
+            return .consumed
+        case .hide:
+            NSApp.hide(nil)
+            return .consumed
+        case .minimize:
+            let capable = visible.filter { $0.styleMask.contains(.miniaturizable) }
+            if capable.isEmpty {
+                if fallbackToHide, !visible.isEmpty { NSApp.hide(nil); return .consumed }
+                return .proceed
+            }
+            let key = NSApp.keyWindow
+            for window in capable.sorted(by: { $0 !== key && $1 === key }) {
+                let number = window.windowNumber
+                window.miniaturize(nil)
+                SpatialDockUnifiedToggleStorage.own[number] = .init(acceptedAt: ProcessInfo.processInfo.systemUptime,
+                                                                    confirmed: window.isMiniaturized)
+            }
+            return .consumed
+        }
+    }
+}

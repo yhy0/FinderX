@@ -400,6 +400,38 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
 
     /// Moves a window via Accessibility (`kAXPositionAttribute`) to the target AX top-left origin,
     /// unminimizing and raising it on drop. Uses zero Screen Recording APIs.
+    func closeWindow(_ id: UUID, windowID: CGWindowID?, target: DockRunningAppSnapshot,
+                     completion: @escaping @MainActor @Sendable (DockHoverCloseOutcome) -> Void) {
+        if target.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            DockHoverWindowCloser.route(pid: target.processIdentifier, windowID: windowID,
+                                        queue: queue, external: { .failed }, completion: completion)
+            return
+        }
+        lock.lock(); let token = generation; lock.unlock()
+        queue.async { [self] in
+            guard target.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            var stored: AXUIElement?
+            if current(token), snapshotGeneration == token, let app,
+               app.isSameProcess(as: target) {
+                stored = windows[id]
+            }
+            let outcome: DockHoverCloseOutcome
+            if stored == nil && (windowID == nil || windowID == 0) {
+                outcome = .failed
+            } else {
+                outcome = DockHoverWindowCloser.closeExternal(target: target, windowID: windowID, stored: stored)
+            }
+            if outcome == .closed, current(token) {
+                windows.removeValue(forKey: id)
+                nativeMenuRows.removeValue(forKey: id)
+                draggable.remove(id)
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(outcome) }
+            }
+        }
+    }
+
     func move(_ id: UUID, toAXOrigin axOrigin: CGPoint, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
         lock.lock(); let token = generation; lock.unlock()
         queue.async { [self] in
@@ -604,6 +636,358 @@ private final class DockWindowDropPreviewPanel: NSPanel {
     }
 }
 
+
+enum DockHoverCloseOutcome: Sendable, Equatable {
+    case closed
+    case stillOpen
+    case failed
+}
+
+/// Routes an explicit close request. Finder X's own windows are always closed
+/// natively on the main actor and never send Accessibility messages off main.
+enum DockHoverWindowCloser {
+    static let queue = DispatchQueue(label: "com.local.FinderX.dockHover.close", qos: .userInitiated)
+
+    static func route(pid: pid_t, windowID: CGWindowID?, queue: DispatchQueue = DockHoverWindowCloser.queue,
+                      external: @escaping @Sendable () -> DockHoverCloseOutcome,
+                      completion: @escaping @MainActor @Sendable (DockHoverCloseOutcome) -> Void) {
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(closeOwnWindow(windowID))
+                }
+            }
+            return
+        }
+        queue.async {
+            let outcome = external()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(outcome) }
+            }
+        }
+    }
+
+    @MainActor
+    static func closeOwnWindow(_ windowID: CGWindowID?) -> DockHoverCloseOutcome {
+        guard let windowID, windowID != 0,
+              let nsWindow = NSApplication.shared.windows.first(where: { $0.windowNumber == Int(windowID) }) else {
+            return .failed
+        }
+        guard nsWindow.styleMask.contains(.closable) else { return .failed }
+        var didClose = false
+        let observer = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                                              object: nsWindow, queue: nil) { _ in
+            didClose = true
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        nsWindow.performClose(nil)
+        if didClose { return .closed }
+        if !nsWindow.isVisible && !nsWindow.isMiniaturized && nsWindow.attachedSheet == nil { return .closed }
+        return .stillOpen
+    }
+
+    static func closeExternal(target: DockRunningAppSnapshot, windowID: CGWindowID?,
+                              stored: AXUIElement?) -> DockHoverCloseOutcome {
+        let pid = target.processIdentifier
+        guard pid != ProcessInfo.processInfo.processIdentifier else { return .failed }
+        guard let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated,
+              target.isSameProcess(as: DockRunningAppSnapshot(processIdentifier: running.processIdentifier,
+                  bundleIdentifier: running.bundleIdentifier, bundleURL: running.bundleURL,
+                  localizedName: running.localizedName, isHidden: running.isHidden,
+                  launchDate: running.launchDate)) else { return .failed }
+
+        let exactID = windowID.flatMap { $0 == 0 ? nil : $0 }
+        func owned(_ element: AXUIElement) -> Bool {
+            var owner: pid_t = 0
+            return AXUIElementGetPid(element, &owner) == .success && owner == pid && owner != getpid()
+        }
+
+        var resolved: AXUIElement?
+        if let stored, owned(stored) {
+            AXUIElementSetMessagingTimeout(stored, 0.2)
+            if let exactID {
+                let actual = SpatialDockAXWindowID.read(stored)
+                if actual == exactID || actual == nil { resolved = stored }
+            } else {
+                resolved = stored
+            }
+            if let candidate = resolved {
+                var role: CFTypeRef?
+                if AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &role) == .invalidUIElement {
+                    resolved = nil
+                }
+            }
+        }
+        if resolved == nil, let exactID {
+            let axApp = DockWindowActionExecutor.makeAXApp(pid)
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.6
+            for candidate in DockWindowActionExecutor.windows(of: axApp) ?? [] {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+                guard owned(candidate) else { continue }
+                if SpatialDockAXWindowID.read(candidate) == exactID {
+                    resolved = candidate
+                    break
+                }
+            }
+        }
+        guard let window = resolved, owned(window) else {
+            if let exactID, stored != nil, !windowServerContains(exactID, pid: pid) { return .closed }
+            return .failed
+        }
+
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXCloseButtonAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return .failed }
+        let closeButton = value as! AXUIElement
+        guard owned(closeButton) else { return .failed }
+        AXUIElementSetMessagingTimeout(closeButton, 0.3)
+
+        var enabledValue: CFTypeRef?
+        if AXUIElementCopyAttributeValue(closeButton, kAXEnabledAttribute as CFString, &enabledValue) == .success,
+           let enabled = enabledValue as? NSNumber, !enabled.boolValue { return .failed }
+
+        guard !running.isTerminated,
+              target.launchDate == running.launchDate else { return .failed }
+        let initiallyInWindowServer = exactID.map { windowServerContains($0, pid: pid) } ?? false
+        let pressed = AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
+        guard pressed == .success || pressed == .cannotComplete else { return .failed }
+
+        // Preserve the card when an app keeps the window open, for example to
+        // ask whether unsaved changes should be saved.
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.25
+        while true {
+            if running.isTerminated { return .closed }
+            var role: CFTypeRef?
+            if AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &role) == .invalidUIElement {
+                return .closed
+            }
+            if let exactID, initiallyInWindowServer, !windowServerContains(exactID, pid: pid) {
+                return .closed
+            }
+            if hasSheet(window) { return .stillOpen }
+            if ProcessInfo.processInfo.systemUptime >= deadline { break }
+            usleep(30_000)
+        }
+        // Some applications retain or hide a closed window, or close it after
+        // an animation. An accepted close action is sufficient in that case.
+        return pressed == .success ? .closed : .failed
+    }
+
+    private static func hasSheet(_ window: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &value) == .success,
+              let children = value as? [AXUIElement] else { return false }
+        for child in children.prefix(32) {
+            var role: CFTypeRef?
+            if AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &role) == .success,
+               let role = role as? String, role == (kAXSheetRole as String) { return true }
+        }
+        return false
+    }
+
+    private static func windowServerContains(_ id: CGWindowID, pid: pid_t) -> Bool {
+        guard let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]] else { return false }
+        return info.contains {
+            ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id &&
+            ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+        }
+    }
+}
+
+@MainActor
+private final class DockHoverCloseButton: NSButton {
+    var onClose: (() -> Void)?
+    var onPointerEntered: (() -> Void)?
+    var onTrackingChange: ((Bool) -> Void)?
+    private(set) var revealed = false
+    private var hovering = false
+    private var pressed = false
+    private var tracking: NSTrackingArea?
+    private let glyph = NSImageView()
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
+        identifier = .init("dockHover.closeWindow")
+        title = ""
+        isBordered = false
+        imagePosition = .imageOnly
+        wantsLayer = true
+        alphaValue = 0
+        focusRingType = .none
+        let label = L("关闭窗口", "Close Window")
+        toolTip = label
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(label)
+        setAccessibilityIdentifier("dockHover.closeWindow")
+        cell?.setAccessibilityLabel(label)
+
+        glyph.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8.5, weight: .bold))
+        glyph.imageScaling = .scaleNone
+        glyph.setAccessibilityElement(false)
+        glyph.frame = bounds
+        glyph.autoresizingMask = [.width, .height]
+        addSubview(glyph)
+        target = self
+        action = #selector(activateClose(_:))
+        refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { refreshAppearance() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard revealed, !isHidden, bounds.contains(convert(point, from: superview)) else { return nil }
+        return self
+    }
+
+    func setRevealed(_ visible: Bool, animated: Bool = true) {
+        guard revealed != visible else { return }
+        revealed = visible
+        if !visible { hovering = false; pressed = false }
+        refreshAppearance()
+        let alpha: CGFloat = visible ? 1 : 0
+        let from = layer?.presentation()?.opacity ?? layer?.opacity ?? Float(alphaValue)
+        layer?.removeAnimation(forKey: "dockHover.closeFade")
+        alphaValue = alpha
+        if animated, window != nil, !FinderMotion.shouldReduceMotion, let layer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = from
+            fade.toValue = Float(alpha)
+            fade.duration = visible ? 0.14 : 0.10
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(fade, forKey: "dockHover.closeFade")
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshAppearance()
+    }
+
+    override func layout() {
+        super.layout()
+        refreshAppearance()
+    }
+
+    private func refreshAppearance() {
+        guard let layer else { return }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let appearance = effectiveAppearance.bestMatch(from: [.accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua, .aqua, .darkAqua])
+            let dark = appearance == .darkAqua || appearance == .accessibilityHighContrastDarkAqua
+            let contrast = appearance == .accessibilityHighContrastAqua || appearance == .accessibilityHighContrastDarkAqua
+            let active = hovering || pressed
+            let fill: NSColor
+            let border: NSColor
+            if active {
+                fill = pressed
+                    ? NSColor(srgbRed: 0.82, green: 0.22, blue: 0.20, alpha: 1)
+                    : NSColor(srgbRed: 0.91, green: 0.29, blue: 0.26, alpha: 1)
+                border = NSColor.white.withAlphaComponent(dark ? 0.32 : 0.65)
+                glyph.contentTintColor = .white
+            } else {
+                fill = dark ? NSColor(srgbRed: 0.17, green: 0.17, blue: 0.18, alpha: 0.88)
+                            : NSColor(srgbRed: 0.99, green: 0.99, blue: 0.99, alpha: 0.92)
+                border = contrast ? .labelColor
+                    : (dark ? NSColor.white.withAlphaComponent(0.22) : NSColor.black.withAlphaComponent(0.12))
+                glyph.contentTintColor = dark ? NSColor.white.withAlphaComponent(0.90) : NSColor.black.withAlphaComponent(0.72)
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.cornerRadius = min(bounds.width, bounds.height) / 2
+            layer.backgroundColor = fill.cgColor
+            layer.borderColor = border.cgColor
+            layer.borderWidth = contrast ? 1 : 0.5
+            layer.shadowColor = NSColor.black.cgColor
+            layer.shadowOpacity = dark ? 0.30 : 0.16
+            layer.shadowRadius = 2
+            layer.shadowOffset = CGSize(width: 0, height: -0.5)
+            layer.shadowPath = CGPath(ellipseIn: bounds, transform: nil)
+            CATransaction.commit()
+        }
+    }
+
+    override func updateTrackingAreas() {
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+        super.updateTrackingAreas()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onPointerEntered?()
+        hovering = true
+        refreshAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovering = false
+        refreshAppearance()
+    }
+
+    private func contains(_ event: NSEvent) -> Bool {
+        bounds.contains(convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard revealed, isEnabled, event.clickCount <= 1 else { pressed = false; return }
+        pressed = true
+        onTrackingChange?(true)
+        refreshAppearance()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        // Consume the gesture so closing never starts moving or selecting a window.
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let shouldClose = pressed && revealed && isEnabled && contains(event)
+        let wasPressed = pressed
+        pressed = false
+        refreshAppearance()
+        if shouldClose { closeOnce() }
+        if wasPressed { onTrackingChange?(false) }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {}
+    override func rightMouseUp(with event: NSEvent) {}
+
+    override func performClick(_ sender: Any?) { closeOnce() }
+
+    override func accessibilityPerformPress() -> Bool {
+        closeOnce()
+    }
+
+    @objc private func activateClose(_ sender: Any?) { _ = closeOnce() }
+
+    private var submitted = false
+
+    @discardableResult
+    private func closeOnce() -> Bool {
+        guard !submitted, isEnabled, let onClose else { return false }
+        submitted = true
+        onClose()
+        return true
+    }
+
+    func resetSubmission() {
+        submitted = false
+        pressed = false
+        refreshAppearance()
+    }
+}
+
 @MainActor
 private final class DockHoverRowButton: NSButton {
     var rowID = UUID()
@@ -623,6 +1007,66 @@ private final class DockHoverRowButton: NSButton {
     private var previewMinimized = false
     private(set) var dropTargeted = false
     private weak var thumbnailView: NSImageView?
+    private var closeButton: DockHoverCloseButton?
+    private weak var compactStatusMark: NSView?
+    private var closeSuppressed = false
+    var onCloseRequest: ((UUID) -> Void)? {
+        didSet { closeButton?.onClose = closeHandler() }
+    }
+
+    private func closeHandler() -> () -> Void {
+        { [weak self] in
+            guard let self else { return }
+            self.onCloseRequest?(self.rowID)
+        }
+    }
+
+    private func installCloseButton() {
+        closeButton?.removeFromSuperview()
+        let button = DockHoverCloseButton()
+        let side: CGFloat = 20
+        if previewStyle, let well = subviews.first(where: { $0.identifier?.rawValue == "dockHover.previewWell" }) {
+            let inset: CGFloat = 6
+            let y = isFlipped ? well.frame.minY + inset : well.frame.maxY - inset - side
+            button.frame = CGRect(x: well.frame.maxX - inset - side, y: y, width: side, height: side)
+            button.autoresizingMask = isFlipped ? [.minXMargin, .maxYMargin] : [.minXMargin, .minYMargin]
+        } else {
+            button.frame = CGRect(x: bounds.width - 10 - side, y: (bounds.height - side) / 2, width: side, height: side)
+            button.autoresizingMask = [.minXMargin]
+        }
+        button.onClose = closeHandler()
+        button.onPointerEntered = { [weak self] in self?.setCardHovered(true) }
+        button.onTrackingChange = { [weak self] active in self?.onTrackingChange?(active) }
+        addSubview(button, positioned: .above, relativeTo: nil)
+        closeButton = button
+    }
+
+    func setCardHovered(_ hovered: Bool, animated: Bool = true) {
+        guard cardStyle else { return }
+        cardHovered = hovered
+        applyCardAppearance()
+        let visible = hovered && !closeSuppressed && onCloseRequest != nil
+        closeButton?.setRevealed(visible, animated: animated)
+        compactStatusMark?.alphaValue = visible ? 0 : 1
+    }
+
+    func setCloseSuppressed(_ suppressed: Bool) {
+        closeSuppressed = suppressed
+        let visible = cardHovered && !suppressed && onCloseRequest != nil
+        closeButton?.setRevealed(visible, animated: false)
+        compactStatusMark?.alphaValue = visible ? 0 : 1
+    }
+
+    func setClosePending(_ pending: Bool) {
+        closeButton?.resetSubmission()
+        if pending { closeButton?.isEnabled = false }
+        else { closeButton?.isEnabled = true }
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        if let closeButton, onCloseRequest != nil, !closeSuppressed { return [closeButton] }
+        return super.accessibilityChildren()
+    }
 
     /// MorphGlass-style preview card: a thumbnail well (or the app icon when no
     /// live bitmap is available) above a single title line and status badge.
@@ -713,6 +1157,7 @@ private final class DockHoverRowButton: NSButton {
             mark.setAccessibilityElement(false)
             addSubview(mark)
         }
+        installCloseButton()
         applyCardAppearance()
     }
 
@@ -794,7 +1239,9 @@ private final class DockHoverRowButton: NSButton {
             mark.contentTintColor = focused ? .controlAccentColor : LiquidGlassTokens.readableSecondaryText
             mark.setAccessibilityElement(false)
             addSubview(mark)
+            compactStatusMark = mark
         }
+        installCloseButton()
         applyCardAppearance()
     }
 
@@ -803,7 +1250,12 @@ private final class DockHoverRowButton: NSButton {
     }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard cardStyle else { return super.hitTest(point) }
-        return bounds.contains(convert(point, from: superview)) ? self : nil
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        if let closeButton, closeButton.revealed, !closeButton.isHidden, closeButton.frame.contains(local) {
+            return closeButton
+        }
+        return self
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -831,6 +1283,11 @@ private final class DockHoverRowButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
+        if let closeButton, closeButton.revealed,
+           closeButton.frame.contains(convert(event.locationInWindow, from: nil)) {
+            // Never treat a press on the close control as a window selection.
+            return
+        }
         onTrackingChange?(true)
         defer { onTrackingChange?(false) }
 
@@ -883,11 +1340,11 @@ private final class DockHoverRowButton: NSButton {
         super.updateTrackingAreas()
     }
     override func mouseEntered(with event: NSEvent) {
-        if cardStyle { cardHovered = true; applyCardAppearance() }
+        if cardStyle { setCardHovered(true) }
         else { layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.13).cgColor }
     }
     override func mouseExited(with event: NSEvent) {
-        if cardStyle { cardHovered = false; applyCardAppearance() }
+        if cardStyle { setCardHovered(false) }
         else { layer?.backgroundColor = NSColor.clear.cgColor }
     }
 }
@@ -939,6 +1396,83 @@ private final class DockHoverPanel: NSPanel {
     private let glass = GlassSurfaceView(role: .popoverCard, cornerRadius: 15, enablesRimGlint: true, allowsNonKeyGlint: true)
     private let stack = NSStackView()
     var onChoose: ((UUID) -> Void)?
+    var onCloseWindow: ((UUID) -> Void)?
+
+    private struct RenderContext {
+        var result: DockHoverResult
+        let anchor: CGRect
+        let screen: NSScreen
+        let spatial: Bool
+        let fullscreenReveal: Bool
+        let previewCardsRequested: Bool
+    }
+    private var renderContext: RenderContext?
+    private var refreshingAfterClose = false
+    private var lastCloseRemoval: TimeInterval = -.infinity
+    private var swallowDoubleClickRelease = false
+    private var pendingCloseIDs = Set<UUID>()
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown { swallowDoubleClickRelease = false }
+        if event.type == .leftMouseDown, event.clickCount > 1,
+           ProcessInfo.processInfo.systemUptime - lastCloseRemoval < NSEvent.doubleClickInterval {
+            swallowDoubleClickRelease = true
+            return
+        }
+        if event.type == .leftMouseUp, swallowDoubleClickRelease {
+            swallowDoubleClickRelease = false
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    func setClosePending(_ id: UUID, _ pending: Bool) {
+        if pending { pendingCloseIDs.insert(id) } else { pendingCloseIDs.remove(id) }
+        cardButtons.first { $0.rowID == id }?.setClosePending(pending)
+    }
+
+    @discardableResult
+    func removeClosedWindow(_ id: UUID, pointer: CGPoint?) -> Bool {
+        guard var context = renderContext else { return false }
+        var thumbnails: [UUID: NSImage] = [:]
+        for card in cardButtons {
+            if let image = card.previewThumbnail { thumbnails[card.rowID] = image }
+        }
+        let oldOffset = dropGrid?.enclosingScrollView?.contentView.bounds.origin
+        let result = context.result
+        let remaining = result.rows.filter { $0.id != id }
+        context.result = DockHoverResult(app: result.app, anchor: result.anchor, rows: remaining,
+                                         hasMore: result.hasMore, localAllowedIDs: result.localAllowedIDs,
+                                         allAppWindows: result.allAppWindows)
+        let drop = fileDropEnabled
+        pendingCloseIDs.remove(id)
+        refreshingAfterClose = true
+        defer { refreshingAfterClose = false }
+        let ok = render(context.result, anchor: context.anchor, screen: context.screen, spatial: context.spatial,
+                        fullscreenReveal: context.fullscreenReveal,
+                        previewCardsRequested: context.previewCardsRequested, thumbnails: thumbnails)
+        guard ok else { return false }
+        setFileDropActive(drop)
+        lastCloseRemoval = ProcessInfo.processInfo.systemUptime
+        if let oldOffset, let grid = dropGrid, let scroll = grid.enclosingScrollView {
+            let maxY = max(0, grid.bounds.height - scroll.contentView.bounds.height)
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: min(max(0, oldOffset.y), maxY)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        for card in cardButtons {
+            if pendingCloseIDs.contains(card.rowID) { card.setClosePending(true) }
+            if let pointer, frame.contains(pointer) {
+                let local = card.convert(convertPoint(fromScreen: pointer), from: nil)
+                if card.visibleRect.contains(local) { card.setCardHovered(true, animated: false) }
+            }
+        }
+        return true
+    }
+
+    func forgetRenderContext() {
+        renderContext = nil
+        pendingCloseIDs.removeAll()
+    }
     var onRowTracking: ((Bool) -> Void)?
     var onDragBegan: ((UUID, String, CGSize, CGPoint) -> Void)?
     var onDragMoved: ((CGPoint) -> Void)?
@@ -976,6 +1510,10 @@ private final class DockHoverPanel: NSPanel {
                 fullscreenReveal: Bool = false, previewCardsRequested: Bool = false,
                 thumbnails: [UUID: NSImage] = [:]) -> Bool {
         clearRows()
+        if !refreshingAfterClose { pendingCloseIDs.removeAll() }
+        renderContext = RenderContext(result: result, anchor: anchor, screen: screen, spatial: spatial,
+                                      fullscreenReveal: fullscreenReveal,
+                                      previewCardsRequested: previewCardsRequested)
         let targetLevel:NSWindow.Level=fullscreenReveal ? .init(rawValue:NSWindow.Level.statusBar.rawValue+1):.floating
         let targetBehavior:NSWindow.CollectionBehavior=fullscreenReveal
             ? [.canJoinAllSpaces,.fullScreenAuxiliary,.stationary,.ignoresCycle]
@@ -1050,9 +1588,9 @@ private final class DockHoverPanel: NSPanel {
         let target = DockHoverLayout.panelFrame(anchor: anchor, screenFrame: screen.frame, visible: screen.visibleFrame,
                                                 size: CGSize(width: 300, height: metrics.height), forceBottom: spatial, gap: gap)
         setFrame(target, display: false); glass.applyCurrentSettings()
-        alphaValue = FinderMotion.shouldReduceMotion ? 1 : 0
+        alphaValue = (FinderMotion.shouldReduceMotion || refreshingAfterClose) ? 1 : 0
         orderFrontRegardless()
-        if !FinderMotion.shouldReduceMotion {
+        if !FinderMotion.shouldReduceMotion && !refreshingAfterClose {
             FinderMotion.fadeWindow(self, to: 1, duration: 0.14, timing: FinderMotion.Timing.easeOut)
         }
         return true
@@ -1133,6 +1671,9 @@ private final class DockHoverPanel: NSPanel {
                 button.configureCard(rowTitle: row.title, focused: row.focused, minimized: row.minimized, profileName: row.profileName)
             }
             cardButtons.append(button)
+            if onCloseWindow != nil {
+                button.onCloseRequest = { [weak self] id in self?.onCloseWindow?(id) }
+            }
             button.onTrackingChange = { [weak self] tracking in self?.onRowTracking?(tracking) }
             button.onDragBegan = { [weak self] id, title, size, pt in self?.onDragBegan?(id, title, size, pt) }
             button.onDragMoved = { [weak self] pt in self?.onDragMoved?(pt) }
@@ -1148,7 +1689,7 @@ private final class DockHoverPanel: NSPanel {
         glass.applyCurrentSettings()
         alphaValue = 1
         scroll.contentView.scroll(to: .zero); scroll.reflectScrolledClipView(scroll.contentView)
-        if !FinderMotion.shouldReduceMotion {
+        if !FinderMotion.shouldReduceMotion && !refreshingAfterClose {
             // A short lift and unfurl, never a long, obstructive transition.
             // Final geometry stays fixed so the existing hit targets and drag
             // corridor are not continually rebuilt as the pointer moves.
@@ -1185,6 +1726,7 @@ private final class DockHoverPanel: NSPanel {
 
     func setFileDropActive(_ active: Bool) {
         fileDropEnabled = active
+        for card in cardButtons { card.setCloseSuppressed(active) }
         if active { dropGrid?.registerForDraggedTypes([.fileURL]) }
         else { dropGrid?.unregisterDraggedTypes(); highlightDropTarget(nil) }
     }
@@ -1510,6 +2052,7 @@ final class DockHoverWindowListService {
         motionTraceEnd(reused ? "preview.reuse":"preview.init",initTrace)
         if noninteractivePreviewForTesting { panel.ignoresMouseEvents=true }
         panel.onChoose = { [weak self] id in self?.choose(id) }
+        connectCloseAction(to: panel)
         panel.onRowTracking = { [weak self] active in self?.setRowTracking(active) }
         panel.onDragBegan = { [weak self] id, title, size, pt in self?.beginWindowDrag(id: id, title: title, size: size, at: pt) }
         panel.onDragMoved = { [weak self] pt in self?.updateWindowDrag(at: pt) }
@@ -1935,6 +2478,108 @@ final class DockHoverWindowListService {
         }
     }
 
+    // MARK: - Close a window from its hover card
+
+    private var closePresentation = UUID()
+    private var pendingCloseIDs = Set<UUID>()
+    private var deferredCloseObservers: [UUID: NSObjectProtocol] = [:]
+
+    #if DEBUG
+    typealias CloseExecutorForTesting = (DockRunningAppSnapshot, CGWindowID?, @escaping @MainActor @Sendable (DockHoverCloseOutcome) -> Void) -> Void
+    var closeExecutorForTesting: CloseExecutorForTesting?
+    #endif
+
+    private func clearCloseState() {
+        closePresentation = UUID()
+        pendingCloseIDs.removeAll()
+        for observer in deferredCloseObservers.values { NotificationCenter.default.removeObserver(observer) }
+        deferredCloseObservers.removeAll()
+    }
+
+    private func connectCloseAction(to panel: DockHoverPanel) {
+        clearCloseState()
+        let presentation = closePresentation
+        panel.onCloseWindow = { [weak self, weak panel] id in
+            guard let self, let panel, self.panel === panel, self.closePresentation == presentation else { return }
+            self.closeWindow(id)
+        }
+    }
+
+    private func closeWindow(_ id: UUID) {
+        guard !choosing, dropPreview == nil, let panel, let target = presentedApp,
+              let row = presentedRows.first(where: { $0.id == id }),
+              !pendingCloseIDs.contains(id) else { return }
+        pendingCloseIDs.insert(id)
+        panel.setClosePending(id, true)
+        let presentation = closePresentation
+        let isOwn = target.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        let windowID = row.windowID ?? row.nativeWindowNumber.flatMap { SpatialDockPolicy.windowID(for: $0) }
+        let completion: @MainActor @Sendable (DockHoverCloseOutcome) -> Void = { [weak self, weak panel] outcome in
+            guard let self, let panel, self.panel === panel, self.closePresentation == presentation else { return }
+            self.pendingCloseIDs.remove(id)
+            switch outcome {
+            case .closed:
+                self.removeClosedCard(id)
+            case .stillOpen:
+                panel.setClosePending(id, false)
+                if isOwn, let windowID { self.observeDeferredOwnClose(id: id, windowID: windowID, presentation: presentation) }
+            case .failed:
+                panel.setClosePending(id, false)
+                if self.enabled, !self.paused { NSSound.beep() }
+            }
+        }
+        if isOwn {
+            #if DEBUG
+            if let executor = closeExecutorForTesting {
+                executor(target, windowID, completion)
+                return
+            }
+            #endif
+            DockHoverWindowCloser.route(pid: target.processIdentifier, windowID: windowID,
+                                        external: { .failed }, completion: completion)
+            return
+        }
+        #if DEBUG
+        if let executor = closeExecutorForTesting {
+            executor(target, windowID, completion)
+            return
+        }
+        #endif
+        probe.closeWindow(id, windowID: windowID, target: target, completion: completion)
+    }
+
+    private func observeDeferredOwnClose(id: UUID, windowID: CGWindowID, presentation: UUID) {
+        guard deferredCloseObservers[id] == nil,
+              let window = NSApplication.shared.windows.first(where: { $0.windowNumber == Int(windowID) }) else { return }
+        deferredCloseObservers[id] = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.closePresentation == presentation else { return }
+                    self.removeClosedCard(id)
+                }
+            }
+        }
+    }
+
+    private func removeClosedCard(_ id: UUID) {
+        guard let panel, presentedRows.contains(where: { $0.id == id }) else { return }
+        if let observer = deferredCloseObservers.removeValue(forKey: id) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        presentedRows.removeAll { $0.id == id }
+        localRows.removeValue(forKey: id)
+        pendingCloseIDs.remove(id)
+        if presentedRows.isEmpty {
+            suppressUntilMotion = pointerLocation()
+            dismiss()
+            return
+        }
+        let pointer = installEventMonitors ? pointerLocation() : nil
+        if !panel.removeClosedWindow(id, pointer: pointer) { dismiss() }
+    }
+
     private func choose(_ id: UUID) {
         guard !choosing else { return }; choosing = true
         rowTracking = false; cancelLeave()
@@ -1965,6 +2610,8 @@ final class DockHoverWindowListService {
         guard let current=panel else{return}
         current.orderOut(nil);current.clearRows()
         current.onChoose=nil;current.onRowTracking=nil
+        current.onCloseWindow=nil;current.forgetRenderContext()
+        clearCloseState()
         current.onFileDragTarget=nil;current.onFileDrop=nil;current.setFileDropActive(false)
         current.onDragBegan=nil;current.onDragMoved=nil;current.onDragEnded=nil
         panel=nil
@@ -2043,6 +2690,7 @@ final class DockHoverWindowListService {
             bundleURL: nil, localizedName: "Fixture App", isHidden: false), anchor: anchor, rows: rows, hasMore: false)
         let native = DockHoverPanel()
         fileDragSession = fileDrag
+        connectCloseAction(to: native)
         guard native.render(result, anchor: anchor, screen: screen, spatial: true, previewCardsRequested: true, thumbnails: images) else { return nil }
         native.setFileDropActive(fileDrag)
         native.onFileDragTarget = { [weak self] id in self?.fileDragTargetChanged(id) }
@@ -2054,6 +2702,35 @@ final class DockHoverWindowListService {
         self.anchor = anchor
         return native
     }
+    func renderCloseFixture(anchor: CGRect, screen: NSScreen, windowIDs: [CGWindowID],
+                            pid: pid_t = getpid(), onChoose: (() -> Void)? = nil) -> NSPanel? {
+        precondition(!installEventMonitors)
+        dismiss()
+        thumbnailPermissionOverrideForTesting = false
+        let own = pid == getpid()
+        let rows = windowIDs.enumerated().map { index, id in
+            DockHoverRow(id: UUID(), title: "Close fixture \(index)", minimized: false,
+                         size: CGSize(width: 800, height: 500), nativeWindowNumber: own ? Int(id) : nil,
+                         focused: index == 0, windowID: id)
+        }
+        let result = DockHoverResult(app: .init(processIdentifier: pid, bundleIdentifier: nil,
+            bundleURL: nil, localizedName: "Fixture App", isHidden: false), anchor: anchor, rows: rows, hasMore: false)
+        let native = DockHoverPanel()
+        native.onChoose = { [weak self] _ in
+            onChoose?()
+            self?.dismiss()
+        }
+        connectCloseAction(to: native)
+        guard native.render(result, anchor: anchor, screen: screen, spatial: true, previewCardsRequested: true) else { return nil }
+        panel = native
+        presentedRows = rows
+        presentedApp = result.app
+        localRows = own ? Dictionary(uniqueKeysWithValues: rows.map { ($0.id, Int($0.windowID ?? 0)) }) : [:]
+        targetPID = pid
+        self.anchor = anchor
+        return native
+    }
+
     var thumbnailFixtureCards: [NSButton] { panel?.cardButtonsForTesting ?? [] }
     var thumbnailFixtureDropGrid: NSView? { panel?.dropGridForTesting }
     var thumbnailFixturePreviewCards: Bool { panel?.previewCards ?? false }

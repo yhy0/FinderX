@@ -620,7 +620,6 @@ final class WorkspaceTabHostViewController: NSViewController {
     private let trailingControls = NSStackView()
     private let addWorkspaceButton = NSButton()
     private let tabManagerButton = NSButton()
-    private let tabBarSeparator = SoftSeparatorView(axis: .horizontal)
 
     private let contentContainer = NSView()
 
@@ -1653,13 +1652,11 @@ final class WorkspaceTabHostViewController: NSViewController {
             self.isPointerInsideTabBar = inside
             self.applyChromeRecession(animated: true)
         }
-        tabBarSeparator.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.wantsLayer = true
 
         view.addSubview(backdrop)
         view.addSubview(tabBar)
-        view.addSubview(tabBarSeparator)
         view.addSubview(contentContainer)
 
         attachTabViewIfNeeded(activeEntry)
@@ -1747,16 +1744,11 @@ final class WorkspaceTabHostViewController: NSViewController {
             tabStripContent.leadingAnchor.constraint(equalTo: tabStripScroll.contentView.leadingAnchor),
             tabStripContent.heightAnchor.constraint(equalTo: tabBar.heightAnchor),
 
-            tabStack.leadingAnchor.constraint(equalTo: tabStripContent.leadingAnchor, constant: 12),
+            tabStack.leadingAnchor.constraint(equalTo: tabStripContent.leadingAnchor, constant: LiquidGlassTokens.SplitPane.outerMargin),
             tabStack.trailingAnchor.constraint(equalTo: tabStripContent.trailingAnchor, constant: -8),
             tabStack.centerYAnchor.constraint(equalTo: tabStripContent.centerYAnchor),
 
-            tabBarSeparator.topAnchor.constraint(equalTo: tabBar.bottomAnchor),
-            tabBarSeparator.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            tabBarSeparator.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-            tabBarSeparator.heightAnchor.constraint(equalToConstant: 1),
-
-            contentContainer.topAnchor.constraint(equalTo: tabBarSeparator.bottomAnchor),
+            contentContainer.topAnchor.constraint(equalTo: tabBar.bottomAnchor),
             contentContainer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             contentContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             contentContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor)

@@ -1798,6 +1798,52 @@ final class SpatialDockController {
         } else { SpatialDockFolderActions.open(pin.url) }
     }
 
+    /// Returns true when this normal left click on a unified application tile
+    /// is owned by the repeat-click toggle (asynchronously decided). Right-click
+    /// "Open on This Desktop", launching non-running apps and fullscreen native
+    /// open never reach this path.
+    private func beginUnifiedClickToggle(_ entry: SpatialDockRailItem, in panel: SpatialDockPanel) -> Bool {
+        let settings = AppSettings.shared
+        guard settings.dockClickMinimizeEnabled, entry.isUnifiedApplication, !entry.unifiedPIDs.isEmpty,
+              !panel.isFullscreenReveal else { return false }
+        guard let pid = entry.appPID, entry.permitsUnifiedPID(pid, identity: appIdentities[pid]), processIsCurrent(pid),
+              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+              let identity = SpatialDockProcessIdentity.read(app) else { return false }
+        let descriptor = applications.first { $0.pid == pid }
+        let bundle = app.bundleIdentifier ?? descriptor?.bundleID
+        let path = app.bundleURL?.standardizedFileURL.path ?? descriptor?.path
+        let excluded = settings.dockClickExcludedApps.contains { item in
+            (item.bundleIdentifier != nil && item.bundleIdentifier?.lowercased() == bundle?.lowercased()) ||
+            (!item.path.isEmpty && (item.path == path || item.path == descriptor?.path))
+        }
+        guard !excluded else { return false }
+        // Capture the frontmost application at click time, before any async work.
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let own = pid == getpid()
+        let frontmost = frontmostPID == pid || (own && NSApp.isActive)
+        let hidden = app.isHidden || (own && NSApp.isHidden)
+        let token = index.beginInteraction()
+        let current = lifecycle
+        index.performUnifiedClickToggle(pid: pid, identity: identity, display: panel.displayID, displays: displaySnapshot(),
+                                        behavior: settings.dockClickBehavior, fallbackToHide: settings.dockClickFallbackToHide,
+                                        frontmostAtClick: frontmost, hiddenAtClick: hidden, token: token) { [weak self, weak panel] outcome in
+            guard let self, self.lifecycle == current, self.index.isInteractionCurrent(token) else { return }
+            switch outcome {
+            case .consumed:
+                DebugLog.info("SpatialDock", "unifiedToggleConsumed pid=\(pid)")
+                self.requestRefresh()
+            case .proceed:
+                guard let panel, self.shouldRun, self.spaceTransition == nil, self.panels[panel.displayID] === panel else { return }
+                if hidden, let live = NSRunningApplication(processIdentifier: pid), !live.isTerminated,
+                   SpatialDockProcessIdentity.read(live) == identity {
+                    if own { NSApp.unhide(nil) } else { _ = live.unhide() }
+                }
+                self.openPinnedHere(entry, in: panel)
+            }
+        }
+        return true
+    }
+
     /// Try the enhancement first, then use native app activation for the
     /// same current primary click if exact local opening was unavailable.
     private func openPinnedHere(_ entry: SpatialDockRailItem, in panel: SpatialDockPanel) {
@@ -2473,7 +2519,12 @@ final class SpatialDockController {
         switch SpatialDockRailPolicy.unifiedSelection(entry,fullscreenReveal:panel.isFullscreenReveal,forceMenu:forceMenu,
                                                     ordinaryUnified:AppSettings.shared.spatialDockMode == .unified) {
         case .some(.nativeOpen): open(entry); return
-        case .some(.openHere): openPinnedHere(entry,in:panel); return
+        case .some(.openHere):
+            // Unified tiles route every normal left click to "open here".
+            // Apply the repeat-click minimize/hide toggle first; only a click
+            // that is not a toggle continues into open/focus/migration.
+            if beginUnifiedClickToggle(entry, in: panel) { return }
+            openPinnedHere(entry,in:panel); return
         case .some(.ignore): return
         case .some(.contextMenu), nil: break
         }

@@ -114,14 +114,14 @@ final class MotionLabTests: XCTestCase {
                 let second=split.arrangedSubviews[1].frame
                 let start=split.isVertical ? min(first.maxX,second.maxX) : min(first.maxY,second.maxY)
                 let end=split.isVertical ? max(first.minX,second.minX) : max(first.minY,second.minY)
-                XCTAssertEqual(end-start,10,accuracy:0.5)
+                XCTAssertEqual(end-start,8,accuracy:0.5)
                 let center=(start+end)/2
                 print("WORKSPACE_DIVIDER layout=\(layout) vertical=\(split.isVertical) gutter=\(end-start) split=\(split.frame) root=\(grid.view.frame) nativeThickness=\(split.dividerThickness) first=\(first) second=\(second)")
                 func hit(_ along:CGFloat)->NSView? {
                     let point=split.isVertical ? NSPoint(x:along,y:split.bounds.midY) : NSPoint(x:split.bounds.width*0.25,y:along)
                     return grid.view.hitTest(split.convert(point,to:grid.view.superview))
                 }
-                for delta:CGFloat in [-4,-2,0,2,4] { XCTAssertTrue(hit(center+delta) === split,"native divider owns full gutter: \(String(describing:hit(center+delta)))") }
+                for delta:CGFloat in [-3,-2,0,2,3] { XCTAssertTrue(hit(center+delta) === split,"native divider owns full gutter: \(String(describing:hit(center+delta)))") }
                 for outside in [start-3,end+3] {
                     let target=hit(outside)
                     XCTAssertNotNil(target)

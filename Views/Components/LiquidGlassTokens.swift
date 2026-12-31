@@ -267,4 +267,64 @@ enum LiquidGlassTokens {
             offset: CGSize(width: 0, height: -2)
         )
     }
+
+    /// Split-pane workspace: shared glass bed, rounded pane cards and the
+    /// pill grab handle drawn inside the clean glass channel between cards.
+    enum SplitPane {
+        static let cornerRadius: CGFloat = 14
+        static let channel: CGFloat = 8
+        static let outerMargin: CGFloat = 8
+        static let handleThickness: CGFloat = 4
+        static let handleLength: CGFloat = 32
+        static let handleDragLength: CGFloat = 40
+
+        private static func isDark(_ appearance: NSAppearance) -> Bool {
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+        private static func reduceTransparency() -> Bool {
+            NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        }
+        private static func increaseContrast() -> Bool {
+            NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        }
+
+        /// Subtle darkening laid over the single window glass so cards read as lifted.
+        static let bedTint = NSColor(name: nil) { appearance in
+            if reduceTransparency() { return .clear }
+            return NSColor.black.withAlphaComponent(isDark(appearance) ? 0.18 : 0.045)
+        }
+        /// Translucent card surface (no nested live blur).
+        static let cardFill = NSColor(name: nil) { appearance in
+            if reduceTransparency() { return .controlBackgroundColor }
+            return NSColor.white.withAlphaComponent(isDark(appearance) ? 0.07 : 0.70)
+        }
+        /// One physical pixel top specular highlight.
+        static let cardTopSpecular = NSColor(name: nil) { appearance in
+            NSColor.white.withAlphaComponent(isDark(appearance) ? 0.20 : 0.80)
+        }
+        /// Whisper-thin perimeter outline; crisp 1pt when contrast is increased.
+        static let cardOutline = NSColor(name: nil) { appearance in
+            let dark = isDark(appearance)
+            if increaseContrast() {
+                return dark ? NSColor.white.withAlphaComponent(0.45) : NSColor.black.withAlphaComponent(0.40)
+            }
+            return dark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.07)
+        }
+        static func cardOutlineWidth(pixelScale: CGFloat) -> CGFloat {
+            increaseContrast() ? 1 : 1 / max(1, pixelScale)
+        }
+        static let handleResting = NSColor(name: nil) { appearance in
+            isDark(appearance) ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.14)
+        }
+        static let handleHover = NSColor(name: nil) { appearance in
+            isDark(appearance) ? NSColor.white.withAlphaComponent(0.40) : NSColor.black.withAlphaComponent(0.30)
+        }
+        /// Active pane rim: neutral specular blended with the accent at ~40%.
+        static func activeRim(isDark: Bool, accent: NSColor = .controlAccentColor) -> NSColor {
+            let neutral: NSColor = isDark ? .white : .black
+            let blended = neutral.blended(withFraction: 0.40, of: accent) ?? accent
+            return blended.withAlphaComponent(isDark ? 0.62 : 0.55)
+        }
+        static let inactiveKeyRim = NSColor(name: nil) { _ in .clear }
+    }
 }
