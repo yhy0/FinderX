@@ -85,6 +85,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
     private var rowViews: [GlassMorphMenuRowView] = []
     private var highlightedIndex: Int?
     private var isDismissing = false
+    private var didFinalizeDismissal = false
     private var onDismiss: (@MainActor () -> Void)?
 
     private var globalClickMonitor: Any?
@@ -550,9 +551,19 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                 self?.finalizeDismissal(key: key, callback: callback)
             }
         }
+        // Window alpha animations are driven by the display; while the display
+        // sleeps the fade completion may never arrive, which would leave the
+        // panel on screen and never deliver onDismiss. Finalize on a timer too.
+        DispatchQueue.main.asyncAfter(deadline: .now() + FinderMotion.Duration.fast + 0.3) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.finalizeDismissal(key: key, callback: callback)
+            }
+        }
     }
 
     private func finalizeDismissal(key: ObjectIdentifier, callback: (@MainActor () -> Void)?) {
+        guard !didFinalizeDismissal else { return }
+        didFinalizeDismissal = true
         glassView.layer?.removeAllAnimations()
         panel.delegate = nil
         panel.onKeyCommand = nil

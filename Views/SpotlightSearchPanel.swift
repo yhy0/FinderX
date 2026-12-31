@@ -75,6 +75,8 @@ private enum CommandResultItem: Equatable {
     case process(QuickProcessEntry)
     case windowAction(WindowSnapAction)
     case webSearch(SpotlightWebQuickSearch)
+    case clipboard(ClipboardItem)
+    case maintenance(SpotlightMaintenanceEntry)
     case file(FileItem)
 
     /// 是否为置顶直达动作（本地目录或网址链接），用于防止异步搜索结果回写抢占默认第 1 条选中态。
@@ -99,6 +101,8 @@ private enum CommandResultItem: Equatable {
             return "process:\(proc.pid):\(identity)"
         case .windowAction(let action): return "window:\(action.rawValue)"
         case .webSearch(let target): return "web:\(target.url.absoluteString)"
+        case .clipboard(let item): return "clipboard:\(item.eventID)"
+        case .maintenance(let entry): return entry.id
         case .file(let item): return "file:\(item.url.standardizedFileURL.path)"
         }
     }
@@ -122,6 +126,8 @@ private enum CommandResultItem: Equatable {
         case .windowAction: return L("窗口管理", "Window Management")
         case .app: return L("应用程序", "Applications")
         case .webSearch: return L("快捷网页搜索", "Web Search")
+        case .clipboard: return L("剪贴板历史", "Clipboard History")
+        case .maintenance: return L("空间与清理", "Space & Cleanup")
         case .file: return L("文件", "Files")
         }
     }
@@ -588,6 +594,39 @@ private final class SpotlightResultRowView: NSView {
             subtitleLabel.toolTip=target.query
             badgeLabel.stringValue=target.provider.name
             trailingLabel.stringValue=L("↩ 打开","↩ Open")
+
+        case .clipboard(let item):
+            let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+            iconView.image = NSImage(systemSymbolName: item.kind.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            iconView.contentTintColor = item.kind.accentColor
+            iconContainer.layer?.backgroundColor = item.kind.accentColor.withAlphaComponent(0.15).cgColor
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            titleLabel.stringValue = SpotlightClipboardPresentation.title(for: item)
+            subtitleLabel.stringValue = SpotlightClipboardPresentation.subtitle(for: item)
+            subtitleLabel.toolTip = item.previewText
+            badgeLabel.stringValue = item.kind.title
+            trailingLabel.stringValue = AppSettings.shared.clipboardDirectPaste ? L("↩ 粘贴", "↩ Paste") : L("↩ 复制", "↩ Copy")
+
+        case .maintenance(let entry):
+            if let appPath = entry.appPath {
+                SpotlightIconHydrator.shared.show(path: appPath, size: 32, in: iconView)
+            } else {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+                iconView.image = NSImage(systemSymbolName: entry.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+                iconView.contentTintColor = .systemTeal
+                iconContainer.layer?.backgroundColor = NSColor.systemTeal.withAlphaComponent(0.15).cgColor
+            }
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            titleLabel.stringValue = entry.title
+            subtitleLabel.stringValue = entry.subtitle
+            subtitleLabel.toolTip = entry.subtitle
+            badgeLabel.stringValue = {
+                switch entry.target {
+                case .junkCleanup, .junkCategory: return L("垃圾清理", "Junk Cleanup")
+                case .appUninstaller, .uninstallApp: return L("应用卸载", "Uninstaller")
+                }
+            }()
+            trailingLabel.stringValue = L("↩ 打开", "↩ Open")
 
         case .file(let file):
             accentTint = FinderTagStore.primaryColor(for: file.tagNames)
@@ -1183,6 +1222,39 @@ private final class SpotlightPreviewPaneView: NSView {
             thumbImageView.image=NSImage(systemSymbolName:target.provider.symbol,accessibilityDescription:nil)?.withSymbolConfiguration(cfg)
             thumbImageView.contentTintColor = .controlAccentColor
 
+        case .clipboard(let item):
+            currentPathToken = nil
+            titleLabel.stringValue = SpotlightClipboardPresentation.title(for: item)
+            kindBadge.stringValue = " \(item.kind.title) "
+            metaLabel.stringValue = SpotlightClipboardPresentation.subtitle(for: item)
+            pathLabel.stringValue = AppSettings.shared.clipboardDirectPaste
+                ? L("按 ↩ 粘贴到先前的应用", "Press ↩ to paste into the previous app")
+                : L("按 ↩ 复制到剪贴板", "Press ↩ to copy to the clipboard")
+            openBtn.title = AppSettings.shared.clipboardDirectPaste ? L("粘贴", "Paste") : L("复制", "Copy")
+            revealBtn.isHidden = true
+            copyBtn.isHidden = true
+            let cfg = NSImage.SymbolConfiguration(pointSize: 44, weight: .medium)
+            thumbImageView.image = NSImage(systemSymbolName: item.kind.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+            thumbImageView.contentTintColor = item.kind.accentColor
+
+        case .maintenance(let entry):
+            currentPathToken = nil
+            titleLabel.stringValue = entry.title
+            kindBadge.stringValue = " \(L("空间与清理", "Space & Cleanup")) "
+            metaLabel.stringValue = entry.subtitle
+            pathLabel.stringValue = L("只打开对应页面，不会执行清理或卸载", "Only opens the page; nothing is cleaned or uninstalled")
+            openBtn.title = L("打开", "Open")
+            revealBtn.isHidden = true
+            copyBtn.isHidden = true
+            if let appPath = entry.appPath {
+                SpotlightIconHydrator.shared.show(path: appPath, size: 88, in: thumbImageView)
+                thumbImageView.contentTintColor = nil
+            } else {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 44, weight: .medium)
+                thumbImageView.image = NSImage(systemSymbolName: entry.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+                thumbImageView.contentTintColor = .systemTeal
+            }
+
         case .windowAction(let action):
             currentPathToken = nil
             titleLabel.stringValue = action.title
@@ -1247,8 +1319,21 @@ final class SpotlightSearchPanel: NSPanel,
     var onNavigateToURL: ((URL, Bool) -> Void)? // (url, isDirectory)
     private var webSearchOpener: (URL)->Bool = {NSWorkspace.shared.open($0)}
 
+    private func featureSearch(for keyword: String) -> SpotlightFeatureQuickSearch? {
+        guard currentMode == .all else { return nil }
+        let settings = AppSettings.shared
+        return SpotlightFeatureQuickSearch.parse(keyword,
+            clipboardAlias: settings.spotlightClipboardSearchAlias,
+            cleanAlias: settings.spotlightCleanSearchAlias,
+            removeAlias: settings.spotlightRemoveSearchAlias,
+            githubAlias: settings.spotlightGitHubSearchAlias,
+            googleAlias: settings.spotlightGoogleSearchAlias)
+    }
+
     private func webSearch(for keyword:String)->SpotlightWebQuickSearch? {
         guard currentMode == .all else{return nil}
+        // A feature prefix (cb / clean / remove) owns the query; never offer web results for it.
+        guard featureSearch(for: keyword) == nil else { return nil }
         return SpotlightWebQuickSearch.parse(keyword,
             githubAlias:AppSettings.shared.spotlightGitHubSearchAlias,
             googleAlias:AppSettings.shared.spotlightGoogleSearchAlias)
@@ -1270,7 +1355,7 @@ final class SpotlightSearchPanel: NSPanel,
             }
             return nil
         }
-        guard currentMode == .all, webSearch(for: keyword) == nil else { return nil }
+        guard currentMode == .all, webSearch(for: keyword) == nil, featureSearch(for: keyword) == nil else { return nil }
         if let target = SpotlightDirectURL.parse(keyword) {
             return .directURL(target)
         }
@@ -1311,6 +1396,18 @@ final class SpotlightSearchPanel: NSPanel,
     private var windowCommandGeneration: UInt64 = 0
     private var pendingWindowCommand: Task<Void, Never>?
     private var capturedWindowCommandTarget: WindowManagementService.CapturedCommandTarget?
+    /// Clipboard rows fetched for the active cb prefix query.
+    private var prefixClipboardItems: [ClipboardItem] = []
+    private var prefixClipboardLoading = false
+    private var prefixClipboardTask: Task<Void, Never>?
+    /// The application that was frontmost when this Spotlight presentation began.
+    private var presentationFrontmostApp: NSRunningApplication?
+    #if DEBUG
+    var clipboardPrefixFetchForTesting: ((String?) async -> [ClipboardItem])?
+    var clipboardPrefixActivationForTesting: ((ClipboardItem) -> Void)?
+    var maintenanceOpenForTesting: ((Bool, String, URL?) -> Void)?
+    var displayedResultIDsForTesting: [String] { displayItems.map(\.stableID) }
+    #endif
     private var isCapturingWindowCommandTarget = false
     private var queryGeneration = 0
 
@@ -1572,6 +1669,19 @@ final class SpotlightSearchPanel: NSPanel,
     }
     func activateSelectedWebSearchForTesting() {activateItem(at:selectedIndex)}
 
+    /// Types a prefix query and runs the real search pipeline (including async clipboard fetch).
+    func installPrefixQueryFixtureForTesting(_ query: String) {
+        stopQuery()
+        currentMode = .all
+        displayItems=[];fileResults=[];selectedIndex = -1
+        selectionLost=false;isNavigatingResults=false
+        searchInput.stringValue=query
+        if !isVisible { orderFrontRegardless() }
+        setExpanded(true,animated:false)
+        runSearch()
+    }
+
+
     // Feed the same result materializer that consumes index updates, without
     // requiring CI to index a temporary tree (real index is a separate opt-in).
     func startRankedCandidatesFixtureForTesting(keyword:String,usage:DirectoryUsageSnapshot) {
@@ -1782,6 +1892,7 @@ final class SpotlightSearchPanel: NSPanel,
         #endif
         let lifetime = presentationLifetime
         let front = NSWorkspace.shared.frontmostApplication
+        presentationFrontmostApp = front
         // A local presentation is tied to its explicit parent. A global
         // presentation from Finder X uses only the current non-panel key
         // window, not a former external application or a later frontmost one.
@@ -3169,6 +3280,22 @@ final class SpotlightSearchPanel: NSPanel,
                 rebuildDisplayItems()
                 return
             }
+            if let feature = featureSearch(for: keyword) {
+                fileResults = []
+                if feature.feature == .clipboard {
+                    startPrefixClipboardSearch(query: feature.query)
+                } else {
+                    if feature.feature == .appUninstaller, !feature.query.isEmpty {
+                        let generation = queryGeneration
+                        InstalledAppsIndex.shared.ensureLoaded { [weak self] in
+                            guard let self, self.isVisible, self.queryGeneration == generation else { return }
+                            self.rebuildDisplayItems()
+                        }
+                    }
+                    rebuildDisplayItems()
+                }
+                return
+            }
             if isPortQuery(lower) || isKillQuery(lower) {
                 fileResults = []
                 refreshSystemDataIfNeeded(force: cachedPorts.isEmpty && cachedProcesses.isEmpty)
@@ -3270,6 +3397,39 @@ final class SpotlightSearchPanel: NSPanel,
             } else {updateStatusText()}
         }
     }
+
+    /// Loads clipboard rows for the clipboard prefix through the drawer's own database search
+    /// (title, content, tags, source app and OCR). A bare alias lists the newest items.
+    private func startPrefixClipboardSearch(query: String) {
+        prefixClipboardTask?.cancel()
+        let generation = queryGeneration
+        let search: String? = query.isEmpty ? nil : query
+        prefixClipboardItems = []
+        prefixClipboardLoading = true
+        rebuildDisplayItems()
+        prefixClipboardTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let items: [ClipboardItem]
+            #if DEBUG
+            if let fixture = self.clipboardPrefixFetchForTesting {
+                items = await fixture(search)
+            } else {
+                items = await ClipboardDatabase.sharedFetchItemsAsync(limit: Self.prefixClipboardLimit, offset: 0, kind: nil,
+                    pinnedOnly: false, sourceAppName: nil, search: search)
+            }
+            #else
+            items = await ClipboardDatabase.sharedFetchItemsAsync(limit: Self.prefixClipboardLimit, offset: 0, kind: nil,
+                pinnedOnly: false, sourceAppName: nil, search: search)
+            #endif
+            guard !Task.isCancelled, self.isVisible, self.queryGeneration == generation,
+                  self.featureSearch(for: self.searchInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))?.feature == .clipboard else { return }
+            self.prefixClipboardItems = items
+            self.prefixClipboardLoading = false
+            self.rebuildDisplayItems()
+        }
+    }
+
+    private static let prefixClipboardLimit = 30
 
     private func runDiskSearch(in folder: URL, keyword: String, types: [UTType], keepingResults: Bool) {
         let control = FileOperationCancellation()
@@ -3443,7 +3603,16 @@ final class SpotlightSearchPanel: NSPanel,
 
         case .all:
             let direct = directAction(for: keyword)
-            if case .directURL(let target) = direct {
+            if let feature = featureSearch(for: keyword) {
+                switch feature.feature {
+                case .clipboard:
+                    items = prefixClipboardItems.map { .clipboard($0) }
+                case .junkCleanup, .appUninstaller:
+                    let apps = feature.feature == .appUninstaller && !feature.query.isEmpty
+                        ? InstalledAppsIndex.shared.search(feature.query, limit: 8) : []
+                    items = SpotlightMaintenanceEntry.entries(for: feature, apps: apps).map { .maintenance($0) }
+                }
+            } else if case .directURL(let target) = direct {
                 items = [.directURL(target)]
             } else if let target = webSearch(for: keyword) {
                 items = [.webSearch(target)]
@@ -3927,10 +4096,79 @@ final class SpotlightSearchPanel: NSPanel,
             if webSearchOpener(target.url) { orderOut(nil) }
             else { flashStatus(L("无法打开默认浏览器","Could not open the default browser")) }
 
+        case .clipboard(let item):
+            activateClipboardItem(item)
+
+        case .maintenance(let entry):
+            openMaintenanceEntry(entry)
+
         case .file(let item):
             orderOut(nil)
             onNavigateToURL?(item.url, item.isNavigableFolder)
         }
+    }
+
+    /// Mirrors the clipboard drawer's Enter behavior: write the item to the pasteboard,
+    /// then, when direct paste is enabled and the original external app can be safely
+    /// re-identified as frontmost, send command-V to that process only. Otherwise copy only.
+    private func activateClipboardItem(_ item: ClipboardItem) {
+        #if DEBUG
+        if let hook = clipboardPrefixActivationForTesting { hook(item); return }
+        #endif
+        guard ClipboardMonitorService.shared.writeToPasteboard([item]) else {
+            flashStatus(L("无法写入剪贴板", "Could not write to the clipboard"))
+            return
+        }
+        let writtenCount = ClipboardMonitorService.shared.lastSelfWriteChangeCount
+        let target = presentationFrontmostApp
+        orderOut(nil)
+        guard AppSettings.shared.clipboardDirectPaste,
+              PermissionManager.isGranted(.accessibility),
+              let target, !target.isTerminated,
+              target.processIdentifier != getpid() else {
+            DynamicIslandHUD.shared.showStatus(symbol: "doc.on.clipboard", title: L("已复制到剪贴板", "Copied to Clipboard"),
+                                               detail: SpotlightClipboardPresentation.title(for: item), accentColor: .controlAccentColor)
+            return
+        }
+        let pid = target.processIdentifier
+        target.activate(options: [.activateIgnoringOtherApps])
+        Task { @MainActor in
+            let deadline = CACurrentMediaTime() + 0.6
+            while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid, CACurrentMediaTime() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  NSPasteboard.general.changeCount == writtenCount, !target.isTerminated else {
+                Self.reportClipboardPasteFallback(writtenCount: writtenCount)
+                return
+            }
+            if !ClipboardMonitorService.postCommandV(to: pid) {
+                Self.reportClipboardPasteFallback(writtenCount: writtenCount)
+            }
+        }
+    }
+
+    private static func reportClipboardPasteFallback(writtenCount: Int) {
+        let feedback = ClipboardDirectPastePolicy.fallbackFeedback(clipboardMatches: NSPasteboard.general.changeCount == writtenCount)
+        DynamicIslandHUD.shared.showStatus(symbol: feedback.symbol, title: feedback.title,
+                                           detail: feedback.detail, accentColor: .systemOrange)
+    }
+
+    private func openMaintenanceEntry(_ entry: SpotlightMaintenanceEntry) {
+        let uninstaller: Bool
+        var appURL: URL?
+        var filter = entry.filter
+        switch entry.target {
+        case .junkCleanup: uninstaller = false
+        case .junkCategory: uninstaller = false; filter = ""
+        case .appUninstaller: uninstaller = true
+        case .uninstallApp(let url): uninstaller = true; appURL = url; filter = ""
+        }
+        orderOut(nil)
+        #if DEBUG
+        if let hook = maintenanceOpenForTesting { hook(uninstaller, filter, appURL); return }
+        #endif
+        AppDelegate.shared?.openSpotlightMaintenance(uninstaller: uninstaller, filter: filter, selectingApp: appURL)
     }
 
     private func submitWindowCommand(_ action: WindowSnapAction) {
@@ -4103,6 +4341,17 @@ final class SpotlightSearchPanel: NSPanel,
             open.target=self
             menu.addItem(open)
 
+        case .clipboard:
+            let paste = NSMenuItem(title: AppSettings.shared.clipboardDirectPaste ? L("粘贴剪贴板记录", "Paste Clipboard Item") : L("复制剪贴板记录", "Copy Clipboard Item"),
+                                   action: #selector(ctxActivateSelected), keyEquivalent: "")
+            paste.target = self
+            menu.addItem(paste)
+
+        case .maintenance(let entry):
+            let open = NSMenuItem(title: L("打开：\(entry.title)", "Open: \(entry.title)"), action: #selector(ctxActivateSelected), keyEquivalent: "")
+            open.target = self
+            menu.addItem(open)
+
         case .windowAction(let action):
             let run = NSMenuItem(title: L("执行：\(action.title)", "Run: \(action.title)"), action: #selector(ctxActivateSelected), keyEquivalent: "")
             run.target = self
@@ -4207,5 +4456,28 @@ final class SpotlightSearchPanel: NSPanel,
         default:
             break
         }
+    }
+}
+
+/// Display text for clipboard rows in Spotlight.
+enum SpotlightClipboardPresentation {
+    static func title(for item: ClipboardItem) -> String {
+        if item.hasCustomTitle { return item.customTitle.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let collapsed = item.previewText
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if !collapsed.isEmpty { return String(collapsed.prefix(160)) }
+        if let ocr = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty {
+            return String(ocr.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ").prefix(160))
+        }
+        return item.kind.title
+    }
+
+    static func subtitle(for item: ClipboardItem) -> String {
+        var parts = [item.kind.title, item.displayAppName, FileItem.formattedDate(item.createdAt)]
+        if !item.categoryTag.isEmpty { parts.append("#" + item.categoryTag) }
+        if item.isPinned { parts.insert(L("已置顶", "Pinned"), at: 0) }
+        return parts.joined(separator: " · ")
     }
 }

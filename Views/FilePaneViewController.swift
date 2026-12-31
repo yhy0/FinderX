@@ -2011,6 +2011,11 @@ final class FilePaneViewController: NSViewController,
         case .success(let items):
             if previouslyLoaded, items == allItems, pendingSelection == nil, pendingExpansion.isEmpty {
                 directoryError = nil
+                // A no-op content refresh can still complete an explicit navigation
+                // that installed pendingUsageVisit before the snapshot arrived.
+                if let usageVisit, case .directory(let url) = paneMode, usageVisit == url {
+                    directoryUsage.recordVisit(url, isRemote: isCurrentDirectoryRemote || isCurrentDirectoryCloud)
+                }
                 return
             }
             if let usageVisit, case .directory(let url) = paneMode, usageVisit == url {

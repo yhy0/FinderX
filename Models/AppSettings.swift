@@ -219,6 +219,9 @@ enum AppSettingsKey: String, CaseIterable {
     case spotlightHotKey
     case spotlightGitHubSearchAlias
     case spotlightGoogleSearchAlias
+    case spotlightClipboardSearchAlias
+    case spotlightCleanSearchAlias
+    case spotlightRemoveSearchAlias
     case windowManagementEnabled
     case linkedWindowDividerEnabled
     case windowManagementShortcuts
@@ -256,7 +259,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .fileDialogCompanionEnabled: return .fileDialog
         case .debugLoggingEnabled: return .debug
         case .developerIndexGuardEnabled, .developerIndexGuardNotificationsEnabled, .developerIndexGuardReminderHistory, .developerIndexGuardRoots, .developerIndexGuardCustomDirectories: return .indexGuard
-        case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .spotlightGitHubSearchAlias, .spotlightGoogleSearchAlias, .windowManagementEnabled, .linkedWindowDividerEnabled, .windowManagementShortcuts: return .spotlight
+        case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .spotlightGitHubSearchAlias, .spotlightGoogleSearchAlias, .spotlightClipboardSearchAlias, .spotlightCleanSearchAlias, .spotlightRemoveSearchAlias, .windowManagementEnabled, .linkedWindowDividerEnabled, .windowManagementShortcuts: return .spotlight
         case .dynamicIslandHUDEnabled, .notchControlCenterHoverEnabled, .notchDropZoneEnabled, .islandInputSourceHUDEnabled, .islandScreenshotPreviewEnabled, .islandScrollVolumeEnabled, .externalDisplayDeepDimmingEnabled, .systemMediaVolumeHUDEnabled: return .hud
         case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
         case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
@@ -441,6 +444,9 @@ final class AppSettings {
             Keys.spotlightGlobalHotKeyEnabled.storageKey: true,
             Keys.spotlightGitHubSearchAlias.storageKey: "gh",
             Keys.spotlightGoogleSearchAlias.storageKey: "g",
+            Keys.spotlightClipboardSearchAlias.storageKey: "cb",
+            Keys.spotlightCleanSearchAlias.storageKey: "clean",
+            Keys.spotlightRemoveSearchAlias.storageKey: "remove",
             Keys.windowManagementEnabled.storageKey: true,
             Keys.linkedWindowDividerEnabled.storageKey: true,
             Keys.fileShelfTTLSeconds.storageKey: 300,
@@ -1303,14 +1309,38 @@ final class AppSettings {
     var spotlightGoogleSearchAlias: String {
         defaults.string(forKey: Keys.spotlightGoogleSearchAlias.storageKey) ?? "g"
     }
+    var spotlightClipboardSearchAlias: String {
+        defaults.string(forKey: Keys.spotlightClipboardSearchAlias.storageKey) ?? "cb"
+    }
+    var spotlightCleanSearchAlias: String {
+        defaults.string(forKey: Keys.spotlightCleanSearchAlias.storageKey) ?? "clean"
+    }
+    var spotlightRemoveSearchAlias: String {
+        defaults.string(forKey: Keys.spotlightRemoveSearchAlias.storageKey) ?? "remove"
+    }
     /// Update both atomically: aliases cannot collide or replace reserved
     /// existing commands. Empty disables the corresponding provider.
+    /// The clipboard/cleanup/uninstaller aliases keep their stored values and
+    /// still participate in collision checks.
     @discardableResult
     func setSpotlightWebSearchAliases(github: String, google: String) -> Bool {
+        setSpotlightSearchAliases(github: github, google: google,
+            clipboard: spotlightClipboardSearchAlias, clean: spotlightCleanSearchAlias, remove: spotlightRemoveSearchAlias)
+    }
+
+    /// Update all Spotlight prefixes atomically. Non-empty aliases must be
+    /// pairwise distinct; empty disables that prefix.
+    @discardableResult
+    func setSpotlightSearchAliases(github: String, google: String, clipboard: String, clean: String, remove: String) -> Bool {
         guard let gh=SpotlightWebQuickSearch.normalizedAlias(github),
               let g=SpotlightWebQuickSearch.normalizedAlias(google),
-              gh != g || gh.isEmpty else {return false}
-        updateSettings([(.spotlightGitHubSearchAlias,gh),(.spotlightGoogleSearchAlias,g)])
+              let cb=SpotlightWebQuickSearch.normalizedAlias(clipboard),
+              let clean=SpotlightWebQuickSearch.normalizedAlias(clean),
+              let remove=SpotlightWebQuickSearch.normalizedAlias(remove) else {return false}
+        let active=[gh,g,cb,clean,remove].filter{!$0.isEmpty}
+        guard Set(active).count == active.count else {return false}
+        updateSettings([(.spotlightGitHubSearchAlias,gh),(.spotlightGoogleSearchAlias,g),
+                        (.spotlightClipboardSearchAlias,cb),(.spotlightCleanSearchAlias,clean),(.spotlightRemoveSearchAlias,remove)])
         return true
     }
 

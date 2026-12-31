@@ -1840,7 +1840,12 @@ final class DockHoverWindowListService {
         if !enabled { stop(); return }
         if changed { dismiss() }
         if profileChanged { probe.clearProfileMemory() }
-        installWorkspaceObservers()
+        // Fixture services (installEventMonitors: false) must stay isolated from
+        // live Workspace/screen notifications; CI VMs emit display-parameter churn
+        // that would otherwise cancel an in-flight dwell before it resolves.
+        if installEventMonitors {
+            installWorkspaceObservers()
+        }
         startMonitorsIfNeeded()
     }
     func stop() {

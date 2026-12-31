@@ -331,6 +331,16 @@
         }
       ]
     },
+    "FINDERX_DOCK_THUMB_OUTPUT": {
+      "tier": "design_artifact",
+      "cases": [
+        {
+          "test": "DockHoverCloseButtonTests/testRenderCloseButtonVisualSnapshots",
+          "reason": "Visual snapshots are opt-in",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
     "FINDERX_SHELF_COLOR_CAPTURE_DIR": {
       "tier": "ci_fixture",
       "cases": [

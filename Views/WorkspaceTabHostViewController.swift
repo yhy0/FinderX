@@ -1161,6 +1161,17 @@ final class WorkspaceTabHostViewController: NSViewController {
         }
     }
 
+    func showSpotlightMaintenance(uninstaller: Bool, filter: String, selectingApp appURL: URL? = nil) {
+        if let existing = tabs.first(where: \.isSpace), case .space(let vc) = existing.kind {
+            switchTo(existing.id)
+            vc.openSpotlightMaintenance(uninstaller: uninstaller, filter: filter, selectingApp: appURL)
+            persistSession()
+        } else {
+            showSpaceTab(for: FileManager.default.homeDirectoryForCurrentUser)
+            spaceTabVC?.openSpotlightMaintenance(uninstaller: uninstaller, filter: filter, selectingApp: appURL)
+        }
+    }
+
     func showAppUninstaller(for appURL: URL) {
         let root = spaceTabVC?.currentDirectory ?? URL(fileURLWithPath: "/Applications")
         showSpaceTab(for: root)

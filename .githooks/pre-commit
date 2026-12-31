@@ -1,0 +1,31 @@
+#!/bin/bash
+# Run the Finder X Quality Gate before each commit.
+# Skip once with: SKIP_QUALITY_GATE=1 git commit ...
+set -euo pipefail
+
+if [ "${SKIP_QUALITY_GATE:-0}" = "1" ]; then
+  echo "pre-commit: SKIP_QUALITY_GATE=1, skipping Quality Gate"
+  exit 0
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+# Match the workflow paths-ignore list: documentation, website, and assets
+# do not run the Quality Gate.
+ignored='^(README\.md|README_CN\.md|SECURITY\.md|CHANGELOG\.md|LICENSE|marketing/.*|Resources/.*|docs/images/.*|Casks/.*)$'
+staged="$(git diff --cached --name-only --diff-filter=ACMRD)"
+if [ -z "$staged" ]; then
+  exit 0
+fi
+if ! printf '%s\n' "$staged" | grep -Ev "$ignored" >/dev/null; then
+  echo "pre-commit: only documentation, website, or asset files are staged; skipping Quality Gate"
+  exit 0
+fi
+
+if ! git diff --quiet; then
+  echo "pre-commit: warning: unstaged changes are present, so the gate tests the working tree, not only the staged snapshot" >&2
+fi
+
+echo "pre-commit: running Finder X Quality Gate"
+bash "$ROOT/scripts/quality-gate.sh"

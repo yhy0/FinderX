@@ -17,6 +17,9 @@ final class ShortcutsSettingsView: NSObject {
     private let directoryUsageSwitch=NSSwitch()
     private let githubAliasField=NSTextField(string:"gh")
     private let googleAliasField=NSTextField(string:"g")
+    private let clipboardAliasField=NSTextField(string:"cb")
+    private let cleanAliasField=NSTextField(string:"clean")
+    private let removeAliasField=NSTextField(string:"remove")
     private let aliasFeedback=NSTextField(labelWithString:"")
 
     // MARK: - 2. 剪贴板历史
@@ -108,7 +111,9 @@ final class ShortcutsSettingsView: NSObject {
         clearHistory.bezelStyle = .rounded
         let historyControls=NSStackView(views:[clearHistory,directoryUsageSwitch])
         historyControls.orientation = .horizontal;historyControls.alignment = .centerY;historyControls.spacing=8
-        for (field,label) in [(githubAliasField,"GitHub"),(googleAliasField,"Google")] {
+        for (field,label) in [(githubAliasField,"GitHub"),(googleAliasField,"Google"),
+                              (clipboardAliasField,L("剪贴板","Clipboard")),(cleanAliasField,L("垃圾清理","Junk Cleanup")),
+                              (removeAliasField,L("应用卸载","App Uninstaller"))] {
             field.placeholderString=L("停用","Off")
             field.setAccessibilityLabel(label+L(" 搜索别名"," Search Alias"))
             field.font = .monospacedSystemFont(ofSize:13,weight:.regular)
@@ -128,8 +133,14 @@ final class ShortcutsSettingsView: NSObject {
                 subtitle:L("例如 gh FinderX，回车用默认浏览器搜索仓库","For example gh FinderX, then Return to search repositories"),control:githubAliasField),
             SettingsUI.makeRow(title:L("Google 搜索别名","Google Search Alias"),
                 subtitle:L("例如 g SwiftUI，回车用默认浏览器搜索","For example g SwiftUI, then Return to search"),control:googleAliasField),
-            SettingsUI.makeRow(title:L("网页搜索快捷词","Web Search Keywords"),
-                subtitle:L("别名可自定义，清空即停用；输入时不联网","Customize aliases or leave empty to disable; typing never sends a network request."),control:aliasControls)
+            SettingsUI.makeRow(title:L("剪贴板搜索别名","Clipboard Search Alias"),
+                subtitle:L("例如 cb 关键词，在聚焦中搜索剪贴板历史；只输入别名列出最近记录","For example cb keyword, to search clipboard history in Spotlight; the alias alone lists recent items"),control:clipboardAliasField),
+            SettingsUI.makeRow(title:L("垃圾清理别名","Junk Cleanup Alias"),
+                subtitle:L("例如 clean 缓存，在聚焦中显示「垃圾清理」入口，回车只打开页面，不会自动清理","For example clean cache, to show the Junk Cleanup entry in Spotlight; Return only opens the page and never cleans"),control:cleanAliasField),
+            SettingsUI.makeRow(title:L("应用卸载别名","App Uninstaller Alias"),
+                subtitle:L("例如 remove Safari，在聚焦中显示「应用卸载」入口，回车只打开页面，不会自动卸载","For example remove Safari, to show the App Uninstaller entry in Spotlight; Return only opens the page and never uninstalls"),control:removeAliasField),
+            SettingsUI.makeRow(title:L("聚焦快捷前缀","Spotlight Prefixes"),
+                subtitle:L("别名可自定义，清空即停用，别名之间不能重复；输入时不联网","Customize aliases or leave empty to disable; aliases must be distinct. Typing never sends a network request."),control:aliasControls)
         ])
         stack.addArrangedSubview(suggestions)
         suggestions.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
@@ -298,6 +309,9 @@ final class ShortcutsSettingsView: NSObject {
         directoryUsageSwitch.state=DirectoryUsageStore.shared.isEnabled ? .on:.off
         githubAliasField.stringValue=s.spotlightGitHubSearchAlias
         googleAliasField.stringValue=s.spotlightGoogleSearchAlias
+        clipboardAliasField.stringValue=s.spotlightClipboardSearchAlias
+        cleanAliasField.stringValue=s.spotlightCleanSearchAlias
+        removeAliasField.stringValue=s.spotlightRemoveSearchAlias
 
         clipboardShortcutRecorder.shortcut = s.clipboardHotKey
         if let idx = ClipboardQuickPasteModifier.allCases.firstIndex(of: s.clipboardQuickPasteModifier) {
@@ -356,11 +370,15 @@ final class ShortcutsSettingsView: NSObject {
         }
     }
     @objc private func saveWebSearchAliases() {
-        if AppSettings.shared.setSpotlightWebSearchAliases(github:githubAliasField.stringValue,google:googleAliasField.stringValue) {
+        if AppSettings.shared.setSpotlightSearchAliases(github:githubAliasField.stringValue,google:googleAliasField.stringValue,
+            clipboard:clipboardAliasField.stringValue,clean:cleanAliasField.stringValue,remove:removeAliasField.stringValue) {
             aliasFeedback.stringValue=L("已保存","Saved")
             aliasFeedback.textColor = .secondaryLabelColor
             githubAliasField.stringValue=AppSettings.shared.spotlightGitHubSearchAlias
             googleAliasField.stringValue=AppSettings.shared.spotlightGoogleSearchAlias
+            clipboardAliasField.stringValue=AppSettings.shared.spotlightClipboardSearchAlias
+            cleanAliasField.stringValue=AppSettings.shared.spotlightCleanSearchAlias
+            removeAliasField.stringValue=AppSettings.shared.spotlightRemoveSearchAlias
         } else {
             aliasFeedback.stringValue=L("别名无效或重复","Invalid or duplicate alias")
             aliasFeedback.textColor = .systemRed

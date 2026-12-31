@@ -1010,6 +1010,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return controller
     }
 
+    /// Opens 垃圾清理 or 应用卸载 from a Spotlight prefix result. Navigation only.
+    func openSpotlightMaintenance(uninstaller: Bool, filter: String, selectingApp appURL: URL? = nil) {
+        showMainWorkspace()
+        mainWorkspace().tabHostVC.showSpotlightMaintenance(uninstaller: uninstaller, filter: filter, selectingApp: appURL)
+    }
+
     func openSettingsMaintenance(_ destination: SettingsMaintenanceDestination) {
         showMainWorkspace()
         mainWorkspace().tabHostVC.showSettingsMaintenance(destination)

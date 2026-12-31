@@ -232,6 +232,20 @@ final class SpaceCleanupTabViewController: NSViewController, NSTableViewDataSour
         }
     }
 
+    /// Spotlight prefix navigation. Only switches the visible section and applies
+    /// the page's existing search filter; never scans-to-clean, cleans or uninstalls.
+    func openSpotlightMaintenance(uninstaller: Bool, filter: String, selectingApp appURL: URL? = nil) {
+        if uninstaller {
+            openAppUninstaller(selecting: appURL)
+        } else {
+            openSettingsMaintenance(.cleanup)
+        }
+        let text = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        filterText = text
+        filterField.stringValue = text
+        filterChanged()
+    }
+
     // Owned by the outer tab host. Presentation/occlusion and data refresh
     // must not end an intentional edit or change the first responder.
     var defaultNavigationResponder: NSView? { primaryHeader }

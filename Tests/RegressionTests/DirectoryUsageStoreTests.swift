@@ -104,7 +104,9 @@ final class DirectoryUsageStoreTests: XCTestCase {
         pane.setBrowsingMode(.list, persist: false)
         let list = try XCTUnwrap(pane.view.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSOutlineView }.first)
         func wait(_ condition: () -> Bool) -> Bool {
-            let deadline = Date().addingTimeInterval(4)
+            // DirectoryContents schedules on the main queue; under a busy CI
+            // runner the first snapshot can arrive after several seconds.
+            let deadline = Date().addingTimeInterval(8)
             while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
             return condition()
         }

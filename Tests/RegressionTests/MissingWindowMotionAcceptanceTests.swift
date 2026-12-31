@@ -232,7 +232,8 @@ final class MissingWindowMotionAcceptanceTests: XCTestCase {
         let content = try XCTUnwrap(panel.contentView)
         content.layoutSubtreeIfNeeded()
         func descendants(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(descendants) }
-        let rows = descendants(content).compactMap { $0 as? NSButton }
+        // Cards own a nested close NSButton; only DockHoverRowButton instances are window cards.
+        let rows = hover.thumbnailFixtureCards
         XCTAssertEqual(rows.count, 20, "No hidden More entry or truncated list")
         for (index, row) in rows.enumerated() {
             let accessible = try XCTUnwrap(NSAccessibility.unignoredDescendant(of: row) as? NSAccessibilityProtocol)
@@ -276,9 +277,10 @@ final class MissingWindowMotionAcceptanceTests: XCTestCase {
         let target = anchor(on: screen)
         func descendants(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(descendants) }
         var selected: [String] = []
-        let single = try XCTUnwrap(hover.renderCancellationFixture(anchor: target, screen: screen, count: 1,
+        _ = try XCTUnwrap(hover.renderCancellationFixture(anchor: target, screen: screen, count: 1,
             spatialCards: true, titles: ["WorkBuddy fixture"], onChooseTitle: { selected.append($0) }))
-        let singleButtons = descendants(try XCTUnwrap(single.contentView)).compactMap { $0 as? NSButton }
+        // Ignore nested DockHoverCloseButton; assert against window cards only.
+        let singleButtons = hover.thumbnailFixtureCards
         XCTAssertEqual(singleButtons.count, 1)
         XCTAssertEqual(singleButtons[0].title, "WorkBuddy fixture")
         singleButtons[0].performClick(nil)
@@ -303,7 +305,7 @@ final class MissingWindowMotionAcceptanceTests: XCTestCase {
             spatialCards:true,titles:titles,appName:"Google Chrome",profileNames:names,onChooseTitle:{ selected.append($0) }))
         let root = try XCTUnwrap(panel.contentView)
         root.layoutSubtreeIfNeeded()
-        let buttons = descendants(root).compactMap { $0 as? NSButton }
+        let buttons = hover.thumbnailFixtureCards
         XCTAssertEqual(buttons.count,names.count)
         let xPositions = Set(buttons.map { $0.frame.minX })
         XCTAssertLessThanOrEqual(xPositions.count,3)
