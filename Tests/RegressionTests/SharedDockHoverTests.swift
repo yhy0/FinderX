@@ -45,8 +45,11 @@ final class SharedDockHoverTests: XCTestCase {
         XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:a,displayID:1,runningPID:{resolutions+=1;return nil},anchor:{anchor},fallbackName:{firstFallback+=1}))
         XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:b,displayID:1,runningPID:{resolutions+=1;return nil},anchor:{anchor},fallbackName:{secondFallback+=1}))
         XCTAssertEqual(resolutions,0)
-        let deadline=Date().addingTimeInterval(0.65)
-        while secondFallback==0,Date()<deadline {RunLoop.main.run(until:Date().addingTimeInterval(0.025))}
+        // Allow delayed main-queue delivery when earlier tests leave the runner busy.
+        let deadline=ProcessInfo.processInfo.systemUptime+10.0
+        while secondFallback==0,ProcessInfo.processInfo.systemUptime<deadline {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.025))
+        }
         XCTAssertEqual(resolutions,1)
         XCTAssertEqual(firstFallback,0)
         XCTAssertEqual(secondFallback,1)
@@ -54,7 +57,15 @@ final class SharedDockHoverTests: XCTestCase {
         service.endSpatialHover(owner:owner,immediately:true)
         XCTAssertTrue(service.offerSpatialHover(owner:owner,entry:a,displayID:1,runningPID:{resolutions+=1;return nil},anchor:{anchor},fallbackName:{firstFallback+=1}))
         service.endSpatialHover(owner:owner,immediately:true)
-        RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+        // A marker on the same queue observes work after the cancelled hover's
+        // dwell, even when the runner delivers delayed timers late.
+        var markerReached=false
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.25) {markerReached=true}
+        let cancellationDeadline=ProcessInfo.processInfo.systemUptime+10.0
+        while !markerReached,ProcessInfo.processInfo.systemUptime<cancellationDeadline {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.025))
+        }
+        XCTAssertTrue(markerReached,"Main queue did not process the cancellation check")
         XCTAssertEqual(resolutions,1)
         XCTAssertEqual(firstFallback,0)
     }

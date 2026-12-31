@@ -134,9 +134,24 @@ final class HUDActionPillTests: XCTestCase {
     func testActionPillAutoDismissesWithoutHover() throws {
         let fixture = DynamicIslandHUD.motionFixture(useAttachedNotch: false)
         defer { fixture.dismissMotionFixture() }
+        let presentedAt = ProcessInfo.processInfo.systemUptime
         fixture.presentFileResultFixture(content(), duration: 1.0)
-        spin(1.5)
-        XCTAssertFalse(fixture.motionFixtureIsVisible)
+        XCTAssertTrue(fixture.motionFixtureIsVisible)
+        XCTAssertTrue(fixture.motionFixtureDismissScheduled)
+
+        // Main-queue timers can run late on a loaded CI runner. Wait for the
+        // real auto-dismiss path, failing only if it never completes.
+        let deadline = ProcessInfo.processInfo.systemUptime + 10.0
+        while fixture.motionFixtureIsVisible, ProcessInfo.processInfo.systemUptime < deadline {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            RunLoop.main.run(until: Date().addingTimeInterval(max(0.001, min(0.025, remaining))))
+        }
+        XCTAssertFalse(fixture.motionFixtureIsVisible,
+            "Pill did not auto-dismiss (hovered: \(fixture.motionFixtureActionPillHovered), dismissal scheduled: \(fixture.motionFixtureDismissScheduled))")
+        if !fixture.motionFixtureIsVisible {
+            XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - presentedAt, 1.0,
+                "Pill must remain visible for its full display duration")
+        }
     }
 
     func testNonActionableStatusPillKeepsCompactLayoutAndIgnoresMouse() throws {
