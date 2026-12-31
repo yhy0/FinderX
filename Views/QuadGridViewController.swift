@@ -4,13 +4,36 @@ import Foundation
 enum WorkspaceLayout: Int, CaseIterable {
     case one = 1
     case two = 2
-    case three
-    case four
+    case twoVertical = 5
+    case three = 3
+    case four = 4
+
+    var paneCount: Int {
+        switch self {
+        case .one: return 1
+        case .two, .twoVertical: return 2
+        case .three: return 3
+        case .four: return 4
+        }
+    }
+
+    var hasBottomRow: Bool {
+        self == .twoVertical || self == .three || self == .four
+    }
+
+    var hasTopRowSplit: Bool {
+        self == .two || self == .three || self == .four
+    }
+
+    var hasBottomRowSplit: Bool {
+        self == .four
+    }
 
     var title: String {
         switch self {
         case .one: return L("一分区", "One Pane")
         case .two: return L("二分区", "Two Panes")
+        case .twoVertical: return L("上下二分区", "Two Panes (Vertical)")
         case .three: return L("三分区", "Three Panes")
         case .four: return L("四分区", "Four Panes")
         }
@@ -22,6 +45,8 @@ enum WorkspaceLayout: Int, CaseIterable {
             return NSImage(systemSymbolName: "rectangle", accessibilityDescription: title)
         case .two:
             return NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: title)
+        case .twoVertical:
+            return NSImage(systemSymbolName: "rectangle.split.1x2", accessibilityDescription: title)
         case .three:
             let image = NSImage(size: NSSize(width: 17, height: 15), flipped: false) { rect in
                 let border = rect.insetBy(dx: 1.2, dy: 1.8)
@@ -46,6 +71,7 @@ enum WorkspaceLayout: Int, CaseIterable {
     var paneTitles: [String] {
         if self == .one { return [L("主分区", "Main Pane")] }
         if self == .two { return [L("左分区", "Left Pane"), L("右分区", "Right Pane")] }
+        if self == .twoVertical { return [L("上分区", "Top Pane"), L("下分区", "Bottom Pane")] }
         return [L("左上分区", "Top Left"), L("右上分区", "Top Right")]
             + (self == .three ? [L("下分区", "Bottom Pane")] : [L("左下分区", "Bottom Left"), L("右下分区", "Bottom Right")])
     }
@@ -126,7 +152,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     /// Lazy grids have not created their panes yet. Retain restored paths and
     /// selected pane rather than overwriting them with an empty, default state.
     var sessionActivePaneIndex: Int {
-        panes.isEmpty ? min(max(0, initialActivePaneIndex), layout.rawValue - 1) : activePaneIndex
+        panes.isEmpty ? min(max(0, initialActivePaneIndex), layout.paneCount - 1) : activePaneIndex
     }
 
     var currentPanePaths: [String] {
@@ -143,7 +169,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     }
 
     var visiblePanes: ArraySlice<FilePaneViewController> {
-        panes.prefix(min(layout.rawValue, panes.count))
+        panes.prefix(min(layout.paneCount, panes.count))
     }
 
     var onLayoutChanged: ((WorkspaceLayout) -> Void)?
@@ -181,10 +207,10 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         super.viewDidLoad()
         savedPaneURLs = defaultInitialURLs()
         setupSplitsContainer()
-        ensurePanesLoaded(upTo: layout.rawValue)
+        ensurePanesLoaded(upTo: layout.paneCount)
         updateVisiblePanes()
         syncPaneCanvas()
-        let clampedActive = min(max(0, initialActivePaneIndex), layout.rawValue - 1)
+        let clampedActive = min(max(0, initialActivePaneIndex), layout.paneCount - 1)
         setActivePane(index: clampedActive, focus: true)
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange), name: .appSettingsDidChange, object: nil
@@ -280,7 +306,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
                 ? savedPaneURLs[idx]
                 : fallbackHomeDirectory
             let pane = FilePaneViewController(paneIndex: idx, initialURL: initialURL)
-            pane.setUpdatesPaused(!isTabActive || idx >= layout.rawValue)
+            pane.setUpdatesPaused(!isTabActive || idx >= layout.paneCount)
             pane.onActivate = { [weak self] activated in
                 self?.setActivePane(index: activated.paneIndex, focus: false)
             }
@@ -305,7 +331,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
                 if self.focusedPaneIndex != nil {
                     self.toggleFocusMaximize(paneIndex: current.paneIndex)
                 }
-                let next = (current.paneIndex + 1) % self.layout.rawValue
+                let next = (current.paneIndex + 1) % self.layout.paneCount
                 self.setActivePane(index: next, focus: true)
             }
             pane.onToggleFocusZoom = { [weak self] targetPane in
@@ -315,8 +341,17 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             panes.append(pane)
             let slot = NSView()
             paneSlots.append(slot)
-            if idx < 2 { topRowSplit.addArrangedSubview(slot) }
-            else { bottomRowSplit.addArrangedSubview(slot) }
+            if idx == 0 {
+                topRowSplit.addArrangedSubview(slot)
+            } else if idx == 1 {
+                if layout == .twoVertical {
+                    bottomRowSplit.insertArrangedSubview(slot, at: 0)
+                } else {
+                    topRowSplit.addArrangedSubview(slot)
+                }
+            } else {
+                bottomRowSplit.addArrangedSubview(slot)
+            }
             let clip = PaneClip()
             clip.wantsLayer = true
             clip.layer?.masksToBounds = true
@@ -347,9 +382,9 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         savedSplitRatios = (nil, nil, nil)
         if syncToGlobalStorage { AppStorage.workspaceLayoutRaw = layout.rawValue }
         if isViewLoaded {
-            ensurePanesLoaded(upTo: layout.rawValue)
+            ensurePanesLoaded(upTo: layout.paneCount)
             updateVisiblePanes(deferPause: shouldAnimate)
-            setActivePane(index: min(activePaneIndex, layout.rawValue - 1), focus: false)
+            setActivePane(index: min(activePaneIndex, layout.paneCount - 1), focus: false)
             resetEqualSplits(animated: false)
             finishGeometryChange(from: before, focusAnchor: previousFocus)
             activePane.focusTable()
@@ -381,7 +416,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     }
 
     func toggleFocusMaximize(paneIndex: Int) {
-        guard layout.rawValue > 1, paneIndex >= 0, paneIndex < min(layout.rawValue, panes.count) else { return }
+        guard layout.paneCount > 1, paneIndex >= 0, paneIndex < min(layout.paneCount, panes.count) else { return }
         let wasFocused = focusedPaneIndex != nil
         let canAnimate = isTabActive && windowPresentationActive && view.window?.isVisible == true && !FinderMotion.shouldReduceMotion
             && verticalSplit.bounds.height > 100 && verticalSplit.bounds.width > 100
@@ -498,7 +533,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     }
 
     private var shouldShowSplitDividers: Bool {
-        focusedPaneIndex == nil && layout.rawValue > 1
+        focusedPaneIndex == nil && layout.paneCount > 1
     }
 
     private func clearMorphOverlay() {
@@ -509,7 +544,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
 
     private func syncPaneUpdates(deferPause: Bool = false) {
         for (idx, pane) in panes.enumerated() {
-            let pause = !isTabActive || idx >= layout.rawValue
+            let pause = !isTabActive || idx >= layout.paneCount
             if deferPause && pause && !paneClips[idx].isHidden && isTabActive { continue }
             pane.setUpdatesPaused(pause)
         }
@@ -549,25 +584,51 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         else { syncPaneCanvas() }
     }
 
+    private func isInBottomRow(_ paneIndex: Int) -> Bool {
+        layout == .twoVertical ? paneIndex == 1 : paneIndex >= 2
+    }
+
+    private func syncSlotPlacement() {
+        guard paneSlots.count > 1 else { return }
+        let slot1 = paneSlots[1]
+        if layout == .twoVertical {
+            if slot1.superview !== bottomRowSplit {
+                if slot1.superview === topRowSplit {
+                    topRowSplit.removeArrangedSubview(slot1)
+                    slot1.removeFromSuperview()
+                }
+                bottomRowSplit.insertArrangedSubview(slot1, at: 0)
+            }
+        } else {
+            if slot1.superview !== topRowSplit {
+                if slot1.superview === bottomRowSplit {
+                    bottomRowSplit.removeArrangedSubview(slot1)
+                    slot1.removeFromSuperview()
+                }
+                topRowSplit.addArrangedSubview(slot1)
+            }
+        }
+    }
+
     private func collapsedEdgeRect(for paneIndex: Int, baseRect: CGRect, containerBounds: CGRect, focusAnchor: Int?) -> CGRect {
         // In flipped pane-canvas coordinates: y=0 is top row, y=maxY is bottom row.
         if let anchor = focusAnchor, anchor != paneIndex {
-            let sameRow = (paneIndex < 2) == (anchor < 2)
+            let sameRow = isInBottomRow(paneIndex) == isInBottomRow(anchor)
             if sameRow {
                 if paneIndex < anchor {
                     return CGRect(x: containerBounds.minX, y: baseRect.minY, width: 0, height: baseRect.height)
                 } else {
                     return CGRect(x: containerBounds.maxX, y: baseRect.minY, width: 0, height: baseRect.height)
                 }
-            } else if paneIndex < 2 {
+            } else if !isInBottomRow(paneIndex) {
                 return CGRect(x: baseRect.minX, y: containerBounds.minY, width: baseRect.width, height: 0)
             } else {
                 return CGRect(x: baseRect.minX, y: containerBounds.maxY, width: baseRect.width, height: 0)
             }
         }
 
-        // Layout switching (1 <-> 2 <-> 3 <-> 4): collapse bottom row downward, right panes rightward.
-        if paneIndex >= 2 {
+        // Layout switching: collapse bottom-row panes downward, right panes rightward.
+        if isInBottomRow(paneIndex) {
             if paneIndex == 3, layout == .three {
                 return CGRect(x: containerBounds.maxX, y: baseRect.minY, width: 0, height: baseRect.height)
             }
@@ -671,27 +732,27 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         let vSpan = max(1, verticalSplit.bounds.height - verticalSplit.dividerThickness)
         let tSpan = max(1, topRowSplit.bounds.width - topRowSplit.dividerThickness)
         let bSpan = max(1, bottomRowSplit.bounds.width - bottomRowSplit.dividerThickness)
-        let vRatio: CGFloat? = (verticalSplit.bounds.height > 100 && layout.rawValue >= 3 && !bottomRowSplit.isHidden)
+        let vRatio: CGFloat? = (verticalSplit.bounds.height > 100 && layout.hasBottomRow && !bottomRowSplit.isHidden)
             ? min(max(topRowSplit.frame.height / vSpan, 0), 1) : nil
-        let tRatio: CGFloat? = (topRowSplit.bounds.width > 100 && layout.rawValue >= 2 && panes.count > 1 && !paneSlots[1].isHidden)
+        let tRatio: CGFloat? = (topRowSplit.bounds.width > 100 && layout.hasTopRowSplit && panes.count > 1 && !paneSlots[1].isHidden)
             ? min(max(paneSlots[0].frame.width / tSpan, 0), 1) : nil
-        let bRatio: CGFloat? = (bottomRowSplit.bounds.width > 100 && layout == .four && panes.count > 3 && !paneSlots[3].isHidden)
+        let bRatio: CGFloat? = (bottomRowSplit.bounds.width > 100 && layout.hasBottomRowSplit && panes.count > 3 && !paneSlots[3].isHidden)
             ? min(max(paneSlots[2].frame.width / bSpan, 0), 1) : nil
         savedSplitRatios = (vRatio, tRatio, bRatio)
     }
 
     private func applySavedSplitPositions() {
-        if layout.rawValue >= 3 {
+        if layout.hasBottomRow {
             let vSpan = max(0, verticalSplit.bounds.height - verticalSplit.dividerThickness)
             let ratio = savedSplitRatios.vertical ?? 0.5
             verticalSplit.setPosition(min(max(round(vSpan * ratio), 0), vSpan), ofDividerAt: 0)
         }
-        if layout.rawValue >= 2 && panes.count > 1 {
+        if layout.hasTopRowSplit && panes.count > 1 {
             let tSpan = max(0, topRowSplit.bounds.width - topRowSplit.dividerThickness)
             let ratio = savedSplitRatios.top ?? 0.5
             topRowSplit.setPosition(min(max(round(tSpan * ratio), 0), tSpan), ofDividerAt: 0)
         }
-        if layout == .four && panes.count > 3 {
+        if layout.hasBottomRowSplit && panes.count > 3 {
             let bSpan = max(0, bottomRowSplit.bounds.width - bottomRowSplit.dividerThickness)
             let ratio = savedSplitRatios.bottom ?? 0.5
             bottomRowSplit.setPosition(min(max(round(bSpan * ratio), 0), bSpan), ofDividerAt: 0)
@@ -701,15 +762,17 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     private func updateVisiblePanes(deferPause: Bool = false) {
         let wasUpdating = updatingGeometry
         updatingGeometry = true
-        if let focused = focusedPaneIndex, layout.rawValue > 1, focused < min(layout.rawValue, panes.count) {
-            topRowSplit.isHidden = focused >= 2
-            bottomRowSplit.isHidden = focused < 2
+        syncSlotPlacement()
+        if let focused = focusedPaneIndex, layout.paneCount > 1, focused < min(layout.paneCount, panes.count) {
+            let inBottom = isInBottomRow(focused)
+            topRowSplit.isHidden = inBottom
+            bottomRowSplit.isHidden = !inBottom
             for (idx, slot) in paneSlots.enumerated() { slot.isHidden = idx != focused }
         } else {
             focusedPaneIndex = nil
             topRowSplit.isHidden = false
-            bottomRowSplit.isHidden = layout.rawValue <= 2
-            for (idx, slot) in paneSlots.enumerated() { slot.isHidden = idx >= layout.rawValue }
+            bottomRowSplit.isHidden = !layout.hasBottomRow
+            for (idx, slot) in paneSlots.enumerated() { slot.isHidden = idx >= layout.paneCount }
         }
         topRowSplit.adjustSubviews()
         bottomRowSplit.adjustSubviews()
@@ -728,21 +791,21 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
     }
 
     private func syncFocusZoomStates() {
-        let canZoom = layout.rawValue > 1
+        let canZoom = layout.paneCount > 1
         for (idx, pane) in panes.enumerated() {
             pane.setFocusZoomState(visible: canZoom, maximized: focusedPaneIndex == idx)
         }
     }
 
     private func syncPaneFocusRecession() {
-        let shouldRecedeInactive = layout.rawValue > 1 && focusedPaneIndex == nil
+        let shouldRecedeInactive = layout.paneCount > 1 && focusedPaneIndex == nil
         for (idx, pane) in panes.enumerated() {
             pane.isInactiveReceded = shouldRecedeInactive && (idx != activePaneIndex)
         }
     }
 
     func setActivePane(index: Int, focus: Bool) {
-        guard index >= 0 && index < min(layout.rawValue, panes.count) else { return }
+        guard index >= 0 && index < min(layout.paneCount, panes.count) else { return }
         let changed = (activePaneIndex != index)
         activePaneIndex = index
         for (i, pane) in panes.enumerated() {
@@ -765,9 +828,9 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         guard totalHeight > 100, totalWidth > 100 else { return }
 
         let applyPositions = {
-            if self.layout.rawValue >= 3 { self.verticalSplit.setPosition(totalHeight / 2, ofDividerAt: 0) }
-            if self.layout.rawValue >= 2 && self.panes.count > 1 { self.topRowSplit.setPosition(totalWidth / 2, ofDividerAt: 0) }
-            if self.layout == .four && self.panes.count > 3 { self.bottomRowSplit.setPosition(totalWidth / 2, ofDividerAt: 0) }
+            if self.layout.hasBottomRow { self.verticalSplit.setPosition(totalHeight / 2, ofDividerAt: 0) }
+            if self.layout.hasTopRowSplit && self.panes.count > 1 { self.topRowSplit.setPosition(totalWidth / 2, ofDividerAt: 0) }
+            if self.layout.hasBottomRowSplit && self.panes.count > 3 { self.bottomRowSplit.setPosition(totalWidth / 2, ofDividerAt: 0) }
         }
 
         if animated && !FinderMotion.shouldReduceMotion {
