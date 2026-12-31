@@ -43,6 +43,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     var onSelectRecents: (() -> Void)?
     var onSelectTag: ((FinderTag) -> Void)?
     var onOpenAirDrop: (() -> Void)?
+    var onOpenAirDropWindow: (() -> Void)?
+    var onAirDropFiles: (([URL]) -> Void)?
     var onOpenTrash: (() -> Void)?
     var onWillEjectVolume: ((URL) -> Void)?
     var onTransfer: ((FileTransferRequest) -> Void)?
@@ -50,6 +52,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private static let customBookmarksKey = AppStorageKeys.customSidebarBookmarks
     private static let favoriteOrderKey = AppStorageKeys.sidebarFavoriteOrder
     private static let hiddenFavoritesKey = AppStorageKeys.hiddenFinderFavorites
+    private static let hiddenLocationsKey = AppStorageKeys.hiddenSidebarLocations
+    static let hiddenAirDropKey = "builtin:airDrop"
+    static let hiddenTrashKey = "builtin:trash"
     private static let collapsedSectionsKey = AppStorageKeys.collapsedSidebarSections
     private static let favoriteRowPasteboardType = NSPasteboard.PasteboardType("com.local.FinderX.sidebarFavoriteRow")
     private static let hoverTransferDelay: TimeInterval = 1.0
@@ -332,7 +337,18 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         }
         let locCollapsed = collapsedSections.contains(SectionID.locations.rawValue)
         items.append(.header(.locations, isCollapsed: locCollapsed))
-        if !locCollapsed { items += locationSnapshot + [.airDrop, .trash] }
+        if !locCollapsed {
+            let hiddenLocs = Self.hiddenLocationKeys()
+            for row in locationSnapshot {
+                if case .location(_, let url, _, _, _, _, _, _) = row,
+                   hiddenLocs.contains(Self.locationVisibilityKey(for: url)) {
+                    continue
+                }
+                items.append(row)
+            }
+            if !hiddenLocs.contains(Self.hiddenAirDropKey) { items.append(.airDrop) }
+            if !hiddenLocs.contains(Self.hiddenTrashKey) { items.append(.trash) }
+        }
         if !tagSnapshot.isEmpty {
             let tagsCollapsed = collapsedSections.contains(SectionID.tags.rawValue)
             items.append(.header(.tags, isCollapsed: tagsCollapsed))
@@ -359,38 +375,121 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return lhs == rhs
     }
 
+    static func locationVisibilityKey(for url: URL) -> String {
+        url.standardizedFileURL.path
+    }
+
+    static func hiddenLocationKeys(defaults: UserDefaults = .standard) -> Set<String> {
+        Set(defaults.stringArray(forKey: hiddenLocationsKey) ?? [])
+    }
+
+    static func hideLocation(key: String, defaults: UserDefaults = .standard) {
+        var hidden = hiddenLocationKeys(defaults: defaults)
+        hidden.insert(key)
+        defaults.set(hidden.sorted(), forKey: hiddenLocationsKey)
+    }
+
+    static func unhideLocation(key: String, defaults: UserDefaults = .standard) {
+        var hidden = hiddenLocationKeys(defaults: defaults)
+        hidden.remove(key)
+        defaults.set(hidden.sorted(), forKey: hiddenLocationsKey)
+    }
+
+    static func restoreAllHiddenLocations(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: hiddenLocationsKey)
+    }
+
+    nonisolated private static func normalizedLocationTitle(_ title: String) -> String {
+        title.components(separatedBy: .whitespacesAndNewlines).joined().lowercased()
+    }
+
+    nonisolated static func resolveCloudStorageEntries(
+        in cloudStorageDir: URL,
+        existingPaths: Set<String> = [],
+        existingNormalizedTitles: Set<String> = []
+    ) -> [(title: String, url: URL)] {
+        let fm = FileManager.default
+        guard let rawProviders = try? fm.contentsOfDirectory(
+            at: cloudStorageDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        let sortedProviders = rawProviders.sorted { lhs, rhs in
+            let lSym = (try? lhs.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+            let rSym = (try? rhs.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+            if lSym != rSym { return !lSym }
+            return lhs.lastPathComponent < rhs.lastPathComponent
+        }
+
+        struct Candidate {
+            let baseName: String
+            let normalizedBase: String
+            let suffix: String
+            let url: URL
+        }
+
+        var seenRealPaths = Set(existingPaths.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path })
+        var candidates: [Candidate] = []
+        var titleCounts: [String: Int] = [:]
+
+        for provider in sortedProviders {
+            let std = provider.standardizedFileURL
+            let realPath = std.resolvingSymlinksInPath().standardizedFileURL.path
+            guard !seenRealPaths.contains(realPath), !existingPaths.contains(std.path) else { continue }
+            seenRealPaths.insert(realPath)
+
+            let rawName = provider.lastPathComponent
+            let baseName: String
+            let suffix: String
+            if let dashIdx = rawName.firstIndex(of: "-") {
+                baseName = String(rawName[..<dashIdx])
+                suffix = String(rawName[rawName.index(after: dashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                baseName = rawName
+                suffix = ""
+            }
+            let normalized = normalizedLocationTitle(baseName)
+            titleCounts[normalized, default: 0] += 1
+            candidates.append(Candidate(baseName: baseName, normalizedBase: normalized, suffix: suffix, url: std))
+        }
+
+        return candidates.map { entry in
+            let hasConflict = (titleCounts[entry.normalizedBase] ?? 0) > 1
+                || existingNormalizedTitles.contains(entry.normalizedBase)
+            let display = (hasConflict && !entry.suffix.isEmpty)
+                ? "\(entry.baseName) (\(entry.suffix))"
+                : entry.baseName
+            return (title: display, url: entry.url)
+        }
+    }
+
     nonisolated private static func readLocationRows(language: AppLanguage) -> [Row] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         func local(_ zh: String, _ en: String) -> String { language == .en ? en : zh }
         var items: [Row] = []
         var addedLocationPaths = Set<String>()
+        var existingNormalizedTitles = Set<String>()
 
         let icloudURL = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs").standardizedFileURL
         if fm.fileExists(atPath: icloudURL.path) {
             addedLocationPaths.insert(icloudURL.path)
-            items.append(.location(title: local("iCloud 云盘", "iCloud Drive"), url: icloudURL, isFavorite: false, isCustom: false, symbolFallback: "icloud"))
+            let icloudTitle = local("iCloud 云盘", "iCloud Drive")
+            existingNormalizedTitles.insert(normalizedLocationTitle(icloudTitle))
+            items.append(.location(title: icloudTitle, url: icloudURL, isFavorite: false, isCustom: false, symbolFallback: "icloud"))
         }
 
         let cloudStorageDir = home.appendingPathComponent("Library/CloudStorage")
-        if let providers = try? fm.contentsOfDirectory(
-            at: cloudStorageDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
+        for entry in resolveCloudStorageEntries(
+            in: cloudStorageDir,
+            existingPaths: addedLocationPaths,
+            existingNormalizedTitles: existingNormalizedTitles
         ) {
-            for provider in providers.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let std = provider.standardizedFileURL
-                guard !addedLocationPaths.contains(std.path) else { continue }
-                addedLocationPaths.insert(std.path)
-                let rawName = provider.lastPathComponent
-                let cleanName: String
-                if let dashIdx = rawName.firstIndex(of: "-") {
-                    cleanName = String(rawName[..<dashIdx])
-                } else {
-                    cleanName = rawName
-                }
-                items.append(.location(title: cleanName, url: std, isFavorite: false, isCustom: false, symbolFallback: nil, usesItemIcon: true))
-            }
+            addedLocationPaths.insert(entry.url.path)
+            items.append(.location(title: entry.title, url: entry.url, isFavorite: false, isCustom: false, symbolFallback: nil, usesItemIcon: true))
         }
 
         let homeStd = home.standardizedFileURL
@@ -875,6 +974,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
 
         if dropOperation == .on, row >= 0, row < rows.count {
             switch rows[row] {
+            case .airDrop:
+                trackHoverRow(row, immediate: true)
+                return .copy
             case .trash:
                 trackHoverRow(row, immediate: true)
                 return .move
@@ -934,6 +1036,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
 
         if dropOperation == .on, row >= 0, row < rows.count {
             switch rows[row] {
+            case .airDrop:
+                onAirDropFiles?(urls)
+                return true
             case .trash:
                 confirmMoveToTrash(urls)
                 return true
@@ -1400,6 +1505,59 @@ extension SidebarViewController: NSMenuDelegate {
             )
             connectItem.target = self
             menu.addItem(connectItem)
+            appendHiddenLocationsRestoreItems(to: menu)
+            return
+        }
+
+        if case .airDrop = rows[clicked] {
+            let openItem = NSMenuItem(
+                title: L("打开隔空投送", "Open AirDrop"),
+                action: #selector(contextOpenAirDrop),
+                keyEquivalent: ""
+            )
+            openItem.target = self
+            menu.addItem(openItem)
+
+            menu.addItem(.separator())
+            let hideItem = NSMenuItem(
+                title: L("从“位置”中隐藏", "Hide from Locations"),
+                action: #selector(contextHideLocation(_:)),
+                keyEquivalent: ""
+            )
+            hideItem.target = self
+            hideItem.representedObject = Self.hiddenAirDropKey
+            menu.addItem(hideItem)
+            appendHiddenLocationsRestoreItems(to: menu)
+            return
+        }
+
+        if case .trash = rows[clicked] {
+            let openInPaneItem = NSMenuItem(
+                title: L("在当前分区打开", "Open in Active Workspace"),
+                action: #selector(contextOpenTrashInPane),
+                keyEquivalent: ""
+            )
+            openInPaneItem.target = self
+            menu.addItem(openInPaneItem)
+
+            let openInFinderItem = NSMenuItem(
+                title: L("在访达废纸篓中打开", "Open Finder Trash"),
+                action: #selector(contextOpenFinderTrash),
+                keyEquivalent: ""
+            )
+            openInFinderItem.target = self
+            menu.addItem(openInFinderItem)
+
+            menu.addItem(.separator())
+            let hideItem = NSMenuItem(
+                title: L("从“位置”中隐藏", "Hide from Locations"),
+                action: #selector(contextHideLocation(_:)),
+                keyEquivalent: ""
+            )
+            hideItem.target = self
+            hideItem.representedObject = Self.hiddenTrashKey
+            menu.addItem(hideItem)
+            appendHiddenLocationsRestoreItems(to: menu)
             return
         }
 
@@ -1473,7 +1631,96 @@ extension SidebarViewController: NSMenuDelegate {
             )
             syncItem.target = self
             menu.addItem(syncItem)
+        } else {
+            menu.addItem(.separator())
+            let hideItem = NSMenuItem(
+                title: L("从“位置”中隐藏", "Hide from Locations"),
+                action: #selector(contextHideLocation(_:)),
+                keyEquivalent: ""
+            )
+            hideItem.target = self
+            hideItem.representedObject = Self.locationVisibilityKey(for: url)
+            menu.addItem(hideItem)
+            appendHiddenLocationsRestoreItems(to: menu)
         }
+    }
+
+    private func titleForHiddenLocationKey(_ key: String) -> String {
+        if key == Self.hiddenAirDropKey { return L("隔空投送", "AirDrop") }
+        if key == Self.hiddenTrashKey { return L("废纸篓", "Trash") }
+        for row in locationSnapshot {
+            if case .location(let title, let url, _, _, _, _, _, _) = row,
+               Self.locationVisibilityKey(for: url) == key {
+                return title
+            }
+        }
+        return URL(fileURLWithPath: key).lastPathComponent
+    }
+
+    private func appendHiddenLocationsRestoreItems(to menu: NSMenu) {
+        let hiddenKeys = Self.hiddenLocationKeys().sorted()
+        guard !hiddenKeys.isEmpty else { return }
+
+        menu.addItem(.separator())
+        let restoreRoot = NSMenuItem(
+            title: L("恢复已隐藏的位置 (\(hiddenKeys.count))", "Restore Hidden Locations (\(hiddenKeys.count))"),
+            action: nil,
+            keyEquivalent: ""
+        )
+        let submenu = NSMenu()
+        for key in hiddenKeys {
+            let item = NSMenuItem(
+                title: titleForHiddenLocationKey(key),
+                action: #selector(contextUnhideLocation(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = key
+            submenu.addItem(item)
+        }
+        submenu.addItem(.separator())
+        let restoreAll = NSMenuItem(
+            title: L("恢复全部隐藏的位置", "Restore All Hidden Locations"),
+            action: #selector(contextRestoreAllHiddenLocations),
+            keyEquivalent: ""
+        )
+        restoreAll.target = self
+        submenu.addItem(restoreAll)
+        restoreRoot.submenu = submenu
+        menu.addItem(restoreRoot)
+    }
+
+    @objc private func contextOpenAirDrop() {
+        if let onOpenAirDropWindow {
+            onOpenAirDropWindow()
+        } else {
+            onOpenAirDrop?()
+        }
+    }
+
+    @objc private func contextOpenTrashInPane() {
+        onOpenTrash?()
+    }
+
+    @objc private func contextOpenFinderTrash() {
+        FileActions.openFinderTrash()
+    }
+
+    @objc private func contextHideLocation(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        Self.hideLocation(key: key)
+        publishLocations()
+    }
+
+    @objc private func contextUnhideLocation(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        Self.unhideLocation(key: key)
+        publishLocations()
+    }
+
+    @objc private func contextRestoreAllHiddenLocations() {
+        Self.restoreAllHiddenLocations()
+        publishLocations()
     }
 
     @objc private func contextShowSpace(_ sender: NSMenuItem) {

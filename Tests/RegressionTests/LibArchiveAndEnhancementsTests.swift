@@ -316,4 +316,53 @@ final class LibArchiveAndEnhancementsTests: XCTestCase {
         XCTAssertFalse(SidebarViewController.toggleFavorite(dir, defaults: defaults))
         XCTAssertFalse(SidebarViewController.isFavorite(dir, defaults: defaults))
     }
+
+    func testSidebarCloudStorageDeduplicatesSymlinksAndDisambiguatesNames() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+
+        let realSynology = root.appendingPathComponent("SynologyDrive-Primary")
+        let linkSynology = root.appendingPathComponent("SynologyDrive-Legacy")
+        let googleDrive = root.appendingPathComponent("GoogleDrive-user@example.com")
+        let icloudBackup = root.appendingPathComponent("iCloud云盘-iCloudDrive (Backup)")
+        try fm.createDirectory(at: realSynology, withIntermediateDirectories: true)
+        try fm.createDirectory(at: googleDrive, withIntermediateDirectories: true)
+        try fm.createDirectory(at: icloudBackup, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: linkSynology, withDestinationURL: realSynology)
+
+        let entries = SidebarViewController.resolveCloudStorageEntries(
+            in: root,
+            existingPaths: [],
+            existingNormalizedTitles: ["icloud云盘"]
+        )
+        XCTAssertEqual(entries.count, 3)
+        XCTAssertEqual(entries.map(\.title), [
+            "GoogleDrive",
+            "SynologyDrive",
+            "iCloud云盘 (iCloudDrive (Backup))"
+        ])
+        XCTAssertTrue(entries.contains { $0.url.lastPathComponent == "SynologyDrive-Primary" })
+    }
+
+    func testSidebarHiddenLocationsPersistence() throws {
+        let suiteName = "FinderX.SidebarHiddenLocationsTest.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let pathKey = "/tmp/example-volume"
+        XCTAssertTrue(SidebarViewController.hiddenLocationKeys(defaults: defaults).isEmpty)
+        SidebarViewController.hideLocation(key: pathKey, defaults: defaults)
+        SidebarViewController.hideLocation(key: SidebarViewController.hiddenAirDropKey, defaults: defaults)
+        SidebarViewController.hideLocation(key: SidebarViewController.hiddenTrashKey, defaults: defaults)
+        XCTAssertEqual(
+            SidebarViewController.hiddenLocationKeys(defaults: defaults),
+            [pathKey, SidebarViewController.hiddenAirDropKey, SidebarViewController.hiddenTrashKey]
+        )
+        SidebarViewController.unhideLocation(key: SidebarViewController.hiddenAirDropKey, defaults: defaults)
+        XCTAssertFalse(SidebarViewController.hiddenLocationKeys(defaults: defaults).contains(SidebarViewController.hiddenAirDropKey))
+        SidebarViewController.restoreAllHiddenLocations(defaults: defaults)
+        XCTAssertTrue(SidebarViewController.hiddenLocationKeys(defaults: defaults).isEmpty)
+    }
+
 }

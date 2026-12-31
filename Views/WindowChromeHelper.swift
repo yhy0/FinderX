@@ -66,14 +66,32 @@ enum WindowChromeHelper {
             pane.focusTable()
         }
 
-        sidebarVC.onOpenAirDrop = {
-            if let url = URL(string: "nwnode://domain-AirDrop") {
-                NSWorkspace.shared.open(url)
+        sidebarVC.onOpenAirDropWindow = {
+            openSystemAirDropWindow()
+        }
+
+        sidebarVC.onAirDropFiles = { [weak sidebarVC] urls in
+            guard let selection = AirDropSelection(urls) else { return }
+            let window = sidebarVC?.view.window ?? targetPane()?.view.window
+            AirDropCoordinator.shared.send(selection, from: window)
+        }
+
+        sidebarVC.onOpenAirDrop = { [weak sidebarVC] in
+            let selectedURLs = targetPane()?.selectedFileItems().map(\.url) ?? []
+            if !selectedURLs.isEmpty, let selection = AirDropSelection(selectedURLs) {
+                let window = sidebarVC?.view.window ?? targetPane()?.view.window
+                AirDropCoordinator.shared.send(selection, from: window)
+            } else {
+                openSystemAirDropWindow()
             }
         }
 
         sidebarVC.onOpenTrash = {
-            FileActions.openFinderTrash()
+            prepareForNavigation?()
+            guard let pane = targetPane() else { return }
+            let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+            pane.navigate(to: trashURL)
+            pane.focusTable()
         }
 
         sidebarVC.onTransfer = { request in
@@ -90,6 +108,17 @@ enum WindowChromeHelper {
                     pane.navigate(to: home)
                 }
             }
+        }
+    }
+
+    private static func openSystemAirDropWindow() {
+        let airDropApp = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app/Contents/Applications/AirDrop.app")
+        if FileManager.default.fileExists(atPath: airDropApp.path) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: airDropApp, configuration: config)
+        } else if let url = URL(string: "nwnode://domain-AirDrop") {
+            NSWorkspace.shared.open(url)
         }
     }
 
