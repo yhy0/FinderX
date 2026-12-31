@@ -320,6 +320,7 @@ final class PaneThumbnailsView: GlassScrollView, NSCollectionViewDataSource, NSC
 private final class ThumbnailCell: NSCollectionViewItem {
     static let identifier = NSUserInterfaceItemIdentifier("PaneThumbnail")
     private let thumbnail = NSImageView()
+    private let cloudBadge = NSImageView()
     private let name = NSTextField(labelWithString: "")
     private var cancel: (() -> Void)?
 
@@ -339,7 +340,9 @@ private final class ThumbnailCell: NSCollectionViewItem {
         name.alignment = .center
         name.lineBreakMode = .byTruncatingMiddle
         thumbnail.imageScaling = .scaleProportionallyUpOrDown
-        for item in [thumbnail, name] {
+        cloudBadge.imageScaling = .scaleProportionallyUpOrDown
+        cloudBadge.isHidden = true
+        for item in [thumbnail, cloudBadge, name] {
             item.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(item)
         }
@@ -348,6 +351,10 @@ private final class ThumbnailCell: NSCollectionViewItem {
             thumbnail.topAnchor.constraint(equalTo: view.topAnchor, constant: 7),
             thumbnail.widthAnchor.constraint(equalToConstant: 62),
             thumbnail.heightAnchor.constraint(equalTo: thumbnail.widthAnchor),
+            cloudBadge.trailingAnchor.constraint(equalTo: thumbnail.trailingAnchor, constant: -1),
+            cloudBadge.bottomAnchor.constraint(equalTo: thumbnail.bottomAnchor, constant: -1),
+            cloudBadge.widthAnchor.constraint(equalToConstant: 18),
+            cloudBadge.heightAnchor.constraint(equalToConstant: 18),
             name.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
             name.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
             name.topAnchor.constraint(equalTo: thumbnail.bottomAnchor, constant: 5)
@@ -360,12 +367,23 @@ private final class ThumbnailCell: NSCollectionViewItem {
         cancel?()
         cancel = nil
         thumbnail.image = nil
+        cloudBadge.image = nil
+        cloudBadge.isHidden = true
     }
 
     func display(_ item: FileItem) {
         cancel?()
         name.stringValue = item.name
-        view.toolTip = item.url.path
+        if let statusTip = item.cloudSyncStatus.tooltipText {
+            view.toolTip = "\(item.url.path) · \(statusTip)"
+            cloudBadge.image = item.cloudSyncStatus.badgeImage(pointSize: 18, isDark: view.isDarkAppearance)
+            cloudBadge.toolTip = statusTip
+            cloudBadge.isHidden = false
+        } else {
+            view.toolTip = item.url.path
+            cloudBadge.image = nil
+            cloudBadge.isHidden = true
+        }
         view.alphaValue = FileClipboard.shared.isCut(item.url) ? 0.48 : 1
         cancel = FileThumbnailLoader.load(item, edge: 68, scale: view.window?.backingScaleFactor ?? 2) { [weak self] image in
             self?.thumbnail.image = image

@@ -1,3 +1,5 @@
+import AppKit
+import Darwin
 import Foundation
 import NetFS
 
@@ -36,15 +38,114 @@ final class NetworkServerService {
         // No migration takes place outside this initialization/read boundary.
         _ = sanitizedList(key: AppStorageKeys.favoriteServerURLs)
         _ = sanitizedList(key: AppStorageKeys.recentServerURLs, limit: Self.maxRecentCount)
+        if !Self.volumeObserverInstalled {
+            Self.volumeObserverInstalled = true
+            let nc = NSWorkspace.shared.notificationCenter
+            nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: nil) { _ in
+                Self.invalidateRemoteVolumeCache()
+            }
+            nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: nil) { _ in
+                Self.invalidateRemoteVolumeCache()
+            }
+        }
     }
 
     // MARK: - Remote Volume Detection
 
-    /// Returns `true` when `url` resides on a mounted network volume (SMB, WebDAV, NFS, AFP, FTP, etc.).
+    private final class RemoteVolumeCache: @unchecked Sendable {
+        static let shared = RemoteVolumeCache()
+        private let lock = NSLock()
+        private var remoteMounts: [String] = []
+        private var lastRefreshAt: TimeInterval = -.infinity
+        private let refreshTTL: TimeInterval = 15.0
+        let cloudStoragePrefix: String = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/CloudStorage").standardizedFileURL.path
+        let mobileDocumentsPrefix: String = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Mobile Documents").standardizedFileURL.path
+
+        func currentRemoteMounts() -> [String] {
+            let now = ProcessInfo.processInfo.systemUptime
+            lock.lock()
+            if now - lastRefreshAt < refreshTTL {
+                let cached = remoteMounts
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+
+            let mounts = Self.readNonLocalMountPoints()
+            lock.lock()
+            remoteMounts = mounts
+            lastRefreshAt = now
+            lock.unlock()
+            return mounts
+        }
+
+        func removeAll() {
+            lock.lock()
+            remoteMounts.removeAll()
+            lastRefreshAt = -.infinity
+            lock.unlock()
+        }
+
+        /// Reads kernel mount table with MNT_NOWAIT (zero network I/O) so SMB/NFS/AFP mounts
+        /// outside /Volumes (e.g. QSpace's ~/Library/Containers/.../ServerConn/smb/...) are detected accurately.
+        private static func readNonLocalMountPoints() -> [String] {
+            let count = getfsstat(nil, 0, MNT_NOWAIT)
+            guard count > 0 else { return [] }
+            var stats = [Darwin.statfs](repeating: Darwin.statfs(), count: Int(count) + 8)
+            let byteSize = Int32(stats.count * MemoryLayout<Darwin.statfs>.stride)
+            let actual = getfsstat(&stats, byteSize, MNT_NOWAIT)
+            guard actual > 0 else { return [] }
+            var result: [String] = []
+            result.reserveCapacity(Int(actual))
+            for i in 0..<Int(actual) {
+                let entry = stats[i]
+                guard (entry.f_flags & UInt32(MNT_LOCAL)) == 0 else { continue }
+                let mnt = withUnsafePointer(to: entry.f_mntonname) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+                }
+                if !mnt.isEmpty, mnt != "/" {
+                    result.append(mnt.hasSuffix("/") ? String(mnt.dropLast()) : mnt)
+                }
+            }
+            return result
+        }
+    }
+
+    private static var volumeObserverInstalled = false
+
+    nonisolated static func invalidateRemoteVolumeCache() {
+        RemoteVolumeCache.shared.removeAll()
+    }
+
+    /// Returns `true` when `url` resides inside a macOS FileProvider / CloudStorage / iCloud Drive directory.
+    nonisolated static func isCloudManagedPath(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let path = url.standardizedFileURL.path
+        let cache = RemoteVolumeCache.shared
+        return path == cache.cloudStoragePrefix
+            || path.hasPrefix(cache.cloudStoragePrefix + "/")
+            || path == cache.mobileDocumentsPrefix
+            || path.hasPrefix(cache.mobileDocumentsPrefix + "/")
+    }
+
+    /// Returns `true` when `url` resides on a mounted network volume (SMB, WebDAV, NFS, AFP, FTP, etc.),
+    /// including custom mount points outside `/Volumes`.
     nonisolated static func isRemoteVolume(_ url: URL) -> Bool {
         guard url.isFileURL else { return false }
-        let values = try? url.resourceValues(forKeys: [.volumeIsLocalKey])
-        return values?.volumeIsLocal == false
+        let path = url.standardizedFileURL.path
+        for mount in RemoteVolumeCache.shared.currentRemoteMounts() {
+            if path == mount || path.hasPrefix(mount + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` when `url` is the root directory of a mounted network volume.
+    nonisolated static func isRemoteMountRoot(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let path = url.standardizedFileURL.path
+        return RemoteVolumeCache.shared.currentRemoteMounts().contains(path)
     }
 
     // MARK: - Favorites & Recents

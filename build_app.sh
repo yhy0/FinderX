@@ -164,6 +164,7 @@ else
             "${HOST_LINK_ARGS[@]}" \
             -Xlinker -dead_strip \
             -framework AppKit \
+            -framework FileProvider \
             -framework ImageIO \
             -framework QuickLookUI \
             -framework QuickLookThumbnailing \

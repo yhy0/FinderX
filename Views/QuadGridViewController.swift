@@ -221,6 +221,10 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             return (0..<4).map { idx in
                 if idx < saved.count {
                     let url = URL(fileURLWithPath: saved[idx])
+                    // Do not block window creation with synchronous stat() on SMB/external volumes.
+                    if url.path.hasPrefix("/Volumes/") || NetworkServerService.isRemoteVolume(url) {
+                        return url
+                    }
                     var isDir: ObjCBool = false
                     if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
                         return url

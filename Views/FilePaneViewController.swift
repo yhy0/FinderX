@@ -15,7 +15,7 @@ func fileDropOperation(_ info: NSDraggingInfo) -> NSDragOperation {
 }
 
 final class FileNode: NSObject {
-    let item: FileItem
+    var item: FileItem
     let lowercaseName: String
     var children: [FileNode]?
     var childrenError: Error?
@@ -375,6 +375,8 @@ final class FilePaneViewController: NSViewController,
     private var directoryError: Error?
     private var isLoadingDirectory = false
     private var isCurrentDirectoryRemote = false
+    private var isCurrentDirectoryCloud = false
+    private var cloudEnrichmentGeneration: UInt64 = 0
     private let directoryUsage: DirectoryUsageStore
     private var pendingUsageVisit: URL?
     private var pendingSelection: [URL]?
@@ -1210,7 +1212,7 @@ final class FilePaneViewController: NSViewController,
 
     private var canShowFolderSizes: Bool {
         !updatesPaused && presentationActive && browsingMode == .list
-            && folderSizesEnabled() && !isCurrentDirectoryRemote
+            && folderSizesEnabled() && !isCurrentDirectoryRemote && !isCurrentDirectoryCloud
     }
 
     private func sizeEligible(_ item: FileItem) -> Bool {
@@ -1792,6 +1794,8 @@ final class FilePaneViewController: NSViewController,
         }
         currentDirectory = target
         isCurrentDirectoryRemote = NetworkServerService.isRemoteVolume(target)
+        isCurrentDirectoryCloud = NetworkServerService.isCloudManagedPath(target)
+        cloudEnrichmentGeneration &+= 1
         paneMode = .directory(target)
         clearFilterField()
 
@@ -1804,21 +1808,28 @@ final class FilePaneViewController: NSViewController,
             pendingSelection = selection
         }
         directoryError = nil
-        isLoadingDirectory = true
-        allItems = []
-        applyFilterAndSort(preserveSelection: false, resetScrollToTop: true)
+        let hasCached = DirectoryContents.shared.cachedItems(for: target) != nil
+        if !hasCached {
+            isLoadingDirectory = true
+            allItems = []
+            applyFilterAndSort(preserveSelection: false, resetScrollToTop: true)
+        } else {
+            isLoadingDirectory = false
+        }
         // A cached DirectoryContents snapshot may arrive synchronously; install the
         // intent first. The real content animates only after the actual result arrives.
         pendingDirectoryMotion = previous.map { (target, $0, direction) }
-        if recordUsage && !isCurrentDirectoryRemote && !updatesPaused { pendingUsageVisit = target }
+        if recordUsage && !isCurrentDirectoryRemote && !isCurrentDirectoryCloud && !updatesPaused { pendingUsageVisit = target }
         startWatching(url: target)
-        DeveloperIndexGuardService.shared.noteVisitedDirectory(target)
+        if !isCurrentDirectoryRemote && !isCurrentDirectoryCloud {
+            DeveloperIndexGuardService.shared.noteVisitedDirectory(target)
+        }
         onDirectoryChanged?(self, target)
     }
 
     private func startWatching(url: URL) {
         guard !updatesPaused else { return }
-        if folderSizesEnabled(), !isCurrentDirectoryRemote {
+        if folderSizesEnabled(), !isCurrentDirectoryRemote, !isCurrentDirectoryCloud {
             folderSizes.watchDirectory(url, owner: folderSizeSubscriber)
         }
         let token = DirectoryContents.shared.observe(url) { [weak self] snapshot in
@@ -1946,15 +1957,22 @@ final class FilePaneViewController: NSViewController,
         isLoadingDirectory = false
         switch snapshot {
         case .success(let items):
-            if let usageVisit, case .directory(let url) = paneMode, usageVisit == url {
-                directoryUsage.recordVisit(url, isRemote: isCurrentDirectoryRemote)
+            if previouslyLoaded, items == allItems, pendingSelection == nil, pendingExpansion.isEmpty {
+                directoryError = nil
+                return
             }
-            if folderSizesEnabled(), !isCurrentDirectoryRemote, case .directory(let url) = paneMode {
+            if let usageVisit, case .directory(let url) = paneMode, usageVisit == url {
+                directoryUsage.recordVisit(url, isRemote: isCurrentDirectoryRemote || isCurrentDirectoryCloud)
+            }
+            if folderSizesEnabled(), !isCurrentDirectoryRemote, !isCurrentDirectoryCloud, case .directory(let url) = paneMode {
                 folderSizes.watchDirectory(url, owner: folderSizeSubscriber)
             }
             directoryError = nil
             if previouslyLoaded, items != allItems { spaceAnalysis.invalidate(containing: currentDirectory) }
             allItems = items
+            if isCurrentDirectoryCloud {
+                scheduleCloudSyncStatusEnrichment(for: items, directory: currentDirectory)
+            }
         case .failure(let error):
             directoryError = error
             allItems = []
@@ -3397,9 +3415,71 @@ final class FilePaneViewController: NSViewController,
                 self.outlineView.reloadItem(node, reloadChildren: true)
                 if !self.outlineView.isItemExpanded(node) { self.outlineView.expandItem(node) }
                 if let error = node.childrenError { self.showStatusToast(error.localizedDescription) }
+                if self.isCurrentDirectoryCloud, let children = node.children {
+                    self.scheduleCloudSyncStatusEnrichment(for: children.map(\.item), directory: directory, parentNode: node)
+                }
             }
         }
         Self.childReadQueue.addOperation(operation)
+    }
+
+    private func scheduleCloudSyncStatusEnrichment(for items: [FileItem], directory: URL, parentNode: FileNode? = nil) {
+        guard !items.isEmpty else { return }
+        let generation = cloudEnrichmentGeneration
+        CloudSyncStatusResolver.resolveAsync(items: items) { [weak self, weak parentNode] statuses in
+            guard let self,
+                  self.cloudEnrichmentGeneration == generation,
+                  self.currentDirectory == directory,
+                  !self.updatesPaused else { return }
+            if let parentNode {
+                guard let children = parentNode.children else { return }
+                var changed = false
+                for child in children {
+                    if let status = statuses[child.item.url], child.item.cloudSyncStatus != status {
+                        child.item.cloudSyncStatus = status
+                        changed = true
+                    }
+                }
+                if changed, self.browsingMode == .list, self.outlineView.row(forItem: parentNode) >= 0 {
+                    let nameCol = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.name.rawValue))
+                    if nameCol >= 0 {
+                        var rowsToReload = IndexSet()
+                        for child in children {
+                            let r = self.outlineView.row(forItem: child)
+                            if r >= 0 { rowsToReload.insert(r) }
+                        }
+                        if !rowsToReload.isEmpty {
+                            self.outlineView.reloadData(forRowIndexes: rowsToReload, columnIndexes: IndexSet(integer: nameCol))
+                        }
+                    }
+                }
+                return
+            }
+
+            var updatedAll = false
+            for idx in self.allItems.indices {
+                if let status = statuses[self.allItems[idx].url], self.allItems[idx].cloudSyncStatus != status {
+                    self.allItems[idx].cloudSyncStatus = status
+                    updatedAll = true
+                }
+            }
+            var changedRows = IndexSet()
+            for (rowIdx, node) in self.rootNodes.enumerated() {
+                if let status = statuses[node.item.url], node.item.cloudSyncStatus != status {
+                    node.item.cloudSyncStatus = status
+                    changedRows.insert(rowIdx)
+                }
+            }
+            guard updatedAll || !changedRows.isEmpty else { return }
+            if self.browsingMode == .list, !changedRows.isEmpty {
+                let nameCol = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.name.rawValue))
+                if nameCol >= 0 {
+                    self.outlineView.reloadData(forRowIndexes: changedRows, columnIndexes: IndexSet(integer: nameCol))
+                }
+            } else if self.browsingMode == .thumbnails {
+                self.thumbnails?.display(self.rootNodes.map(\.item), selection: self.selectedFileItems().map(\.url), scrollToSelection: false)
+            }
+        }
     }
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
@@ -3660,6 +3740,11 @@ final class FilePaneViewController: NSViewController,
                 v.identifier = id
                 let iv = NSImageView()
                 iv.translatesAutoresizingMaskIntoConstraints = false
+                let cloudBadge = NSImageView()
+                cloudBadge.identifier = NSUserInterfaceItemIdentifier("CloudSyncBadge")
+                cloudBadge.imageScaling = .scaleProportionallyUpOrDown
+                cloudBadge.translatesAutoresizingMaskIntoConstraints = false
+                cloudBadge.isHidden = true
                 let tf = NSTextField(labelWithString: "")
                 tf.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body)
                 tf.lineBreakMode = .byTruncatingMiddle
@@ -3670,6 +3755,7 @@ final class FilePaneViewController: NSViewController,
                 tagStack.spacing = -3
                 tagStack.translatesAutoresizingMaskIntoConstraints = false
                 v.addSubview(iv)
+                v.addSubview(cloudBadge)
                 v.addSubview(tf)
                 v.addSubview(tagStack)
                 v.imageView = iv
@@ -3679,6 +3765,10 @@ final class FilePaneViewController: NSViewController,
                     iv.centerYAnchor.constraint(equalTo: v.centerYAnchor),
                     iv.widthAnchor.constraint(equalToConstant: 17),
                     iv.heightAnchor.constraint(equalToConstant: 17),
+                    cloudBadge.trailingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 2),
+                    cloudBadge.bottomAnchor.constraint(equalTo: iv.bottomAnchor, constant: 1),
+                    cloudBadge.widthAnchor.constraint(equalToConstant: 11),
+                    cloudBadge.heightAnchor.constraint(equalToConstant: 11),
                     tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
                     tf.centerYAnchor.constraint(equalTo: v.centerYAnchor),
                     tagStack.leadingAnchor.constraint(greaterThanOrEqualTo: tf.trailingAnchor, constant: 8),
@@ -3694,9 +3784,24 @@ final class FilePaneViewController: NSViewController,
             } else {
                 cell.imageView?.image = fileItem.icon
             }
+            if let badgeView = cell.subviews.first(where: { $0.identifier?.rawValue == "CloudSyncBadge" }) as? NSImageView {
+                let status = fileItem.cloudSyncStatus
+                if status == .none {
+                    badgeView.isHidden = true
+                    badgeView.image = nil
+                } else {
+                    badgeView.image = status.badgeImage(pointSize: 11, isDark: outlineView.isDarkAppearance)
+                    badgeView.toolTip = status.tooltipText
+                    badgeView.isHidden = false
+                }
+            }
             cell.textField?.font = AppSettings.shared.listFont()
             cell.textField?.stringValue = fileItem.name
-            cell.textField?.toolTip = fileItem.name
+            if let statusTip = fileItem.cloudSyncStatus.tooltipText {
+                cell.textField?.toolTip = "\(fileItem.name) · \(statusTip)"
+            } else {
+                cell.textField?.toolTip = fileItem.name
+            }
             cell.alphaValue = alpha
 
             if let tagStack = cell.subviews.first(where: { $0.identifier?.rawValue == "TagDotStack" }) as? NSStackView {

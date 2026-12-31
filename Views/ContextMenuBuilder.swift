@@ -50,6 +50,58 @@ extension ContextMenuActionHandler {
             (self as? WorkspaceContextMenuActionHandler)?.refreshDirectory()
         }
     }
+    func downloadCloudItems(_ items: [FileItem]) {
+        let urls = items.map(\.url)
+        guard !urls.isEmpty else { return }
+        let window = sharingSourceWindow
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var firstError: Error?
+            for url in urls {
+                CloudSyncStatusCache.shared.invalidate(under: url)
+                do {
+                    try FileManager.default.startDownloadingUbiquitousItem(at: url)
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
+            }
+            DispatchQueue.main.async {
+                (self as? WorkspaceContextMenuActionHandler)?.refreshDirectory()
+                if let firstError {
+                    AlertPresenter.showError(
+                        title: L("下载云端项目失败", "Couldn’t Download Cloud Item"),
+                        error: firstError,
+                        in: window
+                    )
+                }
+            }
+        }
+    }
+    func evictCloudItems(_ items: [FileItem]) {
+        let urls = items.map(\.url)
+        guard !urls.isEmpty else { return }
+        let window = sharingSourceWindow
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var firstError: Error?
+            for url in urls {
+                CloudSyncStatusCache.shared.invalidate(under: url)
+                do {
+                    try FileManager.default.evictUbiquitousItem(at: url)
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
+            }
+            DispatchQueue.main.async {
+                (self as? WorkspaceContextMenuActionHandler)?.refreshDirectory()
+                if let firstError {
+                    AlertPresenter.showError(
+                        title: L("移除本地下载失败", "Couldn’t Remove Download"),
+                        error: firstError,
+                        in: window
+                    )
+                }
+            }
+        }
+    }
 }
 
 @MainActor
@@ -340,6 +392,19 @@ final class ContextMenuBuilder {
             title: L("共享…", "Share…"), symbol: "square.and.arrow.up",
             action: #selector(MenuActionProxy.shareAction), target: target
         ))
+
+        if items.contains(where: { $0.cloudSyncStatus == .cloudOnly }) {
+            menu.addItem(makeItem(
+                title: L("立即下载到本地", "Download Now"), symbol: "icloud.and.arrow.down",
+                action: #selector(MenuActionProxy.downloadCloudAction), target: target
+            ))
+        }
+        if items.contains(where: { $0.cloudSyncStatus == .synced }) {
+            menu.addItem(makeItem(
+                title: L("移除本地下载（释放空间）", "Remove Download"), symbol: "icloud.slash",
+                action: #selector(MenuActionProxy.evictCloudAction), target: target
+            ))
+        }
 
         menu.addItem(.separator())
         let allTags = FinderTagStore.allTags()
@@ -755,6 +820,8 @@ private final class MenuActionProxy: NSObject {
         handler?.createNewItem(template: pair.0, in: pair.1)
     }
     @objc func shareAction() { handler?.shareItems(items) }
+    @objc func downloadCloudAction() { handler?.downloadCloudItems(items) }
+    @objc func evictCloudAction() { handler?.evictCloudItems(items) }
 
     @objc func airDropAction() {
         guard let handler, let selection = airDropSelection else { return }

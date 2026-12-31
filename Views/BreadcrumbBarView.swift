@@ -359,8 +359,19 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             button.cell?.lineBreakMode = .byTruncatingMiddle
 
             if idx == 0 || isLast {
-                let icon = FileIconCache.shared.icon(forPath: item.url.path, pointSize: 14)
-                button.image = icon
+                let path = item.url.path
+                let isSpecialRoot = path == "/"
+                    || path == FileManager.default.homeDirectoryForCurrentUser.path
+                    || item.url.deletingLastPathComponent().path == "/Volumes"
+                    || NetworkServerService.isRemoteMountRoot(item.url)
+                if isSpecialRoot {
+                    let icon = FileIconCache.shared.asyncIcon(forPath: path, pointSize: 14) { [weak button] in
+                        button?.image = FileIconCache.shared.cachedIcon(forKey: path, pointSize: 14)
+                    }
+                    button.image = icon
+                } else {
+                    button.image = FileIconCache.shared.icon(for: .folder, pointSize: 14)
+                }
                 button.imagePosition = .imageLeading
             }
             appendComponent(button)
