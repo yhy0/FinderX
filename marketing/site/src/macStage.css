@@ -1,0 +1,2141 @@
+/* ============================================================================
+   Finder X — Authentic macOS Desktop Stage, Liquid Glass 4-Pane Workspace,
+   Flow-Light Active Border, Brightness Control + HUD, & Bottom-Docked Clipboard
+   ============================================================================ */
+
+@property --fx-flow-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes fx-comet-spin {
+  to { --fx-flow-angle: 360deg; }
+}
+
+@keyframes fx-hud-pop {
+  0% { opacity: 0; transform: translate(-50%, -44%) scale(0.92); }
+  100% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+
+/* ── 1. Real macOS Desktop Stage ──────────────────────────────────────────── */
+.mac-desktop {
+  --mac-brightness: 100;
+  --sidebar-width: 192px;
+  --ink: #121b28;
+  --sub: #47586e;
+  --surface: rgba(246, 250, 255, 0.62);
+  --glass: rgba(255, 255, 255, 0.50);
+  --card: rgba(255, 255, 255, 0.44);
+  --row: rgba(24, 52, 92, 0.036);
+  --line: rgba(24, 52, 92, 0.12);
+  --soft: rgba(24, 52, 92, 0.075);
+  --selected: rgba(10, 132, 255, 0.20);
+  --accent: #0a84ff;
+  --rim: rgba(255, 255, 255, 0.86);
+  position: relative;
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  box-shadow:
+    0 34px 90px rgba(15, 32, 64, 0.22),
+    0 0 0 0.5px rgba(15, 32, 64, 0.10);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Helvetica Neue", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  background: #d8e7ff !important;
+}
+
+.mac-desktop.demo-dark {
+  --ink: #f3f6fc;
+  --sub: #9ea9c2;
+  --surface: rgba(20, 25, 38, 0.58);
+  --glass: rgba(255, 255, 255, 0.085);
+  --card: rgba(22, 27, 42, 0.36);
+  --row: rgba(255, 255, 255, 0.034);
+  --line: rgba(215, 226, 255, 0.12);
+  --soft: rgba(255, 255, 255, 0.085);
+  --selected: rgba(45, 138, 255, 0.30);
+  --accent: #3b96ff;
+  --rim: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 42px 110px rgba(0, 0, 0, 0.72),
+    0 0 0 0.5px rgba(255, 255, 255, 0.10);
+  background: #080d1c !important;
+}
+
+/* Bespoke Photorealistic macOS Wallpaper (Dark + Light WebP) */
+.mac-wallpaper {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background-color: #c9e2ff;
+  background-image:
+    url('/wallpapers/mac-light.webp'),
+    linear-gradient(142deg, #c6dfff 0%, #dcebff 44%, #f4e6f8 78%, #d4e4ff 100%);
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  transition: none;
+}
+
+.demo-dark .mac-wallpaper,
+.clip-desktop-stage.is-dark .mac-wallpaper {
+  background-color: #070b18;
+  background-image:
+    url('/wallpapers/mac-dark.webp'),
+    linear-gradient(148deg, #070b18 0%, #101733 46%, #181434 74%, #0b1326 100%);
+}
+
+/* Subtle specular vignette so white menu bar & desktop icons stay crisp */
+.mac-wallpaper::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgba(10, 22, 44, 0.10) 0%, transparent 18%, transparent 84%, rgba(10, 22, 44, 0.10) 100%);
+}
+
+.demo-dark .mac-wallpaper::before,
+.clip-desktop-stage.is-dark .mac-wallpaper::before {
+  background: linear-gradient(180deg, rgba(4, 8, 18, 0.28) 0%, transparent 20%, transparent 82%, rgba(4, 8, 18, 0.26) 100%);
+}
+
+/* Virtual Screen Brightness Veil (dims the entire Mac display smoothly) */
+.mac-brightness-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 46;
+  pointer-events: none;
+  background: rgba(0, 0, 0, calc((100 - var(--mac-brightness, 100)) / 100 * 0.74));
+  transition: background 0.14s ease-out;
+}
+
+/* Native macOS Brightness HUD feedback */
+.mac-brightness-hud {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 52;
+  width: 176px;
+  padding: 18px 16px 14px;
+  border-radius: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+  background: rgba(248, 250, 255, 0.78);
+  color: #16202e;
+  border: 0.5px solid rgba(255, 255, 255, 0.85);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  animation: fx-hud-pop 0.16s ease-out;
+}
+
+.demo-dark .mac-brightness-hud,
+.clip-desktop-stage.is-dark .mac-brightness-hud {
+  background: rgba(26, 31, 46, 0.76);
+  color: #f3f6fc;
+  border-color: rgba(255, 255, 255, 0.22);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.mac-brightness-hud-bars {
+  display: grid;
+  grid-template-columns: repeat(16, 1fr);
+  gap: 2.5px;
+  width: 100%;
+  height: 7px;
+}
+
+.mac-brightness-hud-bars i {
+  display: block;
+  border-radius: 2px;
+  background: rgba(20, 32, 52, 0.16);
+}
+
+.demo-dark .mac-brightness-hud-bars i,
+.clip-desktop-stage.is-dark .mac-brightness-hud-bars i {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.mac-brightness-hud-bars i.on {
+  background: currentColor;
+}
+
+.mac-brightness-hud small {
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.82;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 2. Always-on Live macOS Menu Bar + Control Center Popover ────────────── */
+.mac-menu-bar.stage-menubar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 28px;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #162132;
+  background: rgba(255, 255, 255, 0.46) !important;
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border-bottom: 0.5px solid rgba(255, 255, 255, 0.58) !important;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.72);
+}
+
+.demo-dark .mac-menu-bar.stage-menubar,
+.clip-desktop-stage.is-dark .mac-menu-bar.stage-menubar {
+  color: rgba(244, 247, 255, 0.92);
+  background: rgba(12, 16, 28, 0.44) !important;
+  border-bottom-color: rgba(255, 255, 255, 0.10) !important;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+}
+
+.mac-menu-bar.stage-menubar img {
+  width: 15px;
+  height: 15px;
+  border-radius: 3.5px;
+}
+
+.mac-menu-bar.stage-menubar b {
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.mac-menu-bar.stage-menubar .menu-anchor {
+  padding: 2px 7px !important;
+  border-radius: 5px;
+  font-size: 12px;
+  color: inherit !important;
+}
+
+.mac-menu-bar.stage-menubar .menu-anchor:hover {
+  background: rgba(120, 140, 180, 0.18) !important;
+}
+
+.menubar-pill-btn {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px !important;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: inherit !important;
+  background: rgba(255, 255, 255, 0.36) !important;
+  border: 0.5px solid rgba(20, 40, 72, 0.12) !important;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.demo-dark .menubar-pill-btn,
+.clip-desktop-stage.is-dark .menubar-pill-btn {
+  background: rgba(255, 255, 255, 0.10) !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+.menubar-pill-btn:hover,
+.menubar-pill-btn.active {
+  background: rgba(10, 132, 255, 0.22) !important;
+  border-color: rgba(10, 132, 255, 0.44) !important;
+}
+
+.menubar-clock {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  font-size: 11.5px;
+  opacity: 0.92;
+  white-space: nowrap;
+}
+
+/* Control Center Popover (Brightness Slider + Dark/Light Cards) */
+.mac-control-center {
+  position: absolute;
+  top: 34px;
+  right: 12px;
+  z-index: 42;
+  width: 248px;
+  padding: 12px;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: rgba(246, 250, 255, 0.80);
+  color: #131d2c;
+  border: 0.5px solid rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(30px) saturate(190%);
+  -webkit-backdrop-filter: blur(30px) saturate(190%);
+  box-shadow:
+    0 20px 56px rgba(15, 32, 64, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+.demo-dark .mac-control-center,
+.clip-desktop-stage.is-dark .mac-control-center {
+  background: rgba(22, 28, 44, 0.78);
+  color: #f2f5fc;
+  border-color: rgba(255, 255, 255, 0.20);
+  box-shadow:
+    0 26px 68px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.cc-card {
+  padding: 10px 11px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.52);
+  border: 0.5px solid rgba(20, 40, 72, 0.10);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.demo-dark .cc-card,
+.clip-desktop-stage.is-dark .cc-card {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.cc-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.cc-card-head small {
+  font-size: 11px;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-slider-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cc-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1;
+  height: 20px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(255, 255, 255, 0.92) var(--slider-pct, 100%),
+    rgba(120, 138, 170, 0.28) var(--slider-pct, 100%),
+    rgba(120, 138, 170, 0.28) 100%
+  );
+  border: 0.5px solid rgba(20, 40, 72, 0.14);
+  outline: none;
+  cursor: pointer;
+}
+
+.demo-dark .cc-slider,
+.clip-desktop-stage.is-dark .cc-slider {
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.cc-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  border: 0.5px solid rgba(0, 0, 0, 0.12);
+}
+
+.cc-presets {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.cc-presets button {
+  padding: 4px 0 !important;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(120, 140, 176, 0.14) !important;
+  color: inherit !important;
+  cursor: pointer;
+}
+
+.cc-presets button.active {
+  background: #0a84ff !important;
+  color: #ffffff !important;
+}
+
+.cc-theme-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.cc-theme-row button {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 8px !important;
+  border-radius: 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: rgba(120, 140, 176, 0.14) !important;
+  color: inherit !important;
+  cursor: pointer;
+}
+
+.cc-theme-row button.active {
+  background: #0a84ff !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 8px rgba(10, 132, 255, 0.36);
+}
+
+/* ── 3. Authentic Liquid Glass Finder X Window (1:1 Image 1) ──────────────── */
+.mac-desktop {
+  min-height: clamp(560px, calc(100vh - 285px), 720px);
+}
+
+.mac-desktop .mac-window {
+  position: absolute;
+  inset: 38px 116px 58px 20px;
+  z-index: 6;
+  border-radius: 16px;
+  background: rgba(246, 250, 255, 0.56) !important;
+  backdrop-filter: blur(36px) saturate(185%) !important;
+  -webkit-backdrop-filter: blur(36px) saturate(185%) !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.84) !important;
+  box-shadow:
+    0 28px 72px rgba(16, 36, 72, 0.22),
+    0 0 0 0.5px rgba(18, 40, 78, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.90) !important;
+  overflow: hidden;
+  transition: inset 0.22s ease, transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+}
+
+.mac-desktop .mac-window.is-focused {
+  z-index: 8;
+}
+
+.mac-desktop .mac-window.is-interacting {
+  transition: none !important;
+  user-select: none;
+}
+
+.mac-desktop .mac-window.is-minimized {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transform: translateY(44%) scale(0.28) !important;
+}
+
+.mac-desktop.demo-dark .mac-window {
+  background: rgba(18, 22, 35, 0.54) !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.22) !important;
+  box-shadow:
+    0 34px 86px rgba(0, 0, 0, 0.62),
+    0 0 0 0.5px rgba(255, 255, 255, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28) !important;
+}
+
+.mac-desktop.maximized .mac-window {
+  inset: 28px 0 0 0;
+  border-radius: 0 0 16px 16px;
+}
+
+.mac-desktop.has-desktop-chrome .mac-window {
+  inset: 34px 12px 86px 12px;
+}
+
+.mac-desktop.has-desktop-chrome.maximized .mac-window {
+  inset: 28px 0 74px 0;
+}
+
+/* Frosted Translucent Sidebar */
+.mac-desktop .mac-sidebar {
+  background: rgba(255, 255, 255, 0.40) !important;
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  border-right: 0.5px solid rgba(24, 52, 92, 0.10) !important;
+}
+
+.mac-desktop.demo-dark .mac-sidebar {
+  background: rgba(14, 18, 30, 0.42) !important;
+  border-right: 0.5px solid rgba(255, 255, 255, 0.10) !important;
+}
+
+/* Top Toolbar Capsules with Crisp Specular Rim */
+.mac-desktop .fx-toolbar-glass {
+  background: rgba(255, 255, 255, 0.46) !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.82) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.90),
+    0 2px 10px rgba(16, 36, 72, 0.08) !important;
+  backdrop-filter: blur(18px) saturate(175%) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(175%) !important;
+}
+
+.mac-desktop.demo-dark .fx-toolbar-glass {
+  background: rgba(255, 255, 255, 0.09) !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.20) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 3px 12px rgba(0, 0, 0, 0.24) !important;
+}
+
+/* 4-Pane Cards with 14px Radius, 8px Glass Channels, and Comet Flow-Light Border */
+.mac-desktop .workspace-body {
+  padding: 2px 8px 8px;
+  gap: 8px;
+}
+
+.mac-desktop .panes {
+  gap: 8px;
+}
+
+.mac-desktop .pane {
+  position: relative;
+  border-radius: 14px !important;
+  border: 0.5px solid rgba(24, 52, 92, 0.12) !important;
+  background: rgba(255, 255, 255, 0.40) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  overflow: hidden;
+}
+
+.mac-desktop.demo-dark .pane {
+  border: 0.5px solid rgba(255, 255, 255, 0.13) !important;
+  background: rgba(18, 22, 36, 0.34) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.mac-desktop .pane-active {
+  border: 1.5px solid rgba(56, 152, 255, 0.88) !important;
+  box-shadow:
+    0 0 0 0.5px rgba(128, 200, 255, 0.45),
+    0 0 24px rgba(45, 140, 255, 0.20),
+    inset 0 1px 0 rgba(255, 255, 255, 0.30) !important;
+}
+
+/* Animated comet flow-light border sweep (matches Finder X BorderFlowLightView) */
+.mac-desktop .pane-active::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.75px;
+  pointer-events: none;
+  z-index: 6;
+  background: conic-gradient(
+    from var(--fx-flow-angle),
+    transparent 0deg,
+    transparent 245deg,
+    rgba(90, 180, 255, 0.45) 288deg,
+    rgba(196, 232, 255, 0.98) 326deg,
+    rgba(64, 156, 255, 0.85) 350deg,
+    transparent 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: fx-comet-spin 4.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mac-desktop .pane-active::after {
+    animation: none;
+  }
+}
+
+/* Pane Top Capsule Toolbar */
+.mac-desktop .pane-toolbar {
+  background: rgba(255, 255, 255, 0.52) !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.82) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 2px 8px rgba(16, 36, 72, 0.08) !important;
+  backdrop-filter: blur(18px) saturate(170%) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(170%) !important;
+}
+
+.mac-desktop.demo-dark .pane-toolbar {
+  background: rgba(28, 34, 52, 0.52) !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.18) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 3px 10px rgba(0, 0, 0, 0.22) !important;
+}
+
+/* Truly Floating Bottom Status Pill hovering over scrollable rows */
+.mac-desktop .pane-scroll {
+  padding-bottom: 42px;
+}
+
+.mac-desktop .pane-footer {
+  position: absolute !important;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  margin: 0 !important;
+  z-index: 4;
+  min-height: 29px;
+  background: rgba(255, 255, 255, 0.62) !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.88) !important;
+  backdrop-filter: blur(22px) saturate(185%) !important;
+  -webkit-backdrop-filter: blur(22px) saturate(185%) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 6px 18px rgba(15, 32, 64, 0.14) !important;
+}
+
+.mac-desktop.demo-dark .pane-footer {
+  background: rgba(24, 30, 48, 0.58) !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.22) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 8px 22px rgba(0, 0, 0, 0.36) !important;
+}
+
+/* Glossy Beveled macOS Blue Folder Icons */
+.folder-glyph {
+  position: relative;
+  display: inline-block;
+  width: 17px;
+  height: 13.5px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  background: linear-gradient(180deg, #6bd0ff 0%, #2a9bff 48%, #1074e8 100%) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.62),
+    inset 0 -1px 1px rgba(0, 42, 118, 0.28),
+    0 1.5px 3px rgba(0, 22, 64, 0.32) !important;
+}
+
+.folder-glyph i {
+  position: absolute;
+  top: -2.2px;
+  left: 0;
+  width: 7.5px;
+  height: 3.5px;
+  border-radius: 2px 2.5px 0 0;
+  background: linear-gradient(180deg, #7ed8ff 0%, #42b0ff 100%) !important;
+  box-shadow: inset 0 0.7px 0 rgba(255, 255, 255, 0.72);
+}
+
+.folder-glyph.large {
+  width: 44px;
+  height: 34px;
+  border-radius: 6px;
+}
+
+.folder-glyph.large i {
+  top: -5px;
+  width: 19px;
+  height: 7px;
+  border-radius: 4px 5px 0 0;
+}
+
+/* Subtle Peeking Bottom Dock on the Desktop Stage */
+.mac-stage-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 7px;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.42);
+  border: 0.5px solid rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  box-shadow:
+    0 10px 28px rgba(15, 32, 64, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+.demo-dark .mac-stage-dock,
+.clip-desktop-stage.is-dark .mac-stage-dock {
+  background: rgba(22, 27, 42, 0.46);
+  border-color: rgba(255, 255, 255, 0.20);
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.stage-dock-btn {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.16s ease;
+  cursor: pointer;
+}
+.stage-dock-btn > * {
+  width: 26px !important;
+  height: 26px !important;
+  max-width: 26px !important;
+  max-height: 26px !important;
+  border-radius: 6.5px;
+  display: block;
+}
+
+.stage-dock-btn:hover {
+  transform: translateY(-3px) scale(1.1);
+  background: transparent !important;
+}
+
+.stage-dock-btn .mac-app-art,
+.stage-dock-btn svg {
+  width: 26px;
+  height: 26px;
+  border-radius: 6.5px;
+}
+
+.stage-dock-btn.active::after {
+  content: "";
+  position: absolute;
+  bottom: -4px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.88);
+}
+
+.stage-dock-sep {
+  width: 1px;
+  height: 20px;
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* ── 4. 1:1 Bottom-Docked Clipboard History Bar (Image 2) ─────────────────── */
+.clip-desktop-stage {
+  --mac-brightness: 100;
+  position: relative;
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  min-height: 460px;
+  border-radius: 20px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  border: 1px solid rgba(255, 255, 255, 0.60);
+  box-shadow: 0 32px 86px rgba(15, 32, 64, 0.22);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.clip-desktop-stage.is-dark {
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 40px 104px rgba(0, 0, 0, 0.72);
+}
+
+/* Ambient blurred macOS desktop behind the bottom clipboard bar */
+.clip-desktop-ambient {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-height: 118px;
+  padding: 40px 24px 14px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.clip-ambient-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 550;
+  color: #162234;
+  background: rgba(255, 255, 255, 0.56);
+  border: 0.5px solid rgba(255, 255, 255, 0.85);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+}
+
+.clip-desktop-stage.is-dark .clip-ambient-hint {
+  color: rgba(242, 246, 255, 0.90);
+  background: rgba(18, 24, 40, 0.50);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.clip-ocr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #0b6ef6;
+  background: rgba(255, 255, 255, 0.70);
+  border: 0.5px solid rgba(10, 132, 255, 0.34);
+  backdrop-filter: blur(18px);
+  cursor: pointer;
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.clip-desktop-stage.is-dark .clip-ocr-chip {
+  color: #7cc0ff;
+  background: rgba(18, 30, 56, 0.64);
+  border-color: rgba(96, 176, 255, 0.36);
+}
+
+.clip-ocr-chip:hover {
+  transform: translateY(-1px);
+  background: rgba(10, 132, 255, 0.18);
+}
+
+/* Blurred Dock icons peeking right underneath the Clipboard Bar (Image 2 signature!) */
+.clip-peeking-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 4px;
+  transform: translateX(-50%);
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 16px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.34);
+  border: 0.5px solid rgba(255, 255, 255, 0.5);
+  filter: blur(2.5px);
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.clip-desktop-stage.is-dark .clip-peeking-dock {
+  background: rgba(20, 26, 44, 0.44);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.clip-peeking-dock span {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: inline-block;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.30);
+}
+
+/* The Real Bottom-Docked Liquid Glass Clipboard Bar */
+.clip-dock-bar {
+  position: relative;
+  z-index: 4;
+  margin: 0 12px 14px;
+  padding: 11px 13px 13px;
+  border-radius: 20px;
+  background: rgba(246, 250, 255, 0.62);
+  color: #141e2e;
+  border: 0.75px solid rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(34px) saturate(190%);
+  -webkit-backdrop-filter: blur(34px) saturate(190%);
+  box-shadow:
+    0 24px 64px rgba(15, 32, 64, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.94);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.clip-desktop-stage.is-dark .clip-dock-bar {
+  background: rgba(22, 28, 44, 0.58);
+  color: #f3f6fc;
+  border-color: rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 28px 72px rgba(0, 0, 0, 0.64),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+/* Single Compact Header Row */
+.clip-dock-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.clip-dock-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.clip-dock-badge-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: linear-gradient(180deg, #3fa2ff, #0a74f0);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 2px 6px rgba(10, 116, 240, 0.35);
+}
+
+.clip-dock-meta {
+  font-size: 11.5px;
+  opacity: 0.66;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-dock-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  min-width: 175px;
+  flex: 0 1 220px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.56);
+  border: 0.5px solid rgba(20, 40, 72, 0.14);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.clip-desktop-stage.is-dark .clip-dock-search {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.clip-dock-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+}
+
+.clip-dock-search input::placeholder {
+  color: currentColor;
+  opacity: 0.52;
+}
+
+.clip-dock-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(20, 40, 72, 0.07);
+  border: 0.5px solid rgba(20, 40, 72, 0.10);
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.clip-desktop-stage.is-dark .clip-dock-filters {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.clip-dock-filters button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.78;
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.clip-dock-filters button:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.clip-dock-filters button.active {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.86);
+  color: #102036;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+
+.clip-desktop-stage.is-dark .clip-dock-filters button.active {
+  background: rgba(255, 255, 255, 0.20);
+  color: #ffffff;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.34);
+}
+
+.clip-dock-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.clip-dock-util {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 0.5px solid rgba(20, 40, 72, 0.12);
+  background: rgba(255, 255, 255, 0.50);
+  color: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.clip-desktop-stage.is-dark .clip-dock-util {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.clip-dock-util.active {
+  background: rgba(10, 132, 255, 0.26);
+  border-color: rgba(96, 176, 255, 0.52);
+  color: #ffffff;
+}
+
+.clip-dock-close {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* Horizontal Scrollable Row of Translucent Frosted Glass Cards */
+.clip-dock-cards {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 2px 2px 4px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+}
+
+.clip-dock-card {
+  position: relative;
+  flex: 0 0 212px;
+  height: 214px;
+  border-radius: 15px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  scroll-snap-align: start;
+  background: rgba(255, 255, 255, 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.80);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.90),
+    0 6px 18px rgba(15, 32, 64, 0.08);
+  cursor: pointer;
+  transition: transform 0.18s ease, border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
+}
+
+.clip-desktop-stage.is-dark .clip-dock-card {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(255, 255, 255, 0.15);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 8px 20px rgba(0, 0, 0, 0.28);
+}
+
+.clip-dock-card:hover {
+  transform: translateY(-2px);
+}
+
+/* Selected Card: Glowing Translucent Blue Glass + Crisp Specular Rim (Image 2!) */
+.clip-dock-card.selected {
+  background: linear-gradient(
+    180deg,
+    rgba(56, 138, 255, 0.26) 0%,
+    rgba(38, 108, 224, 0.18) 100%
+  );
+  border: 1.5px solid rgba(98, 178, 255, 0.92);
+  box-shadow:
+    0 0 0 1px rgba(150, 212, 255, 0.35),
+    0 10px 28px rgba(24, 112, 255, 0.26),
+    inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+.clip-desktop-stage.is-dark .clip-dock-card.selected {
+  background: linear-gradient(
+    180deg,
+    rgba(52, 128, 242, 0.38) 0%,
+    rgba(32, 78, 164, 0.30) 100%
+  );
+  border: 1.5px solid rgba(114, 186, 255, 0.95);
+  box-shadow:
+    0 0 0 1px rgba(140, 206, 255, 0.28),
+    0 12px 30px rgba(18, 94, 232, 0.40),
+    inset 0 1px 0 rgba(255, 255, 255, 0.38);
+}
+
+.clip-dock-card-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.clip-src-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 800;
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 2px 5px rgba(0, 0, 0, 0.24);
+}
+
+.clip-src-badge.snipaste { background: linear-gradient(135deg, #ff5e7e, #ffb347 52%, #38bdf8); }
+.clip-src-badge.finderx  { background: linear-gradient(180deg, #42a8ff, #1266e8); }
+.clip-src-badge.chrome   { background: conic-gradient(from 40deg, #ea4335 0 120deg, #fbbc05 120deg 240deg, #34a853 240deg 360deg); }
+.clip-src-badge.grokbot  { background: linear-gradient(180deg, #222938, #0f131c); border: 0.5px solid rgba(255,255,255,0.28); }
+.clip-src-badge.design   { background: linear-gradient(135deg, #8b5cf6, #ec4899); }
+
+.clip-dock-src-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.clip-dock-src-info b {
+  font-size: 12px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clip-dock-src-info small {
+  font-size: 10.5px;
+  opacity: 0.62;
+}
+
+.clip-dock-star {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.56;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.clip-dock-star:hover,
+.clip-dock-star.starred {
+  opacity: 1;
+  color: #f59e0b;
+}
+
+/* Card Preview Body */
+.clip-dock-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: rgba(16, 22, 36, 0.06);
+}
+
+.clip-desktop-stage.is-dark .clip-dock-body {
+  background: rgba(8, 12, 22, 0.34);
+}
+
+.clip-dock-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.clip-dock-text {
+  margin: 0;
+  padding: 9px 10px;
+  font-size: 11.5px;
+  line-height: 1.48;
+  font-weight: 450;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+}
+
+.clip-dock-file,
+.clip-dock-link {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.clip-dock-file strong,
+.clip-dock-link strong {
+  font-size: 12px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.clip-dock-file small,
+.clip-dock-link small {
+  font-size: 10.5px;
+  opacity: 0.66;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.clip-dock-color {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: #ffffff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.32);
+}
+
+.clip-dock-color strong {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.clip-dock-color small {
+  font-size: 10.5px;
+  opacity: 0.88;
+}
+
+/* Floating 4 Circular Glass Action Pills on Selected Card (Image 2 signature!) */
+.clip-floating-actions {
+  position: absolute;
+  left: 50%;
+  bottom: 7px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(20, 26, 42, 0.68);
+  border: 0.5px solid rgba(255, 255, 255, 0.28);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.34);
+}
+
+.clip-floating-actions button {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 0.5px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.14s ease;
+}
+
+.clip-floating-actions button:hover {
+  background: #0a84ff;
+  border-color: rgba(180, 224, 255, 0.8);
+  transform: scale(1.08);
+}
+
+/* Card Footer: Colored Type Badge + Metadata + ⌘1–⌘6 Pill */
+.clip-dock-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+}
+
+.clip-type-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-weight: 650;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.clip-type-tag.image { background: rgba(244, 63, 94, 0.22); color: #fda4af; }
+.clip-type-tag.text  { background: rgba(59, 130, 246, 0.22); color: #93c5fd; }
+.clip-type-tag.file  { background: rgba(99, 102, 241, 0.22); color: #a5b4fc; }
+.clip-type-tag.link  { background: rgba(14, 165, 233, 0.22); color: #7dd3fc; }
+.clip-type-tag.color { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; }
+
+.clip-desktop-stage:not(.is-dark) .clip-type-tag.image { background: rgba(244, 63, 94, 0.14); color: #be123c; }
+.clip-desktop-stage:not(.is-dark) .clip-type-tag.text  { background: rgba(37, 99, 235, 0.14); color: #1d4ed8; }
+.clip-desktop-stage:not(.is-dark) .clip-type-tag.file  { background: rgba(79, 70, 229, 0.14); color: #4338ca; }
+.clip-desktop-stage:not(.is-dark) .clip-type-tag.link  { background: rgba(2, 132, 199, 0.14); color: #0369a1; }
+.clip-desktop-stage:not(.is-dark) .clip-type-tag.color { background: rgba(147, 51, 234, 0.14); color: #7e22ce; }
+
+.clip-dock-size {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.68;
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-dock-kbd {
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: inherit;
+  background: rgba(20, 40, 72, 0.09);
+  border: 0.5px solid rgba(20, 40, 72, 0.14);
+  opacity: 0.85;
+}
+
+.clip-desktop-stage.is-dark .clip-dock-kbd {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.clip-dock-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 2px;
+  font-size: 11px;
+  opacity: 0.72;
+  flex-wrap: wrap;
+}
+
+.clip-dock-status .is-toast {
+  color: #38bdf8;
+  font-weight: 600;
+  opacity: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.clip-desktop-stage:not(.is-dark) .clip-dock-status .is-toast {
+  color: #0284c7;
+}
+
+/* Also upgrade Hero ClipboardDrawer inside Demo.jsx to bottom-docked Liquid Glass */
+.mac-desktop .clipboard-drawer {
+  top: auto !important;
+  bottom: 14px !important;
+  left: 14px !important;
+  right: 14px !important;
+  width: auto !important;
+  max-width: none !important;
+  transform: none !important;
+  border-radius: 20px !important;
+  backdrop-filter: blur(34px) saturate(190%) !important;
+  -webkit-backdrop-filter: blur(34px) saturate(190%) !important;
+}
+
+/* ── 5. Responsive Mobile Safety (390px zero-overflow guarantee) ──────────── */
+@media (max-width: 720px) {
+  .mac-desktop .mac-window {
+    inset: 28px 0 0 0 !important;
+    border-radius: 0 0 14px 14px;
+  }
+  .mac-stage-dock,
+  .mac-menu-bar.stage-menubar .menu-anchor,
+  .clip-peeking-dock {
+    display: none !important;
+  }
+  .clip-desktop-stage {
+    min-height: 400px;
+    border-radius: 14px;
+  }
+  .clip-dock-bar {
+    margin: 0 6px 8px;
+    padding: 9px;
+    border-radius: 15px;
+  }
+  .clip-dock-right {
+    display: none;
+  }
+  .clip-dock-search {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+  .clip-dock-card {
+    flex: 0 0 192px;
+    height: 196px;
+  }
+}
+
+/* Authentic Miniature Finder X Screenshot Previews inside Clipboard Cards (1:1 Image 2) */
+.mini-fx-shot {
+  width: 100%;
+  height: 100%;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background:
+    radial-gradient(ellipse 70% 60% at 24% 28%, rgba(68, 110, 224, 0.45), transparent 65%),
+    radial-gradient(ellipse 60% 55% at 80% 75%, rgba(140, 92, 210, 0.36), transparent 65%),
+    linear-gradient(145deg, #0b1020, #141c34);
+  color: rgba(236, 242, 255, 0.85);
+}
+.mini-fx-shot.warm {
+  background:
+    radial-gradient(ellipse 70% 60% at 75% 26%, rgba(196, 132, 108, 0.42), transparent 65%),
+    radial-gradient(ellipse 65% 55% at 22% 76%, rgba(64, 120, 216, 0.40), transparent 65%),
+    linear-gradient(145deg, #101424, #1b182c);
+}
+.mini-fx-bar {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 9px;
+}
+.mini-fx-dots {
+  display: inline-flex;
+  gap: 2.5px;
+}
+.mini-fx-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  display: block;
+}
+.mini-fx-pill {
+  height: 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.16);
+  flex: 1;
+  max-width: 52px;
+}
+.mini-fx-shell {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  gap: 4px;
+  min-height: 0;
+}
+.mini-fx-side {
+  border-radius: 4px;
+  background: rgba(14, 18, 30, 0.56);
+  border: 0.5px solid rgba(255, 255, 255, 0.12);
+  padding: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 2.5px;
+}
+.mini-fx-side i {
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.22);
+  display: block;
+}
+.mini-fx-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 3.5px;
+}
+.mini-fx-pane {
+  border-radius: 4px;
+  background: rgba(22, 28, 44, 0.62);
+  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  padding: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mini-fx-pane.active {
+  border-color: rgba(74, 164, 255, 0.92);
+  box-shadow: 0 0 8px rgba(45, 138, 255, 0.35);
+}
+.mini-fx-row {
+  height: 3.5px;
+  border-radius: 2px;
+  background: rgba(130, 194, 255, 0.36);
+  width: 82%;
+}
+.mini-fx-row.dim {
+  background: rgba(255, 255, 255, 0.14);
+  width: 66%;
+}
+.mini-fx-row.hi {
+  background: rgba(56, 152, 255, 0.72);
+  width: 94%;
+}
+.mini-clip-shot {
+  width: 100%;
+  height: 100%;
+  padding: 8px 6px 6px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 5px;
+  background:
+    radial-gradient(ellipse 75% 60% at 30% 25%, rgba(56, 148, 255, 0.42), transparent 65%),
+    linear-gradient(155deg, #090e1c, #131c34);
+}
+.mini-clip-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 4px;
+  border-radius: 6px;
+  background: rgba(24, 32, 52, 0.72);
+  border: 0.5px solid rgba(255, 255, 255, 0.22);
+}
+.mini-clip-tile {
+  height: 38px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.10);
+  border: 0.5px solid rgba(255, 255, 255, 0.14);
+}
+.mini-clip-tile.sel {
+  background: rgba(45, 138, 255, 0.36);
+  border-color: rgba(114, 186, 255, 0.92);
+}
+
+/* ── 6. Movable & Resizable Desktop Stage, Icons, Companion Window & Tiling Bridge ── */
+.mac-desktop .window-toolbar {
+  cursor: grab;
+  user-select: none;
+}
+
+.mac-desktop .window-toolbar:active {
+  cursor: grabbing;
+}
+
+.mac-desktop .window-toolbar button,
+.mac-desktop .window-toolbar input,
+.mac-desktop .window-toolbar .toolbar-group {
+  cursor: pointer;
+}
+
+/* Invisible 8px edge & corner resize handles */
+.win-resize-handle {
+  position: absolute;
+  z-index: 25;
+  touch-action: none;
+}
+.win-resize-handle.rh-e  { top: 10px; right: 0; bottom: 12px; width: 8px; cursor: ew-resize; }
+.win-resize-handle.rh-w  { top: 10px; left: 0; bottom: 12px; width: 8px; cursor: ew-resize; }
+.win-resize-handle.rh-s  { left: 12px; right: 12px; bottom: 0; height: 8px; cursor: ns-resize; }
+.win-resize-handle.rh-se { right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; }
+.win-resize-handle.rh-sw { left: 0; bottom: 0; width: 14px; height: 14px; cursor: nesw-resize; }
+
+/* Draggable macOS Desktop File Icons */
+.mac-desktop-icons {
+  position: absolute;
+  inset: 28px 0 54px 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.mac-desktop-icon {
+  position: absolute;
+  width: 82px;
+  padding: 6px 4px;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  pointer-events: auto;
+  transition: background 0.14s ease, transform 0.14s ease;
+}
+
+.mac-desktop-icon:hover {
+  background: rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.demo-dark .mac-desktop-icon:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.mac-desktop-icon.is-dragging {
+  z-index: 42;
+  cursor: grabbing;
+  transform: scale(1.06);
+  background: rgba(56, 152, 255, 0.28);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28);
+  transition: none;
+}
+
+.desk-icon-thumb {
+  width: 48px;
+  height: 54px;
+  border-radius: 9px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  box-shadow:
+    0 8px 18px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  border: 0.5px solid rgba(255, 255, 255, 0.65);
+  overflow: hidden;
+}
+
+.desk-icon-thumb.pdf {
+  background: linear-gradient(160deg, #ffffff 0%, #f2f5fb 100%);
+  color: #dc2626;
+}
+.desk-icon-thumb.pdf::after {
+  content: "PDF";
+  position: absolute;
+  bottom: 5px;
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #fff;
+  background: #e11d48;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.desk-icon-thumb.image {
+  background:
+    radial-gradient(circle at 30% 30%, #7dd3fc, transparent 58%),
+    radial-gradient(circle at 75% 72%, #c084fc, transparent 55%),
+    linear-gradient(145deg, #1d4ed8 0%, #312e81 100%);
+  color: #fff;
+  border: 2px solid rgba(255, 255, 255, 0.92);
+}
+
+.desk-icon-thumb.archive {
+  background: linear-gradient(160deg, #f8fafc 0%, #dbeafe 100%);
+  color: #2563eb;
+}
+.desk-icon-thumb.archive::after {
+  content: "ZIP";
+  position: absolute;
+  bottom: 5px;
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #fff;
+  background: #2563eb;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.mac-desktop-icon-label {
+  max-width: 78px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.22;
+  text-align: center;
+  color: #ffffff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65), 0 0 1px rgba(0, 0, 0, 0.8);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.mac-desktop:not(.demo-dark) .mac-desktop-icon-label {
+  color: #0f172a;
+  text-shadow: 0 1px 3px rgba(255, 255, 255, 0.85);
+  background: rgba(255, 255, 255, 0.42);
+}
+
+.mac-desktop-icon.is-dragging .mac-desktop-icon-label {
+  background: #0a84ff;
+  color: #fff;
+  text-shadow: none;
+}
+
+/* Second Movable & Resizable Liquid Glass Companion Window (Notes / Terminal) */
+.companion-window {
+  position: absolute;
+  z-index: 6;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: rgba(246, 250, 255, 0.62);
+  backdrop-filter: blur(36px) saturate(185%);
+  -webkit-backdrop-filter: blur(36px) saturate(185%);
+  border: 0.5px solid rgba(255, 255, 255, 0.84);
+  box-shadow:
+    0 26px 68px rgba(16, 36, 72, 0.22),
+    0 0 0 0.5px rgba(18, 40, 78, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.90);
+  color: var(--ink);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+}
+
+.demo-dark .companion-window {
+  background: rgba(18, 22, 35, 0.60);
+  border-color: rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 32px 84px rgba(0, 0, 0, 0.64),
+    0 0 0 0.5px rgba(255, 255, 255, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.companion-window.is-focused {
+  z-index: 8;
+}
+
+.companion-window.is-interacting {
+  transition: none !important;
+  user-select: none;
+}
+
+.companion-window.is-minimized {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transform: translateY(44%) scale(0.28) !important;
+}
+
+.companion-titlebar {
+  height: 38px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-bottom: 0.5px solid var(--line);
+  background: rgba(255, 255, 255, 0.28);
+  cursor: grab;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.demo-dark .companion-titlebar {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.companion-titlebar:active {
+  cursor: grabbing;
+}
+
+.companion-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.companion-switch-tabs {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.demo-dark .companion-switch-tabs {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.companion-switch-tabs button {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--sub);
+  cursor: pointer;
+}
+
+.companion-switch-tabs button.active {
+  background: rgba(255, 255, 255, 0.78);
+  color: #0f172a;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.demo-dark .companion-switch-tabs button.active {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
+.companion-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.companion-note-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.companion-note-head h4 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.companion-note-head small {
+  font-size: 10.5px;
+  color: var(--sub);
+}
+
+.companion-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.companion-check-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.36);
+  border: 0.5px solid rgba(255, 255, 255, 0.65);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.demo-dark .companion-check-item {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.10);
+}
+
+.companion-check-item.done span {
+  text-decoration: line-through;
+  opacity: 0.58;
+}
+
+.companion-check-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1.5px solid var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #fff;
+}
+
+.companion-check-item.done .companion-check-dot {
+  background: var(--accent);
+}
+
+.companion-note-area {
+  flex: 1;
+  min-height: 78px;
+  resize: none;
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  background: rgba(255, 255, 255, 0.32);
+  border: 0.5px solid var(--line);
+  color: var(--ink);
+  font-family: inherit;
+}
+
+.demo-dark .companion-note-area {
+  background: rgba(8, 12, 22, 0.36);
+}
+
+/* Terminal companion view */
+.companion-terminal {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: rgba(10, 14, 24, 0.78);
+  color: #dbeafe;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.55;
+  padding: 12px 14px;
+}
+
+.companion-term-log {
+  flex: 1;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.companion-term-line.cmd {
+  color: #7dd3fc;
+  font-weight: 600;
+}
+
+.companion-term-line.ok {
+  color: #4ade80;
+}
+
+.companion-term-line.dim {
+  color: #94a3b8;
+}
+
+.companion-term-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 10px;
+  margin-top: 8px;
+  border-top: 0.5px solid rgba(255, 255, 255, 0.14);
+}
+
+.companion-term-actions button {
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-family: inherit;
+  background: rgba(255, 255, 255, 0.10);
+  color: #e2e8f0;
+  border: 0.5px solid rgba(255, 255, 255, 0.18);
+  cursor: pointer;
+}
+
+.companion-term-actions button:hover {
+  background: rgba(59, 150, 255, 0.32);
+  border-color: rgba(125, 211, 252, 0.45);
+}
+
+/* Signature Finder X Liquid Glass Window-Tiling Capsule Divider (pure frosted pill, NO wings) */
+.fx-tiling-bridge {
+  position: absolute;
+  z-index: 22;
+  width: 24px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.fx-tiling-capsule {
+  width: 9px;
+  height: 68px;
+  border-radius: 999px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: rgba(255, 255, 255, 0.62);
+  border: 0.5px solid rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(22px) saturate(190%);
+  -webkit-backdrop-filter: blur(22px) saturate(190%);
+  box-shadow:
+    0 6px 20px rgba(15, 32, 64, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.demo-dark .fx-tiling-capsule {
+  background: rgba(235, 242, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.38);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.52),
+    inset 0 1px 0 rgba(255, 255, 255, 0.44);
+}
+
+.fx-tiling-capsule i {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: rgba(15, 23, 42, 0.45);
+  display: block;
+}
+
+.demo-dark .fx-tiling-capsule i {
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.fx-tiling-bridge:hover .fx-tiling-capsule {
+  transform: scale(1.12);
+  background: rgba(255, 255, 255, 0.84);
+  box-shadow:
+    0 8px 26px rgba(10, 132, 255, 0.32),
+    0 0 0 1px rgba(56, 152, 255, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+.demo-dark .fx-tiling-bridge:hover .fx-tiling-capsule {
+  background: rgba(59, 150, 255, 0.42);
+  border-color: rgba(160, 214, 255, 0.75);
+}
+
+.fx-tiling-bridge.is-dragging .fx-tiling-capsule {
+  transform: scale(1.16);
+  background: rgba(10, 132, 255, 0.88);
+  border-color: rgba(196, 232, 255, 0.95);
+  box-shadow:
+    0 10px 28px rgba(10, 132, 255, 0.48),
+    0 0 0 2px rgba(96, 178, 255, 0.38);
+}
+
+.fx-tiling-bridge.is-dragging .fx-tiling-capsule i {
+  background: #ffffff;
+}
+
+.fx-tiling-pill {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, calc(-50% - 52px));
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  color: #ffffff;
+  background: rgba(15, 23, 42, 0.78);
+  border: 0.5px solid rgba(255, 255, 255, 0.32);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.34);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.fx-tiling-bridge:hover .fx-tiling-pill,
+.fx-tiling-bridge.is-dragging .fx-tiling-pill {
+  opacity: 1;
+}
+
+.fx-tiling-bridge.is-snapped .fx-tiling-pill {
+  background: rgba(10, 132, 255, 0.92);
+  border-color: rgba(196, 232, 255, 0.75);
+}
+
+/* Enhanced Dock running indicator & hover magnification */
+.stage-dock-btn.is-running::after {
+  content: "";
+  position: absolute;
+  bottom: -4px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.90);
+}
+
+.mac-desktop:not(.demo-dark) .stage-dock-btn.is-running::after {
+  background: rgba(15, 23, 42, 0.72);
+}
+
+.stage-dock-btn:hover {
+  transform: translateY(-5px) scale(1.18);
+}
+
+@media (max-width: 1023px) {
+  .mac-desktop {
+    min-height: clamp(540px, calc(100vh - 260px), 700px);
+  }
+  .mac-desktop .mac-window {
+    inset: 28px 0 0 0 !important;
+    left: 0 !important;
+    top: 28px !important;
+    width: auto !important;
+    height: auto !important;
+    border-radius: 0 0 14px 14px;
+  }
+  .mac-desktop-icons,
+  .companion-window,
+  .fx-tiling-bridge,
+  .win-resize-handle,
+  .menubar-tile-btn {
+    display: none !important;
+  }
+}

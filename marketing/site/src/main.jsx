@@ -22,6 +22,7 @@ import { recordVisit } from './visit.js'
 import './glass-utilities.css'
 import './style.css'
 import './native-glass.css'
+import './macStage.css'
 
 const repo = 'https://github.com/yhy0/FinderX'
 const release = repo + '/releases/latest'
@@ -325,7 +326,7 @@ function App() {
         <SpotlightChapter language={language} theme={theme} onOpenInHero={openInHero} />
 
         {/* Chapter 4: 100vh Clipboard History — Rich Cards & OCR Search */}
-        <ClipboardChapter language={language} theme={theme} onOpenInHero={openInHero} />
+        <ClipboardChapter language={language} theme={theme} setTheme={setTheme} onOpenInHero={openInHero} />
 
         {/* Chapter 5: 100vh Monolithic System Telemetry, Agent Hub & Spatial Dock */}
         <DesktopChapter language={language} theme={theme} onOpenInHero={openInHero} />
