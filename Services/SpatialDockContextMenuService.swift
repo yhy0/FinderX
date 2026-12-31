@@ -89,6 +89,18 @@ struct SpatialDockAppAction: Sendable, Equatable {
     let menuTitle: String
     let itemTitle: String
     let priority: Int
+    // An exact native row reference, never a title-only lookup. The object is
+    // accessed only on the bounded AX worker, not while rendering the menu.
+    final class Reference: @unchecked Sendable {
+        let handle: AXUIElement
+        init(_ handle: AXUIElement) { self.handle = handle }
+    }
+    var reference: Reference? = nil
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.title == rhs.title && lhs.menuTitle == rhs.menuTitle &&
+            lhs.itemTitle == rhs.itemTitle && lhs.priority == rhs.priority
+    }
 }
 
 /// Pre-fetched context menu data for an application icon so the menu pops up
@@ -162,22 +174,34 @@ enum SpatialDockQuickActions {
     private static let priorityRules: [(priority: Int, titles: Set<String>)] = [
         (0, [
             "新建窗口", "新建访达窗口", "新建浏览器窗口", "新建终端窗口", "新窗口",
+            "打开新的窗口", "open new window",
             "new window", "new finder window", "new browser window", "new terminal window"
         ]),
         (1, [
             "新建无痕式窗口", "新建无痕窗口", "新建私人窗口", "新建隐私窗口", "新建私密窗口",
-            "new incognito window", "new private window", "new inprivate window"
+            "打开新的无痕式窗口", "打开新的隔离窗口", "new incognito window", "new private window", "new inprivate window"
         ]),
         (2, [
-            "新建标签页", "新建标签", "新标签页", "new tab"
+            "新建标签页", "新建标签", "新标签页", "new tab", "new terminal tab", "新建终端标签页"
         ]),
         (3, [
-            "新建文稿", "新建备忘录", "new document", "new note"
-        ])
+            "新建文稿", "新建备忘录", "新建文本文件", "新建文件", "new document", "new note", "new text file", "new file"
+        ]),
+        (4, ["新聊天", "新建聊天", "发起会话", "新建会话", "new chat", "new session"]),
+        (5, ["新建终端", "new terminal", "new agent", "new browser", "new side chat", "new temporary chat", "新建临时聊天"])
     ]
 
     static func normalizedTitle(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // AX titles occasionally keep the mnemonic marker ("New &&Window", "新建窗口(&W)").
+        s = s.replacingOccurrences(of: "&&", with: "")
+        s = s.replacingOccurrences(of: "&", with: "")
+        if s.hasSuffix(")"), let open = s.lastIndex(of: "(") {
+            let inner = s[s.index(after: open)..<s.index(before: s.endIndex)]
+            if inner.count == 1, inner.first?.isLetter == true {
+                s = String(s[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
         while s.hasSuffix("…") || s.hasSuffix(".") {
             s.removeLast()
         }
@@ -197,7 +221,11 @@ enum SpatialDockQuickActions {
     /// selected context menu action. An ellipsis may open a chooser instead.
     static func isEligibleNewWindowAction(title: String, role: String?, enabled: Bool?, actionNames: [String]) -> Bool {
         let key = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return priorityRules.first(where: { $0.priority == 0 })?.titles.contains(key) == true &&
+        // This automatic migration policy is intentionally separate from the
+        // expanded explicit right-click action catalog.
+        let automaticTitles: Set<String> = ["新建窗口", "新建访达窗口", "新建浏览器窗口", "新建终端窗口", "新窗口",
+            "new window", "new finder window", "new browser window", "new terminal window"]
+        return automaticTitles.contains(key) &&
             role == kAXMenuItemRole && enabled == true && actionNames.contains(kAXPressAction)
     }
 
@@ -264,70 +292,229 @@ enum SpatialDockQuickActions {
         return false
     }
 
-    /// Discovers up to 3 high-signal standard actions (e.g. New Window, New Tab)
-    /// from the target app's AX menu bar with a strict time budget.
-    static func discover(pid: pid_t, limit: Int = 3) -> [SpatialDockAppAction] {
+    // Cmd-N/Cmd-T are app-defined commands, not synthetic keyboard events.
+    // Require a real enabled AX leaf. For additional localized creation
+    // labels accept plain Cmd-N from a verified File menu with its actual title;
+    // never label an arbitrary Cmd-N as "New Window" or use it for migration.
+    private static let fileMenuTitles: Set<String> = ["file", "文件", "檔案", "ファイル", "datei", "fichier", "archivo", "arquivo", "файл", "파일", "bestand", "dosya", "pliki", "plik"]
+    private static let creationMenuTitles = fileMenuTitles.union(["shell", "终端", "terminal", "ターミナル", "shell 命令"])
+    static func explicitPriority(title: String, menuTitle: String, command: String?, modifiers: Int?) -> Int? {
+        if let rank = priority(for: title) { return rank }
+        let key = normalizedTitle(title)
+        let newPrefixes = ["new ", "新", "neu", "nouve", "nuev", "nov", "nuov", "nieuw", "нов", "새 ", "新規", "新しい"]
+        if fileMenuTitles.contains(normalizedTitle(menuTitle)) &&
+            newPrefixes.contains(where: { key.hasPrefix($0) }) &&
+            command?.lowercased() == "n" && modifiers == 0 { return 6 }
+        return nil
+    }
+
+    static func isCreationCommandContext(menuTitle: String, isApplicationMenu: Bool, command: String?) -> Bool {
+        creationMenuTitles.contains(normalizedTitle(menuTitle)) || isApplicationMenu ||
+            command.map { ["n", "t"].contains($0.lowercased()) } == true
+    }
+
+    static let newWindowFallbackMenuTitle = "__new_window_fallback__"
+
+    static func isNewWindowFallback(_ action: SpatialDockAppAction) -> Bool {
+        action.menuTitle == newWindowFallbackMenuTitle
+    }
+
+    static func isNewWindowAction(_ action: SpatialDockAppAction) -> Bool {
+        action.priority == 0 || priority(for: action.itemTitle) == 0 || isNewWindowFallback(action)
+    }
+
+    static func rankedUnique(_ actions: [SpatialDockAppAction], limit: Int) -> [SpatialDockAppAction] {
+        // Do not drop distinct actions just because their priority matches.
+        // Ambiguous same-title rows are withheld rather than guessing a target,
+        // except a duplicated New Window command: dropping both hides the one
+        // action the native Dock menu exposes. Prefer the File-menu copy.
+        let byTitle = Dictionary(grouping: actions) { normalizedTitle($0.title) }
+        var chosenDuplicate: [String: SpatialDockAppAction] = [:]
+        for (key, group) in byTitle where group.count > 1 && group.allSatisfy({ $0.priority == 0 }) {
+            let preferred = group.first(where: { fileMenuTitles.contains(normalizedTitle($0.menuTitle)) }) ?? group[0]
+            chosenDuplicate[key] = preferred
+        }
+        var emittedDuplicate = Set<String>()
+        return actions.enumerated().filter { _, action in
+            let key = normalizedTitle(action.title)
+            let count = byTitle[key]?.count ?? 0
+            if count == 1 { return true }
+            guard let preferred = chosenDuplicate[key], !emittedDuplicate.contains(key) else { return false }
+            if preferred.menuTitle == action.menuTitle && preferred.itemTitle == action.itemTitle && preferred.title == action.title {
+                emittedDuplicate.insert(key)
+                return true
+            }
+            return false
+        }
+            .sorted {
+                if $0.element.priority != $1.element.priority { return $0.element.priority < $1.element.priority }
+                return $0.offset < $1.offset
+            }.prefix(max(0, limit)).map(\.element)
+    }
+
+    private struct AXReader {
+        let deadline: TimeInterval
+        func prepare(_ element: AXUIElement, timeout: TimeInterval = 0.08) -> Bool {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            return remaining > 0 && AXUIElementSetMessagingTimeout(element, Float(min(timeout, remaining))) == .success
+        }
+        func read<T>(_ element: AXUIElement, _ key: String, timeout: TimeInterval = 0.08) -> T? {
+            guard prepare(element, timeout: timeout) else { return nil }
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
+            return value as? T
+        }
+        func canPress(_ item: AXUIElement, pid: pid_t, title: String) -> Bool {
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(item, &owner) == .success, owner == pid,
+                  let actual: String = read(item, kAXTitleAttribute),
+                  actual.trimmingCharacters(in: .whitespacesAndNewlines) == title,
+                  let role: String = read(item, kAXRoleAttribute), role == kAXMenuItemRole,
+                  let enabled: NSNumber = read(item, kAXEnabledAttribute), enabled.boolValue,
+                  prepare(item) else { return false }
+            var actions: CFArray?
+            guard AXUIElementCopyActionNames(item, &actions) == .success,
+                  (actions as? [String])?.contains(kAXPressAction) == true else { return false }
+            // A submenu parent does not represent a directly executable command.
+            guard prepare(item) else { return false }
+            var count: CFIndex = 0
+            let status = AXUIElementGetAttributeValueCount(item, kAXChildrenAttribute as CFString, &count)
+            return (status == .success && count == 0) || status == .noValue || status == .attributeUnsupported
+        }
+        func canPressAllowingSubmenu(_ item: AXUIElement, pid: pid_t, title: String) -> Bool {
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(item, &owner) == .success, owner == pid,
+                  let actual: String = read(item, kAXTitleAttribute),
+                  actual.trimmingCharacters(in: .whitespacesAndNewlines) == title,
+                  let role: String = read(item, kAXRoleAttribute), role == kAXMenuItemRole,
+                  let enabled: NSNumber = read(item, kAXEnabledAttribute), enabled.boolValue,
+                  prepare(item) else { return false }
+            var actions: CFArray?
+            guard AXUIElementCopyActionNames(item, &actions) == .success,
+                  (actions as? [String])?.contains(kAXPressAction) == true else { return false }
+            return true
+        }
+    }
+
+    /// VS Code style launchers accept --new-window and open a window in the
+    /// already running app. Used only when the menu bar has no New Window row,
+    /// which is the Electron dock-menu case (for example Grok Build / Cursor).
+    static func vscodeNewWindowCLI(for bundleURL: URL?) -> URL? {
+        guard let bundleURL else { return nil }
+        let bin = bundleURL.appendingPathComponent("Contents/Resources/app/bin", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(at: bin, includingPropertiesForKeys: nil) else { return nil }
+        let candidates = items.filter { url in
+            let name = url.lastPathComponent.lowercased()
+            guard !name.hasSuffix("-tunnel"), !name.contains("shim"), !name.hasPrefix(".") else { return false }
+            return FileManager.default.isExecutableFile(atPath: url.path)
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return candidates.first
+    }
+
+    static func launchNewWindowViaCLI(pid: pid_t) -> Bool {
+        guard pid != getpid(),
+              let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated,
+              let cli = vscodeNewWindowCLI(for: running.bundleURL) else { return false }
+        let process = Process()
+        process.executableURL = cli
+        process.arguments = ["--new-window"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Discover app-provided menu-bar commands without opening menus, activating
+    /// the app, reading its windows, or using app-specific bundle lists. Dock-only
+    /// custom items are a separate native menu surface, not an AX menu-bar item.
+    static func discover(pid: pid_t, limit: Int = .max) -> [SpatialDockAppAction] {
         if pid == getpid() {
             return [
                 SpatialDockAppAction(title: L("新建窗口", "New Window"), menuTitle: "__self__", itemTitle: "newWindow", priority: 0),
                 SpatialDockAppAction(title: L("新建标签页", "New Tab"), menuTitle: "__self__", itemTitle: "newTab", priority: 2)
             ]
         }
-        guard AXIsProcessTrusted() else { return [] }
+        guard AXIsProcessTrusted(), limit > 0,
+              let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated,
+              let identity = SpatialDockProcessIdentity.read(running) else { return [] }
+        let reader = AXReader(deadline: ProcessInfo.processInfo.systemUptime + 0.48)
         let app = DockWindowActionExecutor.makeAXApp(pid)
-        AXUIElementSetMessagingTimeout(app, 0.08)
-        var barRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &barRef) == .success,
-              let bar = barRef, CFGetTypeID(bar) == AXUIElementGetTypeID() else {
-            return []
-        }
-        let menuBar = unsafeDowncast(bar, to: AXUIElement.self)
-        AXUIElementSetMessagingTimeout(menuBar, 0.08)
-        var childrenRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-              let topItems = childrenRef as? [AXUIElement], topItems.count > 2 else {
-            return []
-        }
+        var bar: AXUIElement? = reader.read(app, kAXMenuBarAttribute, timeout: 0.16)
+        if bar == nil { bar = reader.read(app, kAXMenuBarAttribute, timeout: 0.12) }
+        guard let bar, let top: [AXUIElement] = reader.read(bar, kAXChildrenAttribute, timeout: 0.12), top.count > 2 else { return [] }
 
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.14
-        var bestByPriority: [Int: SpatialDockAppAction] = [:]
-
-        // Skip Apple menu (0) and App menu (1); inspect File / Shell / first few top menus.
-        for menuBarItem in topItems.dropFirst(2).prefix(3) {
-            if ProcessInfo.processInfo.systemUptime >= deadline { break }
-            AXUIElementSetMessagingTimeout(menuBarItem, 0.06)
-            let menuTitle = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: menuBarItem) ?? ""
-            var subChildrenRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(menuBarItem, kAXChildrenAttribute as CFString, &subChildrenRef) == .success,
-                  let submenus = subChildrenRef as? [AXUIElement], let menu = submenus.first else { continue }
-            AXUIElementSetMessagingTimeout(menu, 0.06)
-            var itemsRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute as CFString, &itemsRef) == .success,
-                  let items = itemsRef as? [AXUIElement] else { continue }
-
-            for item in items.prefix(24) {
-                if ProcessInfo.processInfo.systemUptime >= deadline { break }
-                AXUIElementSetMessagingTimeout(item, 0.05)
-                guard let rawTitle = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: item),
-                      let rank = priority(for: rawTitle),
-                      bestByPriority[rank] == nil else { continue }
-                var enabledRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(item, kAXEnabledAttribute as CFString, &enabledRef) == .success,
-                   let enabled = enabledRef as? NSNumber, !enabled.boolValue {
-                    continue
+        var result: [SpatialDockAppAction] = []
+        // File/Shell and neighboring menus first, then remaining direct menus.
+        // Also inspect one submenu level so a nested New Window is not missed,
+        // but never descend into recent documents, history or window lists.
+        let appMenus = Array(top.dropFirst(2).prefix(16)) + Array(top.dropFirst().prefix(1))
+        let recentTitles: Set<String> = ["open recent", "打开最近使用的", "打开最近的文件", "最近打开", "recent", "history", "历史记录", "历史"]
+        func consider(_ item: AXUIElement, menuTitle: String, menuBarItem: AXUIElement, allowSubmenuParent: Bool) {
+            guard ProcessInfo.processInfo.systemUptime < reader.deadline else { return }
+            guard let raw: String = reader.read(item, kAXTitleAttribute), !raw.isEmpty else { return }
+            var rank = priority(for: raw)
+            if rank == nil, fileMenuTitles.contains(normalizedTitle(menuTitle)) {
+                let key: String? = reader.read(item, kAXMenuItemCmdCharAttribute)
+                if key?.lowercased() == "n" {
+                    let mods: NSNumber? = reader.read(item, kAXMenuItemCmdModifiersAttribute)
+                    rank = explicitPriority(title: raw, menuTitle: menuTitle, command: key, modifiers: mods?.intValue)
                 }
-                let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                bestByPriority[rank] = SpatialDockAppAction(
-                    title: trimmed,
-                    menuTitle: menuTitle,
-                    itemTitle: trimmed,
-                    priority: rank
-                )
             }
-            if bestByPriority.count >= limit { break }
+            guard let rank else { return }
+            let isAppMenu = CFEqual(menuBarItem, top[1])
+            if !isCreationCommandContext(menuTitle: menuTitle, isApplicationMenu: isAppMenu, command: nil) {
+                let key: String? = reader.read(item, kAXMenuItemCmdCharAttribute)
+                guard isCreationCommandContext(menuTitle: menuTitle, isApplicationMenu: isAppMenu, command: key) else { return }
+            }
+            let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if reader.canPress(item, pid: pid, title: title) {
+                result.append(.init(title: title, menuTitle: menuTitle, itemTitle: title, priority: rank,
+                                    reference: .init(item)))
+                return
+            }
+            // A New Window row that owns a profile submenu is still the command
+            // when it exposes AXPress. Do not offer ordinary submenu parents.
+            guard allowSubmenuParent, rank == 0, reader.canPressAllowingSubmenu(item, pid: pid, title: title) else { return }
+            result.append(.init(title: title, menuTitle: menuTitle, itemTitle: title, priority: rank,
+                                reference: .init(item)))
         }
-
-        return bestByPriority.values.sorted { $0.priority < $1.priority }.prefix(limit).map { $0 }
+        for menuBarItem in appMenus {
+            guard ProcessInfo.processInfo.systemUptime < reader.deadline else { break }
+            let menuTitle: String = reader.read(menuBarItem, kAXTitleAttribute) ?? ""
+            guard let menus: [AXUIElement] = reader.read(menuBarItem, kAXChildrenAttribute), let menu = menus.first,
+                  let menuItems: [AXUIElement] = reader.read(menu, kAXChildrenAttribute) else { continue }
+            for item in menuItems.prefix(80) {
+                guard ProcessInfo.processInfo.systemUptime < reader.deadline else { break }
+                consider(item, menuTitle: menuTitle, menuBarItem: menuBarItem, allowSubmenuParent: true)
+                guard let raw: String = reader.read(item, kAXTitleAttribute) else { continue }
+                if recentTitles.contains(normalizedTitle(raw)) { continue }
+                guard let children: [AXUIElement] = reader.read(item, kAXChildrenAttribute),
+                      let submenu = children.first,
+                      (reader.read(submenu, kAXRoleAttribute) as String?) == kAXMenuRole,
+                      let subItems: [AXUIElement] = reader.read(submenu, kAXChildrenAttribute) else { continue }
+                for sub in subItems.prefix(40) {
+                    consider(sub, menuTitle: menuTitle, menuBarItem: menuBarItem, allowSubmenuParent: false)
+                }
+            }
+        }
+        guard !running.isTerminated, SpatialDockProcessIdentity.read(running) == identity else { return [] }
+        var ranked = rankedUnique(result, limit: limit)
+        if !ranked.contains(where: { $0.priority == 0 }),
+           vscodeNewWindowCLI(for: running.bundleURL) != nil {
+            let fallback = SpatialDockAppAction(
+                title: L("新建窗口", "New Window"),
+                menuTitle: newWindowFallbackMenuTitle,
+                itemTitle: newWindowFallbackMenuTitle,
+                priority: 0
+            )
+            ranked.insert(fallback, at: 0)
+            if ranked.count > limit { ranked = Array(ranked.prefix(limit)) }
+        }
+        return ranked
     }
 
     static func perform(_ action: SpatialDockAppAction, pid: pid_t, expectedIdentity: SpatialDockProcessIdentity) {
@@ -335,51 +522,148 @@ enum SpatialDockQuickActions {
             DispatchQueue.main.async {
                 NSApp.activate(ignoringOtherApps: true)
                 switch action.itemTitle {
-                case "newWindow":
-                    AppDelegate.shared?.openNewWindowFromDock()
-                case "newTab":
-                    AppDelegate.shared?.openNewTabFromDock()
-                default:
-                    break
+                case "newWindow": AppDelegate.shared?.openNewWindowFromDock()
+                case "newTab": AppDelegate.shared?.openNewTabFromDock()
+                default: break
                 }
             }
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            guard AXIsProcessTrusted(),
-                  let running = NSRunningApplication(processIdentifier: pid),
-                  !running.isTerminated,
-                  SpatialDockProcessIdentity.read(running) == expectedIdentity else { return }
-            let app = DockWindowActionExecutor.makeAXApp(pid)
-            AXUIElementSetMessagingTimeout(app, 0.15)
-            var barRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &barRef) == .success,
-                  let bar = barRef, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return }
-            let menuBar = unsafeDowncast(bar, to: AXUIElement.self)
-            var childrenRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-                  let topItems = childrenRef as? [AXUIElement], topItems.count > 2 else { return }
-
-            let targetNormalized = normalizedTitle(action.itemTitle)
-            for menuBarItem in topItems.dropFirst(2).prefix(4) {
-                let menuTitle = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: menuBarItem) ?? ""
-                if !action.menuTitle.isEmpty && !menuTitle.isEmpty && menuTitle != action.menuTitle { continue }
-                var subRef: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(menuBarItem, kAXChildrenAttribute as CFString, &subRef) == .success,
-                      let submenus = subRef as? [AXUIElement], let menu = submenus.first else { continue }
-                var itemsRef: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute as CFString, &itemsRef) == .success,
-                      let items = itemsRef as? [AXUIElement] else { continue }
-                for item in items.prefix(28) {
-                    guard let title = DockWindowActionExecutor.copyString(kAXTitleAttribute, from: item),
-                          normalizedTitle(title) == targetNormalized else { continue }
-                    _ = running.activate(options: [])
-                    _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
-                    return
-                }
+            if !performNative(action, pid: pid, expectedIdentity: expectedIdentity) {
+                DispatchQueue.main.async { NSSound.beep() }
             }
         }
     }
+
+    /// Re-find the live menu item by menu-bar path and title. Cached handles
+    /// captured when the menu opened are often stale for Electron apps.
+    private static func resolveMenuItem(_ action: SpatialDockAppAction, pid: pid_t, reader: AXReader) -> AXUIElement? {
+        guard pid != getpid() else { return nil }
+        let app = DockWindowActionExecutor.makeAXApp(pid)
+        guard let bar: AXUIElement = reader.read(app, kAXMenuBarAttribute, timeout: 0.12),
+              let top: [AXUIElement] = reader.read(bar, kAXChildrenAttribute, timeout: 0.12), top.count > 1 else { return nil }
+        let wantedTitle = normalizedTitle(action.itemTitle)
+        let wantedMenu = normalizedTitle(action.menuTitle)
+        let appMenus = Array(top.dropFirst().prefix(18))
+        var fallback: AXUIElement?
+        func match(_ item: AXUIElement, menuTitle: String) -> Bool {
+            guard let raw: String = reader.read(item, kAXTitleAttribute),
+                  normalizedTitle(raw) == wantedTitle else { return false }
+            let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pressable = reader.canPress(item, pid: pid, title: title)
+                || (priority(for: raw) == 0 && reader.canPressAllowingSubmenu(item, pid: pid, title: title))
+            guard pressable else { return false }
+            if wantedMenu.isEmpty || normalizedTitle(menuTitle) == wantedMenu || isNewWindowFallback(action) {
+                return true
+            }
+            if fallback == nil { fallback = item }
+            return false
+        }
+        for menuBarItem in appMenus {
+            guard ProcessInfo.processInfo.systemUptime < reader.deadline else { break }
+            let menuTitle: String = reader.read(menuBarItem, kAXTitleAttribute) ?? ""
+            guard let menus: [AXUIElement] = reader.read(menuBarItem, kAXChildrenAttribute), let menu = menus.first,
+                  let menuItems: [AXUIElement] = reader.read(menu, kAXChildrenAttribute) else { continue }
+            for item in menuItems.prefix(80) {
+                if match(item, menuTitle: menuTitle) { return item }
+                guard let children: [AXUIElement] = reader.read(item, kAXChildrenAttribute),
+                      let submenu = children.first,
+                      (reader.read(submenu, kAXRoleAttribute) as String?) == kAXMenuRole,
+                      let subItems: [AXUIElement] = reader.read(submenu, kAXChildrenAttribute) else { continue }
+                for sub in subItems.prefix(40) where match(sub, menuTitle: menuTitle) {
+                    return sub
+                }
+            }
+        }
+        return fallback
+    }
+
+    private static func activateTarget(_ running: NSRunningApplication) -> Bool {
+        if running.isActive { return true }
+        _ = running.activate(options: [])
+        let end = ProcessInfo.processInfo.systemUptime + 0.45
+        while !running.isActive && !running.isTerminated && ProcessInfo.processInfo.systemUptime < end {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return running.isActive
+    }
+
+    private static func press(_ item: AXUIElement, reader: AXReader) -> Bool {
+        guard reader.prepare(item) else { return false }
+        return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+    }
+
+    /// Synchronous worker entry for exactly one explicit action.
+    /// Activate the target, re-resolve the menu item, and only then press.
+    /// A cached handle is used only when re-resolution fails and the app was already active.
+    static func performNative(_ action: SpatialDockAppAction, pid: pid_t,
+                              expectedIdentity: SpatialDockProcessIdentity) -> Bool {
+        let reader = AXReader(deadline: ProcessInfo.processInfo.systemUptime + 1.2)
+        guard pid != getpid(), AXIsProcessTrusted(),
+              let running = NSRunningApplication(processIdentifier: pid),
+              !running.isTerminated,
+              SpatialDockProcessIdentity.read(running) == expectedIdentity else { return false }
+        let fallback = isNewWindowFallback(action)
+        guard action.reference != nil || fallback else { return false }
+
+        let wasActive = running.isActive
+        _ = activateTarget(running)
+        guard !running.isTerminated, SpatialDockProcessIdentity.read(running) == expectedIdentity else { return false }
+
+        if !fallback, let fresh = resolveMenuItem(action, pid: pid, reader: reader), press(fresh, reader: reader) {
+            return true
+        }
+        if fallback, let fresh = resolveNewWindowItem(pid: pid, reader: reader), press(fresh, reader: reader) {
+            return true
+        }
+        if let cached = action.reference?.handle,
+           wasActive,
+           reader.canPress(cached, pid: pid, title: action.itemTitle)
+            || (isNewWindowAction(action) && reader.canPressAllowingSubmenu(cached, pid: pid, title: action.itemTitle)),
+           press(cached, reader: reader) {
+            return true
+        }
+        if isNewWindowAction(action) {
+            if let fresh = resolveNewWindowItem(pid: pid, reader: reader), press(fresh, reader: reader) {
+                return true
+            }
+            return launchNewWindowViaCLI(pid: pid)
+        }
+        return false
+    }
+
+    private static func resolveNewWindowItem(pid: pid_t, reader: AXReader) -> AXUIElement? {
+        guard pid != getpid() else { return nil }
+        let app = DockWindowActionExecutor.makeAXApp(pid)
+        guard let bar: AXUIElement = reader.read(app, kAXMenuBarAttribute, timeout: 0.12),
+              let top: [AXUIElement] = reader.read(bar, kAXChildrenAttribute, timeout: 0.12), top.count > 1 else { return nil }
+        for menuBarItem in Array(top.dropFirst().prefix(18)) {
+            guard ProcessInfo.processInfo.systemUptime < reader.deadline else { break }
+            guard let menus: [AXUIElement] = reader.read(menuBarItem, kAXChildrenAttribute), let menu = menus.first,
+                  let menuItems: [AXUIElement] = reader.read(menu, kAXChildrenAttribute) else { continue }
+            var stack = Array(menuItems.prefix(80))
+            var index = 0
+            while index < stack.count {
+                let item = stack[index]
+                index += 1
+                if let raw: String = reader.read(item, kAXTitleAttribute), priority(for: raw) == 0 {
+                    let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if reader.canPress(item, pid: pid, title: title) || reader.canPressAllowingSubmenu(item, pid: pid, title: title) {
+                        return item
+                    }
+                }
+                if let children: [AXUIElement] = reader.read(item, kAXChildrenAttribute),
+                   let submenu = children.first,
+                   (reader.read(submenu, kAXRoleAttribute) as String?) == kAXMenuRole,
+                   let subItems: [AXUIElement] = reader.read(submenu, kAXChildrenAttribute) {
+                    stack.append(contentsOf: subItems.prefix(40))
+                }
+            }
+        }
+        return nil
+    }
+
 }
 
 enum SpatialDockNativeActions {

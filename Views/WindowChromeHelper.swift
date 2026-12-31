@@ -254,12 +254,14 @@ enum WindowChromeHelper {
             case .size: symbol = "internaldrive"
             case .kind: symbol = "doc.on.doc"
             }
-            let subtitle = selected ? (isAscending ? L("升序", "Asc") : L("降序", "Desc")) : nil
+            let subtitle = selected ? (isAscending ? L("当前升序", "Now ascending") : L("当前降序", "Now descending")) : nil
+            let resultAscending = selected ? !isAscending : (col != .dateModified && col != .size)
             items.append(.action(
                 title: col.title,
                 subtitle: subtitle,
                 symbol: symbol,
-                isSelected: selected
+                isSelected: selected,
+                trailingHint: resultAscending ? L("→ 升序", "→ Asc") : L("→ 降序", "→ Desc")
             ) {
                 let defaultAsc = (col != .dateModified && col != .size)
                 let asc = (activePane.sortColumn == col) ? !activePane.sortAscending : defaultAsc
@@ -277,7 +279,7 @@ enum WindowChromeHelper {
         })
 
         let anchor = toolbarAnchorScreenRect(from: sender, in: window)
-        GlassMorphMenu.present(items: items, anchorScreenRect: anchor, preferredWidth: 204, alignment: .trailing)
+        GlassMorphMenu.present(items: items, anchorScreenRect: anchor, preferredWidth: 228, alignment: .trailing)
     }
 
     static func makeInspectorItem(id: NSToolbarItem.Identifier, inspector: WorkspaceInspector) -> NSToolbarItem {

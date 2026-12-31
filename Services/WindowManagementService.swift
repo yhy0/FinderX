@@ -475,6 +475,10 @@ final class WindowManagementService {
     }
 
     nonisolated private static func setAXWindowFrame(_ axWindow: AXUIElement, cocoaFrame: NSRect, primaryScreenTopY: CGFloat) -> Bool {
+        // In-process AX writes run synchronously on the calling thread and trap off
+        // the main thread on macOS 27. Own windows use `applyActionToNSWindow`.
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(axWindow, &owner) != .success || owner != getpid() else { return false }
         let axX = cocoaFrame.origin.x
         let axY = primaryScreenTopY - cocoaFrame.maxY
         var point = CGPoint(x: round(axX), y: round(axY))

@@ -25,10 +25,12 @@ enum FinderMenuTarget {
         """)
 
     /// 供独立后台 EventTap 线程调用的极轻命中判定：非 Finder 目标在首步 AX 命中即立即返回 nil。
-    nonisolated static func read(at point: CGPoint, canReadFinderWindow: Bool) -> Context? {
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
-              let hit, processID(hit).flatMap({ NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }) == bundleID
+    nonisolated static func read(at point: CGPoint, canReadFinderWindow: Bool, lookup: WindowLookup? = nil) -> Context? {
+        let lookup = lookup ?? .live
+        guard lookup.owner(at: point) != ProcessInfo.processInfo.processIdentifier else { return nil }
+        guard let hit = lookup.hitTest(point),
+              processID(hit) != ProcessInfo.processInfo.processIdentifier,
+              processID(hit).flatMap({ NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }) == bundleID
         else { return nil }
 
         var element: AXUIElement? = hit
@@ -99,10 +101,156 @@ enum FinderMenuTarget {
         return isTrash(url) ? nil : url
     }
 
-    nonisolated static func process(at point: CGPoint) -> pid_t? {
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success, let hit else { return nil }
+    nonisolated static func process(at point: CGPoint, lookup: WindowLookup? = nil) -> pid_t? {
+        let lookup = lookup ?? .live
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        // Preserve the caller's behavior for a right-click inside Finder X while
+        // its context menu is open, without sending an AX request to ourselves.
+        if lookup.owner(at: point) == ownPID { return ownPID }
+        guard let hit = lookup.hitTest(point) else { return nil }
         return processID(hit)
+    }
+
+    /// Injectable WindowServer and AX operations, used by the background event tap and regression tests.
+    struct WindowLookup {
+        var windows: () -> [[String: Any]]
+        var passThroughWindows: () -> Set<Int>
+        var dockPIDs: Set<pid_t>?
+        var hitTest: (CGPoint) -> AXUIElement?
+
+        static var live: WindowLookup {
+            WindowLookup(
+                windows: {
+                    CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+                },
+                passThroughWindows: { FinderMenuTarget.currentPassThroughWindows() },
+                dockPIDs: nil,
+                hitTest: { point in
+                    var hit: AXUIElement?
+                    guard AXUIElementCopyElementAtPosition(FinderMenuTarget.system, Float(point.x), Float(point.y), &hit) == .success else {
+                        return nil
+                    }
+                    return hit
+                }
+            )
+        }
+
+        func owner(at point: CGPoint) -> pid_t? {
+            FinderMenuTarget.topmostWindowOwner(
+                at: point,
+                windows: windows(),
+                passThroughWindows: passThroughWindows,
+                dockPIDs: dockPIDs
+            )
+        }
+    }
+
+    /// Both CGEvent.location and kCGWindowBounds use global Quartz coordinates,
+    /// whose origin is the upper-left corner of the primary display.
+    /// WindowServer returns on-screen windows in front-to-back order.
+    nonisolated static func topmostWindowOwner(
+        at point: CGPoint,
+        windows: [[String: Any]],
+        passThroughWindows: () -> Set<Int> = { [] },
+        dockPIDs: Set<pid_t>? = nil
+    ) -> pid_t? {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
+        let cursorLayer = Int(CGWindowLevelForKey(.cursorWindow))
+        var ignored: Set<Int>?
+        var dockCache: [pid_t: Bool] = [:]
+
+        for info in windows {
+            guard let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  owner > 0 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard alpha > 0.01 else { continue }
+            if let onscreen = info[kCGWindowIsOnscreen as String] as? NSNumber, !onscreen.boolValue {
+                continue
+            }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  !bounds.isEmpty, bounds.contains(point) else { continue }
+
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer == cursorLayer { continue }
+
+            // macOS Dock maintains a transparent, screen-sized window above normal windows.
+            if layer == dockLayer {
+                let isDock: Bool
+                if let cached = dockCache[owner] {
+                    isDock = cached
+                } else if let dockPIDs {
+                    isDock = dockPIDs.contains(owner)
+                } else {
+                    isDock = NSRunningApplication(processIdentifier: owner)?.bundleIdentifier == "com.apple.dock"
+                }
+                dockCache[owner] = isDock
+                if isDock { continue }
+            }
+
+            if owner == ownPID,
+               let number = (info[kCGWindowNumber as String] as? NSNumber)?.intValue {
+                if ignored == nil { ignored = passThroughWindows() }
+                if ignored?.contains(number) == true { continue }
+            }
+            return owner
+        }
+        return nil
+    }
+
+    @MainActor
+    private static var passThroughObserver: CFRunLoopObserver?
+
+    @MainActor
+    static func refreshPassThroughWindows() {
+        var ids = Set<Int>()
+        if let app = NSApp {
+            for window in app.windows where window.ignoresMouseEvents {
+                if window.windowNumber > 0 { ids.insert(window.windowNumber) }
+            }
+        }
+        PassThroughState.shared.set(ids)
+    }
+
+    nonisolated private static func currentPassThroughWindows() -> Set<Int> {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                refreshPassThroughWindows()
+                return PassThroughState.shared.get()
+            }
+        }
+        return PassThroughState.shared.get()
+    }
+
+    @MainActor
+    static func startTrackingPassThroughWindows() {
+        refreshPassThroughWindows()
+        guard passThroughObserver == nil else { return }
+        // Publish AppKit state after each main-loop iteration. The event tap never
+        // reads NSWindow or waits for the main thread.
+        let observer = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            true,
+            CFIndex(Int.max)
+        ) { _, _ in
+            MainActor.assumeIsolated {
+                FinderMenuTarget.refreshPassThroughWindows()
+            }
+        }
+        guard let observer else { return }
+        passThroughObserver = observer
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString))
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString))
+    }
+
+    @MainActor
+    static func stopTrackingPassThroughWindows() {
+        guard let observer = passThroughObserver else { return }
+        CFRunLoopObserverInvalidate(observer)
+        passThroughObserver = nil
     }
 
     private nonisolated static func isFront(_ window: AXUIElement) -> Bool {
@@ -203,5 +351,23 @@ enum FinderMenuTarget {
     private static func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
         var result: CFTypeRef?
         return AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success ? result : nil
+    }
+}
+
+private final class PassThroughState: @unchecked Sendable {
+    static let shared = PassThroughState()
+    private let lock = NSLock()
+    private var ids: Set<Int> = []
+
+    func get() -> Set<Int> {
+        lock.lock()
+        defer { lock.unlock() }
+        return ids
+    }
+
+    func set(_ value: Set<Int>) {
+        lock.lock()
+        ids = value
+        lock.unlock()
     }
 }

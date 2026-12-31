@@ -88,7 +88,7 @@ private final class SystemMeterGlyphView: NSImageView {
 final class ReadableLiquidGlassCapsuleView: NSView {
     let contentContainer = NSView()
     private let dockSurface: FloatingGlassPillView
-    private let readableControls: Bool
+    private var readableControls: Bool
     private let specularRimLayer = CAGradientLayer()
     private let specularRimMask = CAShapeLayer()
     private var currentCornerRadius: CGFloat
@@ -141,6 +141,17 @@ final class ReadableLiquidGlassCapsuleView: NSView {
         && dockSurface.glassView.resolvedMaterial == .liquidGlass && dockSurface.glassView.resolvedClarity == 1 && !dockSurface.isHidden }
     var testForegroundSeparateFromNativeGlass: Bool { subviews.count == 2 && contentContainer.superview === self }
     #endif
+
+    /// Text and interactive HUD content uses the native readable regular
+    /// Liquid Glass so lettering stays crisp over mixed light/dark windows;
+    /// hardware meters keep the exact clear Dock lens their white ink was
+    /// designed for. Still a single native glass layer either way.
+    func setReadableControls(_ enabled: Bool) {
+        guard readableControls != enabled else { return }
+        readableControls = enabled
+        dockSurface.glassView.prefersReadableRegularStyle = enabled
+        dockSurface.glassView.applyCurrentSettings()
+    }
 
     func setCornerRadius(_ radius: CGFloat) {
         currentCornerRadius = radius
@@ -229,17 +240,12 @@ final class ReadableLiquidGlassCapsuleView: NSView {
         } else if let meter = view as? SegmentedLiquidMeterView {
             meter.refreshMeterAppearance()
         } else if view is NSTextField || view is NSImageView {
-            if !view.wantsLayer { view.wantsLayer = true }
-            let edge = DynamicIslandHUDPalette(dark: isDarkAppearance, solid: false).contrastEdge.cgColor
-            let opacity: Float = dockSurface.isHidden || readableControls ? 0 : 0.85
-            if let layer = view.layer, layer.shadowColor != edge || layer.shadowOpacity != opacity {
-                // Do not invalidate existing foreground layers for every
-                // repeat hardware key event; only new glyphs or appearance changes.
-                layer.shadowColor = edge
-                layer.shadowOffset = .zero
-                layer.shadowRadius = 0.8
-                layer.shadowOpacity = opacity
-                layer.masksToBounds = false
+            // Text, button labels and content icons render at native
+            // sharpness. A contrast halo around glyphs reads as blur and a
+            // cheap outline, so it is never applied here; only the hardware
+            // meter glyph/segments above keep their own subtle edge.
+            if let layer = view.layer, layer.shadowOpacity != 0 {
+                layer.shadowOpacity = 0
             }
         }
         for child in view.subviews { updateInkEdges(in: child) }
@@ -1609,10 +1615,12 @@ final class DynamicIslandHUD {
         case peek(track:SpatialMediaTrack?,usage:SpatialDockResourceUsage,expanded:Bool)
         case dropZone(convertURLs: [URL]?)
         case screenshot(url: URL)
+        /// 文件操作结果胶囊：单行面包屑 + 撤销 / 在访达中显示 / 关闭。
+        case fileResult(HUDFileResultContent)
 
         var isInteractive: Bool {
             switch self {
-            case .progress, .media, .meeting, .peek, .dropZone, .screenshot: return true
+            case .progress, .media, .meeting, .peek, .dropZone, .screenshot, .fileResult: return true
             case .status, .meter: return false
             }
         }
@@ -1652,6 +1660,13 @@ final class DynamicIslandHUD {
     private var dropZoneView: DynamicIslandDropZoneView?
     private var screenshotCardView: DynamicIslandScreenshotCardView?
     private var transientContainer: NSView?
+    private var actionPillView: HUDActionPillView?
+    private var actionPillHovered = false
+    private var actionPillDeadline: TimeInterval?
+    private var actionPillRemaining: TimeInterval = 0
+    private var actionPillDuration: TimeInterval = 6
+    private var actionPillDetectsPointerOnPresent = true
+    private static let actionPillResumeGrace: TimeInterval = 1.4
     private struct StatusControls {
         let icon: NSImageView
         let title: NSTextField
@@ -1868,7 +1883,29 @@ final class DynamicIslandHUD {
         promoteNextStackedToastOrDismiss(wasTransient: true)
     }
 
+    /// Presents the actionable file-result pill through the production path,
+    /// bypassing the shared HUD and saved preferences.
+    func presentFileResultFixture(_ content: HUDFileResultContent, duration: TimeInterval = 6.0) {
+        actionPillDetectsPointerOnPresent = false
+        presentFileResult(content, duration: duration)
+    }
+    var motionFixtureActionPill: HUDActionPillView? { actionPillView }
+    var motionFixtureActionPillHovered: Bool { actionPillHovered }
+    var motionFixtureDismissScheduled: Bool { dismissWorkItem != nil }
+    var motionFixtureIsVisible: Bool { isVisible }
+    var motionFixtureIgnoresMouseEvents: Bool { panel?.ignoresMouseEvents ?? true }
+    var motionFixtureStatusWidth: CGFloat? { currentModeKind == "status" ? panel?.frame.width : nil }
+    func motionFixtureActionPillHover(_ hovered: Bool) {
+        guard let view = actionPillView,
+              let event = NSEvent.enterExitEvent(with: hovered ? .mouseEntered : .mouseExited,
+                    location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: panel?.windowNumber ?? 0, context: nil, eventNumber: 0,
+                    trackingNumber: 0, userData: nil) else { return }
+        if hovered { view.mouseEntered(with: event) } else { view.mouseExited(with: event) }
+    }
+
     func dismissMotionFixture() {
+        actionPillView = nil
         dismissImmediately()
         panel?.contentView = nil
         panel?.close()
@@ -1977,6 +2014,87 @@ final class DynamicIslandHUD {
         }
         showStatus(symbol: symbol, title: title, detail: detail, accentColor: accentColor, duration: duration)
         return isVisible
+    }
+
+    /// 文件操作完成后的可操作结果胶囊：面包屑 + 撤销 + 在访达中显示 + 关闭。
+    /// 鼠标悬停在胶囊上时暂停自动消失，移开后继续倒计时。
+    func showFileResult(
+        kind: HUDFileResultKind,
+        title: String,
+        breadcrumb: String,
+        countText: String? = nil,
+        undoTitle: String? = nil,
+        onUndo: (() -> Void)? = nil,
+        revealURLs: [URL] = [],
+        revealTitle: String = L("在访达中显示", "Show in Finder"),
+        duration: TimeInterval = 6.0
+    ) {
+        guard !controlCenterPresented, AppSettings.shared.dynamicIslandHUDEnabled else { return }
+        presentFileResult(HUDFileResultContent(
+            symbol: kind.symbol, title: title, breadcrumb: breadcrumb, countText: countText,
+            accent: kind.accent, undoTitle: undoTitle, onUndo: onUndo,
+            revealURLs: revealURLs, revealTitle: revealTitle
+        ), duration: duration)
+    }
+
+    private func presentFileResult(_ content: HUDFileResultContent, duration: TimeInterval) {
+        clearToastStack()
+        actionPillHovered = false
+        actionPillView?.resetPointerState()
+        actionPillDuration = duration.isFinite ? max(1.0, duration) : 6.0
+        isShowingTransient = true
+        isProgressExpanded = false
+        present(mode: .fileResult(content), duration: actionPillDuration)
+        actionPillDeadline = ProcessInfo.processInfo.systemUptime + actionPillDuration
+        actionPillRemaining = actionPillDuration
+        // 新结果出现时若指针已停在胶囊上，直接保持，不让它在光标下溜走。
+        if actionPillDetectsPointerOnPresent, let panel, panel.isVisible, panel.frame.contains(NSEvent.mouseLocation) {
+            handleActionPillHover(true)
+        }
+    }
+
+    private func ensureActionPillView() -> HUDActionPillView {
+        if let actionPillView { return actionPillView }
+        let view = HUDActionPillView(frame: .zero)
+        actionPillView = view
+        return view
+    }
+
+    private func handleActionPillHover(_ hovered: Bool) {
+        guard currentModeKind == "fileResult", isVisible else { return }
+        if hovered {
+            guard !actionPillHovered else { return }
+            actionPillHovered = true
+            let now = ProcessInfo.processInfo.systemUptime
+            actionPillRemaining = max(0, (actionPillDeadline ?? now) - now)
+            dismissWorkItem?.cancel()
+            dismissWorkItem = nil
+        } else {
+            guard actionPillHovered else { return }
+            actionPillHovered = false
+            scheduleActionPillDismiss(after: max(Self.actionPillResumeGrace, actionPillRemaining))
+        }
+    }
+
+    private func scheduleActionPillDismiss(after delay: TimeInterval) {
+        dismissWorkItem?.cancel()
+        let generation = presentationGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.presentationGeneration == generation, self.currentModeKind == "fileResult" else { return }
+            if self.actionPillHovered { return }
+            self.promoteNextStackedToastOrDismiss(wasTransient: true)
+        }
+        dismissWorkItem = work
+        actionPillDeadline = ProcessInfo.processInfo.systemUptime + delay
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func dismissActionPill() {
+        guard currentModeKind == "fileResult" else { return }
+        actionPillHovered = false
+        dismissWorkItem?.cancel()
+        dismissWorkItem = nil
+        promoteNextStackedToastOrDismiss(wasTransient: true)
     }
 
     /// 显示原生液态玻璃分段刻度音量 / 亮度悬浮胶囊（若当前有进行中的传输任务，结束后自动恢复）
@@ -2925,7 +3043,7 @@ final class DynamicIslandHUD {
         switch mode {
         case .progress(_, let expanded), .media(_, let expanded), .meeting(_, let expanded), .peek(_,_,let expanded): showBody = expanded
         case .meter: showBody = false
-        case .status, .dropZone, .screenshot: showBody = true
+        case .status, .dropZone, .screenshot, .fileResult: showBody = true
         }
         let stackBackCount = (!attached && isStatusMode) ? max(0, min(Self.maxToastStackDepth - 1, statusToastStack.count - 1)) : 0
         let stackExtraHeight = CGFloat(stackBackCount) * Self.toastStackPeekStep
@@ -2953,6 +3071,7 @@ final class DynamicIslandHUD {
             panel.ignoresMouseEvents = desiredIgnoresMouse
         }
 
+        glassView.setReadableControls(currentModeKind != "meter")
         glassView.refreshAppearance()
 
         let frameChanged = !rectsNearlyEqual(panel.frame, targetFrame)
@@ -3255,6 +3374,8 @@ final class DynamicIslandHUD {
                     title: L("新截图", "New Screenshot") + " · " + url.lastPathComponent,
                     interactive: true
                 )
+            case .fileResult(let content):
+                header.update(symbol: content.symbol, value: content.breadcrumb, title: content.title)
             }
         }
         // Size the real glass content before the window changes. In compact
@@ -3304,7 +3425,7 @@ final class DynamicIslandHUD {
         switch mode {
         case .progress(_, let expanded), .media(_, let expanded), .meeting(_, let expanded), .peek(_,_,let expanded): showBody = expanded
         case .meter: showBody = false
-        case .status, .dropZone, .screenshot: showBody = true
+        case .status, .dropZone, .screenshot, .fileResult: showBody = true
         }
         let frame = activeNotch.flatMap { g in screen.map { g.frame(on: $0.frame, body: showBody ? size : nil) } }
             ?? computeTopDockedFrame(for: size, screen: screen)
@@ -3526,6 +3647,23 @@ final class DynamicIslandHUD {
             let sz = CGSize(width: convertURLs == nil ? 356 : 368, height: 68)
             lastStableExpandedWidth = sz.width
             return sz
+        case .fileResult(let content):
+            stopEqualizerAnimation()
+            mediaView?.stopEqualizer()
+            mediaView?.stopTimelineTimer()
+            meterContainer?.isHidden = true
+            progressView?.isHidden = true
+            mediaView?.isHidden = true
+            meetingView?.isHidden = true
+            currentModeKind = "fileResult"
+            let view = ensureActionPillView()
+            activateOnly(view, in: host)
+            view.configure(with: content)
+            view.onClose = { [weak self] in self?.dismissActionPill() }
+            view.onHoverChanged = { [weak self] hovered in self?.handleActionPillHover(hovered) }
+            glassView?.setCornerRadius(20)
+            return NSSize(width: view.preferredWidth(), height: HUDActionPillView.height)
+
         case .screenshot(let url):
             stopEqualizerAnimation(); mediaView?.stopEqualizer(); mediaView?.stopTimelineTimer()
             currentModeKind = "screenshot"

@@ -262,6 +262,8 @@ final class SpatialDockWorkArea {
     }
 
     nonisolated private static func adjustExternal(_ c:Candidate,continues:()->Bool) -> Bool {
+        // Own windows are adjusted natively on the main thread in `adjust`.
+        guard c.key.pid != getpid() else { return false }
         guard continues(), let app=NSRunningApplication(processIdentifier:c.key.pid),
               SpatialDockProcessIdentity.read(app)==c.identity else {return false}
         let display=SpatialDockDisplay(id:c.key.display,bounds:c.geometry.quartzScreen)

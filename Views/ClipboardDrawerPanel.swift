@@ -2890,7 +2890,29 @@ final class ClipboardDrawerController: NSObject, NSWindowDelegate, NSCollectionV
                 })
             }
         }
-        GlassMorphMenu.present(items: menuItems, from: sender, preferredWidth: 210, alignment: .trailing)
+        let menu = GlassMorphMenu.present(items: menuItems, from: sender, preferredWidth: 236, alignment: .trailing)
+        guard let menu else { return }
+        let (kind, pinnedOnly) = currentFilterParams()
+        let search = searchQuery
+        let apps = availableSourceApps
+        let fixture = fixtureDatabase
+        Task { @MainActor [weak menu] in
+            let counts: ClipboardDatabase.SourceFilterCounts?
+            if let fixture {
+                counts = await fixture.sourceFilterCountsAsync(kind: kind, pinnedOnly: pinnedOnly, search: search)
+            } else {
+                counts = await ClipboardDatabase.sharedSourceFilterCountsAsync(kind: kind, pinnedOnly: pinnedOnly, search: search)
+            }
+            guard let menu, let counts else { return }
+            func label(_ count: Int) -> String {
+                L("\(count) 条", count == 1 ? "1 item" : "\(count) items")
+            }
+            var hints: [Int: String] = [0: label(counts.total)]
+            for (index, app) in apps.enumerated() {
+                hints[index + 1] = label(counts.bySource[app] ?? 0)
+            }
+            menu.updateTrailingHints(hints)
+        }
     }
 
     @objc private func searchChanged() {

@@ -149,6 +149,7 @@ final class FinderRightClickMenu {
     }
 
     func stop() {
+        FinderMenuTarget.stopTrackingPassThroughWindows()
         waitingForTrust?.invalidate()
         waitingForTrust = nil
         removeMenuDismissMonitor()
@@ -195,6 +196,7 @@ final class FinderRightClickMenu {
         tapState.lock.unlock()
 
         recentTimeoutTimestamps.removeAll()
+        FinderMenuTarget.startTrackingPassThroughWindows()
         let state = tapState
 
         // 在独立高优先级后台 RunLoop 线程上运行右键 EventTap，彻底隔离主线程 UI/Dock 负载

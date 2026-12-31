@@ -40,6 +40,80 @@ enum DisplayDeepDimmingPolicy {
     }
 }
 
+/// Tracks one verified floor entry per display and current low-range visit.
+/// The UI may update its desired shade while DDC is in flight, but cannot
+/// apply it until a real readback succeeds. No write/read per low-range frame.
+struct DisplayDeepDimmingGate {
+    typealias Display = DisplayBrightnessService.Display
+    enum Action: Equatable {
+        case hardware, waiting, verify(UInt64), apply(Double)
+    }
+    struct Result: Equatable {
+        let hardware: Double?
+        let shade: Double
+        let final: Bool
+    }
+    private enum Phase { case pending(UInt64), confirmed(Double), failed }
+    private struct Entry {
+        var display: Display
+        var phase: Phase
+        var shade: Double
+        var final: Bool
+    }
+    private var entries: [UInt32: Entry] = [:]
+    private var ticket: UInt64 = 0
+
+    private func matches(_ a: Display, _ b: Display) -> Bool {
+        a.id == b.id && a.identity == b.identity && a.topology == b.topology && a.route == b.route
+    }
+
+    mutating func update(_ display: Display, plan: DisplayDeepDimmingPolicy.Plan, final: Bool) -> Action {
+        guard plan.shade > 0, DisplayDeepDimmingPolicy.supports(display) else {
+            clear(display.id)
+            return .hardware
+        }
+        if var entry = entries[display.id], matches(entry.display, display) {
+            entry.shade = plan.shade
+            entry.final = final
+            entries[display.id] = entry
+            switch entry.phase {
+            case .pending: return .waiting
+            case .confirmed(let hardware): return .apply(hardware)
+            // One retry on release after a failed in-drag confirmation.
+            case .failed: if !final { return .waiting }
+            }
+        }
+        ticket &+= 1
+        entries[display.id] = Entry(display: display, phase: .pending(ticket), shade: plan.shade, final: final)
+        return .verify(ticket)
+    }
+
+    mutating func finish(_ display: Display, ticket: UInt64, readback: Double?) -> Result? {
+        guard var entry = entries[display.id], matches(entry.display, display),
+              case .pending(let current) = entry.phase, current == ticket else { return nil }
+        let hardware = readback.flatMap { $0.isFinite && (0...1).contains($0) ? $0 : nil }
+        if let hardware, DisplayDeepDimmingPolicy.validShade(entry.shade, hardware: hardware) > 0 {
+            entry.phase = .confirmed(hardware)
+            entries[display.id] = entry
+            return Result(hardware: hardware, shade: entry.shade, final: entry.final)
+        }
+        if entry.final { clear(display.id) }
+        else { entry.phase = .failed; entries[display.id] = entry }
+        return Result(hardware: hardware, shade: 0, final: entry.final)
+    }
+
+    /// Reopening an already shaded display obtains a fresh hardware snapshot.
+    /// Reuse that confirmation so the first drag does not flash the shade off.
+    mutating func restoreExistingShade(_ display: Display, hardware: Double, shade: Double) {
+        guard DisplayDeepDimmingPolicy.supports(display),
+              DisplayDeepDimmingPolicy.validShade(shade, hardware: hardware) > 0 else { return }
+        entries[display.id] = Entry(display: display, phase: .confirmed(hardware), shade: shade, final: true)
+    }
+
+    mutating func clear(_ id: UInt32) { entries.removeValue(forKey: id) }
+    mutating func clearAll() { entries.removeAll() }
+}
+
 /// Process-owned, click-through shade. Unlike changing the system gamma
 /// table, a crash or forced exit cannot leave a persistent altered profile.
 /// Only external screens with a verified DDC readback are eligible.
@@ -88,9 +162,11 @@ final class DisplayDeepDimmingService {
             clear(display.id)
             panel=Self.makePanel(frame:screen.frame)
         }
-        panel.setFrame(screen.frame,display:false)
-        panel.alphaValue=alpha
-        panel.orderFrontRegardless()
+        // Keep the same WindowServer surface while dragging inside the
+        // verified range. Avoid reordering or resizing it for each frame.
+        if panel.frame != screen.frame { panel.setFrame(screen.frame,display:false) }
+        if panel.alphaValue != alpha { panel.alphaValue=alpha }
+        if !panel.isVisible { panel.orderFrontRegardless() }
         guard panel.isVisible,panel.frame==screen.frame else {
             panel.orderOut(nil);panel.close();entries.removeValue(forKey:display.id);return 0
         }

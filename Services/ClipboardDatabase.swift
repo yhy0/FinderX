@@ -609,6 +609,60 @@ final class ClipboardDatabase: @unchecked Sendable {
         return total
     }
 
+    struct SourceFilterCounts: Sendable {
+        let total: Int
+        let bySource: [String: Int]
+    }
+
+    static func sharedSourceFilterCountsAsync(
+        kind: ClipboardContentKind?, pinnedOnly: Bool, search: String?
+    ) async -> SourceFilterCounts? {
+        await shared.sourceFilterCountsAsync(kind: kind, pinnedOnly: pinnedOnly, search: search)
+    }
+
+    /// Counts matching each source filter while retaining the current type and search filters.
+    func sourceFilterCountsAsync(
+        kind: ClipboardContentKind?, pinnedOnly: Bool, search: String?
+    ) async -> SourceFilterCounts? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<SourceFilterCounts?, Never>) in
+            queue.async { [weak self] in
+                guard let self, let db = self.db else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let (whereClause, bindings) = self.buildFilterClause(
+                    kind: kind, pinnedOnly: pinnedOnly, sourceAppName: nil, search: search)
+                let sql = "SELECT e.source_app_name, COUNT(*) FROM content_events e INNER JOIN contents c ON e.content_id = c.id " + whereClause + " GROUP BY e.source_app_name;"
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                for (idx, val) in bindings.enumerated() {
+                    sqlite3_bind_text(stmt, Int32(idx + 1), val, -1, Self.sqliteTransient)
+                }
+                var total = 0
+                var bySource: [String: Int] = [:]
+                while true {
+                    let step = sqlite3_step(stmt)
+                    if step == SQLITE_ROW {
+                        let source = self.readString(stmt, col: 0)
+                        let count = Int(sqlite3_column_int64(stmt, 1))
+                        total += count
+                        if !source.isEmpty { bySource[source, default: 0] += count }
+                    } else if step == SQLITE_DONE {
+                        continuation.resume(returning: SourceFilterCounts(total: total, bySource: bySource))
+                        return
+                    } else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
     /// A coherent drawer result produced in a single serialized background operation.
     /// Never run count/first page/source app scans in the AppKit event callback.
     struct DrawerPage: Sendable {

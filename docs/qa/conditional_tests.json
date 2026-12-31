@@ -960,6 +960,26 @@
         }
       ]
     },
+    "FINDERX_DOCK_QUICK_ACTIONS_LIVE": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockContextMenuTests/testReadOnlyLiveQuickActionDiscoveryForRunningApps",
+          "reason": "Opt-in real Dock application command inventory; read-only",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
+    "FINDERX_DOCK_QUICK_ACTION_FIXTURE_PID": {
+      "tier": "machine_integration",
+      "cases": [
+        {
+          "test": "SpatialDockContextMenuTests/testLiveExactQuickActionExecutesOnceAndRejectsStaleTitle",
+          "reason": "Opt-in owned Dock quick action fixture",
+          "not_in_historical_skip_count": true
+        }
+      ]
+    },
     "FINDERX_DOCK_WINDOW_MENU_LIVE": {
       "tier": "machine_integration",
       "cases": [
@@ -1239,6 +1259,7 @@
       "No Finder",
       "Opt-in enabled native panel, no foreign-window input",
       "Opt-in owned external fixture",
+      "No accessible application quick actions during read-only sampling",
       "Opt-in read-only real WindowServer metadata timing",
       "Opt-in real AppKit menu; no action is invoked",
       "Opt-in visible real panel and in-process Space notification"

@@ -439,7 +439,7 @@ final class LinkedWindowResizeController {
     }
     private func read(_ record:LinkedTileRecord,state:Drag) async -> CGRect? {
         guard epoch.matches(state.token) else{return nil}
-        if record.handle==nil {
+        if record.handle==nil || record.pid==getpid() {
             guard Self.validScope(record,displays:state.displays) else{return nil}
             return native(record)?.frame
         }
@@ -454,7 +454,8 @@ final class LinkedWindowResizeController {
     }
     private func write(_ record:LinkedTileRecord,target:CGRect,expected:CGRect,state:Drag) async -> CGRect? {
         guard epoch.matches(state.token) else{return nil}
-        if record.handle==nil {
+        if record.handle==nil || record.pid==getpid() {
+            // Finder X's own windows are resized natively on the main thread, even if a handle was attached.
             guard Self.validScope(record,displays:state.displays),let window=native(record),
                   LinkedWindowTiling.near(window.frame,expected) else{return nil}
             window.setFrame(target,display:true,animate:false);return window.frame

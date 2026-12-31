@@ -2788,6 +2788,12 @@ final class FilePaneViewController: NSViewController,
             self?.refreshAfterTransfer(report.destinations, in: destination)
             let outcome = TransferOutcome(requested: row.total, result: result)
             if outcome.kind == .complete {
+                // 传输中心在最后一个任务结束时才收起进度胶囊；仍有任务进行时不打断它。
+                if !TransferWindowController.hasActiveTransfers {
+                    HUDFileResultPresenter.showTransfer(copy: request.copy, destination: destination,
+                                                        destinations: report.destinations,
+                                                        undoRecorded: !report.moves.isEmpty)
+                }
                 let count = outcome.completed
                 self?.showStatusToast(request.copy
                     ? L("已复制 \(count) 项", "Copied \(count) item(s)")
@@ -2865,6 +2871,7 @@ final class FilePaneViewController: NSViewController,
             guard let self else { return }
             self.batchRenameSheet = nil
             if !renamed.isEmpty {
+                HUDFileResultPresenter.showRename(to: renamed)
                 if case .directory = self.paneMode {
                     self.reloadFilesFromDisk(selecting: renamed)
                 } else {
@@ -2934,6 +2941,7 @@ final class FilePaneViewController: NSViewController,
                 let renamed = try FileOperations.rename(url: item.url, to: field.stringValue)
                 if renamed.path != item.url.path, let identity = try? FileIdentity(renamed) {
                     FileUndoHistory.shared.record(.rename, changes: [.init(original: item.url, current: renamed, identity: identity)])
+                    HUDFileResultPresenter.showRename(to: [renamed])
                 }
                 self.spaceAnalysis.scan(self.currentDirectory)
             } catch {
@@ -2992,6 +3000,7 @@ final class FilePaneViewController: NSViewController,
                 FileUndoHistory.shared.record(.rename, changes: [
                     FileChange(original: item.url, current: renamed, identity: identity)
                 ])
+                HUDFileResultPresenter.showRename(to: [renamed])
             }
             if case .directory = paneMode {
                 reloadFilesFromDisk(selecting: selectRenamed ? [renamed] : nil, expanding: ancestors)
@@ -3077,6 +3086,7 @@ final class FilePaneViewController: NSViewController,
             let name = urls.count == 1 ? first.lastPathComponent : L("\(urls.count) 个结果", "\(urls.count) results")
             self.showStatusToast(request.action == .compress ? L("已创建 \(name)", "Created \(name)")
                                                             : L("已解压到 \(name)", "Extracted to \(name)"))
+            HUDFileResultPresenter.showArchive(extract: request.action == .extract, results: urls)
         } didClose: { [weak self] in
             self?.archiveSheet = nil
         }
@@ -3153,6 +3163,9 @@ final class FilePaneViewController: NSViewController,
             case .success(let report):
                 if mode == .trash {
                     FileUndoHistory.shared.record(.trash, changes: report.trashChanges)
+                    if !report.trashChanges.isEmpty {
+                        HUDFileResultPresenter.showTrash(changes: report.trashChanges)
+                    }
                 }
                 let feedback = report.isComplete
                     ? (mode == .trash ? L("已移到废纸篓：\(report.completed.count) 项", "Moved \(report.completed.count) items to Trash")

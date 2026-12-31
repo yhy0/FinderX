@@ -22,9 +22,114 @@ final class FileDialogCompanionService {
 
     private(set) var isRunning = false
 
+    nonisolated static var observerRunLoopMode: CFRunLoopMode { .commonModes }
+    nonisolated static var timerRunLoopMode: RunLoop.Mode { .common }
+    nonisolated static let dialogAppearanceRetryDelays: [TimeInterval] = [0.12, 0.32, 0.80]
+    nonisolated static let targetSwitchDebounceInterval: TimeInterval = 0.45
+
+    struct DialogStructureSignals: Equatable, Sendable {
+        let isExplicitDialog: Bool
+        let isStandardWindow: Bool
+        let hasFileList: Bool
+        let hasCancelButton: Bool
+        let hasPrimaryActionButton: Bool
+        let hasStructuralDefaultButton: Bool
+    }
+
+    struct EvaluationCoalescer: Sendable {
+        private(set) var isEvaluating = false
+        private(set) var hasPending = false
+        private(set) var pendingEventDriven = false
+
+        mutating func beginOrQueue(isPeriodicFallback: Bool) -> Bool {
+            if isEvaluating {
+                hasPending = true
+                if !isPeriodicFallback {
+                    pendingEventDriven = true
+                }
+                return false
+            }
+            isEvaluating = true
+            return true
+        }
+
+        mutating func finish() -> (shouldRerun: Bool, isPeriodicFallback: Bool) {
+            isEvaluating = false
+            guard hasPending else { return (false, false) }
+            let eventDriven = pendingEventDriven
+            hasPending = false
+            pendingEventDriven = false
+            return (true, !eventDriven)
+        }
+
+        mutating func reset() {
+            isEvaluating = false
+            hasPending = false
+            pendingEventDriven = false
+        }
+    }
+
+    struct TargetIdentity: Equatable, Sendable {
+        let pid: pid_t
+        let hostPID: pid_t
+        let isXPC: Bool
+    }
+
+    enum TargetSwitchDecision: Equatable, Sendable {
+        case accept
+        case deferSwitch(retryAfter: TimeInterval)
+    }
+
+    struct TargetSwitchHysteresis: Sendable {
+        let debounceInterval: TimeInterval
+        private(set) var pendingTarget: TargetIdentity?
+        private var pendingSinceUptime: TimeInterval = 0
+
+        init(debounceInterval: TimeInterval = FileDialogCompanionService.targetSwitchDebounceInterval) {
+            self.debounceInterval = debounceInterval
+        }
+
+        mutating func evaluate(
+            current: TargetIdentity?,
+            currentStillValid: Bool,
+            candidate: TargetIdentity,
+            now: TimeInterval
+        ) -> TargetSwitchDecision {
+            guard let current else {
+                reset()
+                return .accept
+            }
+            if current == candidate {
+                reset()
+                return .accept
+            }
+            if !currentStillValid || (current.hostPID > 0 && candidate.hostPID > 0 && current.hostPID != candidate.hostPID && current.isXPC == candidate.isXPC) {
+                reset()
+                return .accept
+            }
+            if pendingTarget != candidate {
+                pendingTarget = candidate
+                pendingSinceUptime = now
+                return .deferSwitch(retryAfter: debounceInterval)
+            }
+            let elapsed = now - pendingSinceUptime
+            if elapsed >= debounceInterval {
+                reset()
+                return .accept
+            }
+            return .deferSwitch(retryAfter: max(0.05, debounceInterval - elapsed))
+        }
+
+        mutating func reset() {
+            pendingTarget = nil
+            pendingSinceUptime = 0
+        }
+    }
+
     private var observers: [pid_t: AXObserver] = [:]
     private var pendingObserverPIDs = Set<pid_t>()
     private var workspaceTokens: [NSObjectProtocol] = []
+    private var inProcessWindowTokens: [NSObjectProtocol] = []
     private var panel: FileDialogCompanionPanel?
     private var trackingTimer: Timer?
     private var discoveryTimer: Timer?
@@ -32,6 +137,8 @@ final class FileDialogCompanionService {
     private var discoveryBurstUntil: TimeInterval = 0
     private var powerObserver: NSObjectProtocol?
     private var pendingEvalWork: DispatchWorkItem?
+    private var dialogAppearanceRetryWorks: [DispatchWorkItem] = []
+    private var pendingSwitchRetryWork: DispatchWorkItem?
     private var lastIdleFrontSignature: FrontWindowSignature?
 
     private struct FrontWindowSignature: Equatable, Sendable {
@@ -41,6 +148,7 @@ final class FileDialogCompanionService {
     }
 
     private var targetWindow: AXUIElement?
+    private weak var targetInProcessPanel: NSSavePanel?
     private var targetPID: pid_t = 0
     private var targetHostPID: pid_t = 0
     private var targetIsXPC = false
@@ -48,7 +156,8 @@ final class FileDialogCompanionService {
 
     private var isNavigating = false
     private var navigationGeneration: UInt64 = 0
-    private var isEvaluatingDialog = false
+    private var evalCoalescer = EvaluationCoalescer()
+    private var targetSwitchHysteresis = TargetSwitchHysteresis()
     private var isSyncingGeometry = false
     private var isSystemAsleep = false
     private var isScreenAsleep = false
@@ -98,7 +207,8 @@ final class FileDialogCompanionService {
     private func stopMonitoringOnly() {
         isRunning = false
         isNavigating = false
-        isEvaluatingDialog = false
+        evalCoalescer.reset()
+        targetSwitchHysteresis.reset()
         isSyncingGeometry = false
         isSystemAsleep = false
         isScreenAsleep = false
@@ -108,6 +218,9 @@ final class FileDialogCompanionService {
         pendingObserverPIDs.removeAll()
         pendingEvalWork?.cancel()
         pendingEvalWork = nil
+        cancelDialogAppearanceRetries()
+        pendingSwitchRetryWork?.cancel()
+        pendingSwitchRetryWork = nil
         trackingTimer?.invalidate()
         trackingTimer = nil
         discoveryTimer?.invalidate()
@@ -120,6 +233,12 @@ final class FileDialogCompanionService {
             self.powerObserver = nil
         }
 
+        let defaultCenter = NotificationCenter.default
+        for token in inProcessWindowTokens {
+            defaultCenter.removeObserver(token)
+        }
+        inProcessWindowTokens.removeAll()
+
         let wsCenter = NSWorkspace.shared.notificationCenter
         for token in workspaceTokens {
             wsCenter.removeObserver(token)
@@ -130,12 +249,13 @@ final class FileDialogCompanionService {
             CFRunLoopRemoveSource(
                 CFRunLoopGetMain(),
                 AXObserverGetRunLoopSource(observer),
-                .defaultMode
+                Self.observerRunLoopMode
             )
         }
         observers.removeAll()
 
         targetWindow = nil
+        targetInProcessPanel = nil
         targetPID = 0
         targetHostPID = 0
         targetIsXPC = false
@@ -201,11 +321,16 @@ final class FileDialogCompanionService {
         return lower.contains("openandsavepanelservice") || lower.contains("open and save panel")
     }
 
+    nonisolated static func isCancelButtonTitle(_ rawTitle: String) -> Bool {
+        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return title == "cancel" || title == "取消"
+    }
+
     nonisolated static func isDialogActionButtonTitle(_ rawTitle: String) -> Bool {
         let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !title.isEmpty else { return false }
         let exactMatches: Set<String> = [
-            "open", "打开", "save", "存储", "choose", "选择", "export", "导出",
+            "open", "打开", "save", "存储", "choose", "选择", "选取", "export", "导出",
             "cancel", "取消", "select", "select folder", "select file", "select files",
             "new folder", "新建文件夹", "grant access", "allow", "允许", "upload", "上传"
         ]
@@ -213,6 +338,101 @@ final class FileDialogCompanionService {
             return true
         }
         return title.hasPrefix("select ") || title.hasPrefix("choose ") || title.hasPrefix("open ")
+    }
+
+    nonisolated static func isFileListRole(_ role: String) -> Bool {
+        switch role {
+        case kAXOutlineRole,
+             kAXBrowserRole,
+             kAXTableRole,
+             kAXListRole,
+             "AXCollection":
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated static func matchesFileDialogStructure(_ signals: DialogStructureSignals) -> Bool {
+        guard signals.hasFileList else { return false }
+        let hasPrimary = signals.hasPrimaryActionButton || signals.hasStructuralDefaultButton
+        if signals.isExplicitDialog {
+            return signals.hasCancelButton || hasPrimary
+        }
+        if signals.isStandardWindow {
+            return signals.hasCancelButton && hasPrimary
+        }
+        return false
+    }
+
+    static func scheduleCommonModeTimer(
+        interval: TimeInterval,
+        tolerance: TimeInterval = 0,
+        repeats: Bool = true,
+        block: @escaping @MainActor () -> Void
+    ) -> Timer {
+        let timer = Timer(timeInterval: interval, repeats: repeats) { _ in
+            MainActor.assumeIsolated {
+                block()
+            }
+        }
+        timer.tolerance = tolerance
+        RunLoop.main.add(timer, forMode: Self.timerRunLoopMode)
+        return timer
+    }
+
+    static func activeInProcessSavePanel(isAppActive: Bool, requireVisible: Bool = true) -> NSSavePanel? {
+        activeInProcessSavePanel(
+            modalWindow: NSApp?.modalWindow,
+            keyWindow: NSApp?.keyWindow,
+            windows: NSApp?.windows ?? [],
+            isAppActive: isAppActive,
+            requireVisible: requireVisible
+        )
+    }
+
+    static func activeInProcessSavePanel(
+        modalWindow: NSWindow?,
+        keyWindow: NSWindow?,
+        windows: [NSWindow],
+        isAppActive: Bool,
+        requireVisible: Bool = true
+    ) -> NSSavePanel? {
+        guard isAppActive else { return nil }
+        func isEligible(_ panel: NSSavePanel) -> Bool {
+            (!requireVisible || panel.isVisible) && !panel.isMiniaturized
+        }
+        if let modal = modalWindow as? NSSavePanel, isEligible(modal) {
+            return modal
+        }
+        if let sheet = keyWindow?.attachedSheet as? NSSavePanel, isEligible(sheet) {
+            return sheet
+        }
+        if let keyPanel = keyWindow as? NSSavePanel, isEligible(keyPanel) {
+            return keyPanel
+        }
+        for win in windows {
+            if let sheet = win.attachedSheet as? NSSavePanel, isEligible(sheet) {
+                return sheet
+            }
+        }
+        for win in windows {
+            if let savePanel = win as? NSSavePanel, isEligible(savePanel) {
+                return savePanel
+            }
+        }
+        return nil
+    }
+
+    static func applyPath(_ url: URL, isDirectory: Bool, to panel: NSSavePanel) {
+        if isDirectory {
+            panel.directoryURL = url
+        } else {
+            panel.directoryURL = url.deletingLastPathComponent()
+            if !(panel is NSOpenPanel) {
+                panel.nameFieldStringValue = url.lastPathComponent
+            }
+        }
     }
 
     private var isDiscoveryBurstActive: Bool {
@@ -237,7 +457,7 @@ final class FileDialogCompanionService {
             return
         }
         // 已附着活跃文件对话框时由 trackingTimer 独立跟进，无需同时运行兜底发现定时器。
-        guard targetWindow == nil else {
+        guard targetWindow == nil && targetInProcessPanel == nil else {
             discoveryTimer?.invalidate()
             discoveryTimer = nil
             discoveryTimerInterval = 0
@@ -259,15 +479,15 @@ final class FileDialogCompanionService {
         guard discoveryTimer == nil || abs(discoveryTimerInterval - desiredInterval) >= 0.05 else { return }
         discoveryTimer?.invalidate()
         discoveryTimerInterval = desiredInterval
-        let timer = Timer.scheduledTimer(withTimeInterval: desiredInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.isRunning, !self.isDisplayOrSessionPaused, !self.isNavigating, self.targetWindow == nil else { return }
-                self.evaluateActiveDialog(isPeriodicFallback: true)
-                self.syncDiscoveryTimerCadence()
-            }
+        discoveryTimer = Self.scheduleCommonModeTimer(
+            interval: desiredInterval,
+            tolerance: desiredTolerance
+        ) { [weak self] in
+            guard let self, self.isRunning, !self.isDisplayOrSessionPaused, !self.isNavigating,
+                  self.targetWindow == nil, self.targetInProcessPanel == nil else { return }
+            self.evaluateActiveDialog(isPeriodicFallback: true)
+            self.syncDiscoveryTimerCadence()
         }
-        timer.tolerance = desiredTolerance
-        discoveryTimer = timer
     }
 
     // MARK: - Workspace & AX Observers
@@ -303,6 +523,62 @@ final class FileDialogCompanionService {
                     self?.syncDiscoveryTimerCadence()
                 }
             }
+        }
+        installInProcessWindowObservers()
+    }
+
+    private func installInProcessWindowObservers() {
+        guard inProcessWindowTokens.isEmpty else { return }
+        let center = NotificationCenter.default
+        let names: [NSNotification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.willBeginSheetNotification,
+            NSWindow.didEndSheetNotification,
+            NSWindow.willCloseNotification
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleInProcessWindowNotification(note)
+                    }
+                } else {
+                    let objBox = UncheckedBox(value: note.object)
+                    let noteName = note.name
+                    DispatchQueue.main.async {
+                        self?.handleInProcessWindowNotification(Notification(name: noteName, object: objBox.value))
+                    }
+                }
+            }
+            inProcessWindowTokens.append(token)
+        }
+    }
+
+    private func handleInProcessWindowNotification(_ note: Notification) {
+        guard isRunning, !isDisplayOrSessionPaused else { return }
+        let window = note.object as? NSWindow
+        if let window, window === panel {
+            return
+        }
+        let isSavePanelEvent = (window is NSSavePanel)
+            || (window?.attachedSheet is NSSavePanel)
+            || (NSApp?.modalWindow is NSSavePanel)
+            || (targetInProcessPanel != nil)
+        guard isSavePanelEvent else { return }
+
+        if note.name == NSWindow.willCloseNotification,
+           let closing = window,
+           closing === targetInProcessPanel {
+            targetInProcessPanel = nil
+            hideCompanion()
+            scheduleEvaluate(withAppearanceRetries: false)
+            return
+        }
+
+        if let localPanel = Self.activeInProcessSavePanel(isAppActive: (NSApp?.isActive ?? false) || isInteractingWithPanel) {
+            showInProcessCompanion(for: localPanel)
+        } else {
+            scheduleEvaluate(withAppearanceRetries: true)
         }
     }
 
@@ -354,13 +630,20 @@ final class FileDialogCompanionService {
             armDiscoveryBurst()
         }
         if !isNavigating {
-            scheduleEvaluate()
+            let shouldRetry = note.name == NSWorkspace.didActivateApplicationNotification
+                || note.name == NSWorkspace.didLaunchApplicationNotification
+            scheduleEvaluate(withAppearanceRetries: shouldRetry)
         }
     }
 
     private func pauseForSleepOrLock() {
         pendingEvalWork?.cancel()
         pendingEvalWork = nil
+        cancelDialogAppearanceRetries()
+        pendingSwitchRetryWork?.cancel()
+        pendingSwitchRetryWork = nil
+        evalCoalescer.reset()
+        targetSwitchHysteresis.reset()
         discoveryTimer?.invalidate()
         discoveryTimer = nil
         discoveryTimerInterval = 0
@@ -386,6 +669,9 @@ final class FileDialogCompanionService {
             desiredPIDs.insert(xpcApp.processIdentifier)
         }
 
+        // Finder X's own panels are monitored directly through AppKit notifications.
+        desiredPIDs = Self.backgroundAXObserverTargets(desiredPIDs)
+
         for existingPID in Array(observers.keys) where !desiredPIDs.contains(existingPID) {
             removeObserver(for: existingPID)
         }
@@ -394,18 +680,46 @@ final class FileDialogCompanionService {
         }
     }
 
+    nonisolated static func canUseBackgroundAX(for pid: pid_t) -> Bool {
+        pid > 0 && pid != ProcessInfo.processInfo.processIdentifier
+    }
+
+    nonisolated static func backgroundAXObserverTargets(_ candidates: Set<pid_t>) -> Set<pid_t> {
+        candidates.filter { canUseBackgroundAX(for: $0) }
+    }
+
+    nonisolated static func probeFrontmostApplication<T>(
+        _ frontPID: pid_t?,
+        frontBundle: String?,
+        probe: (pid_t) -> T?
+    ) -> T? {
+        guard let frontPID, canUseBackgroundAX(for: frontPID),
+              frontBundle != xpcOpenSaveBundleID else { return nil }
+        return probe(frontPID)
+    }
+
+    nonisolated static func frontmostProbePID(_ frontPID: pid_t?, frontBundle: String?) -> pid_t? {
+        probeFrontmostApplication(frontPID, frontBundle: frontBundle) { $0 }
+    }
+
     private func ensureObserver(for pid: pid_t) {
-        guard pid > 0, observers[pid] == nil, !pendingObserverPIDs.contains(pid) else { return }
+        guard Self.canUseBackgroundAX(for: pid), observers[pid] == nil, !pendingObserverPIDs.contains(pid) else { return }
         pendingObserverPIDs.insert(pid)
         let selfBox = UncheckedBox(value: self)
         Self.axProbeQueue.async {
+            guard Self.canUseBackgroundAX(for: pid) else {
+                DispatchQueue.main.async {
+                    selfBox.value.pendingObserverPIDs.remove(pid)
+                }
+                return
+            }
             var observer: AXObserver?
             let err = AXObserverCreate(pid, { _, _, _, refcon in
                 guard let refcon else { return }
                 let service = Unmanaged<FileDialogCompanionService>.fromOpaque(refcon).takeUnretainedValue()
                 DispatchQueue.main.async {
                     if !service.isNavigating {
-                        service.scheduleEvaluate()
+                        service.scheduleEvaluate(withAppearanceRetries: true)
                     }
                 }
             }, &observer)
@@ -437,7 +751,7 @@ final class FileDialogCompanionService {
                 CFRunLoopAddSource(
                     CFRunLoopGetMain(),
                     AXObserverGetRunLoopSource(observerBox.value),
-                    .defaultMode
+                    Self.observerRunLoopMode
                 )
                 service.observers[pid] = observerBox.value
             }
@@ -446,16 +760,45 @@ final class FileDialogCompanionService {
 
     private func removeObserver(for pid: pid_t) {
         guard let observer = observers.removeValue(forKey: pid) else { return }
-        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), Self.observerRunLoopMode)
     }
 
-    private func scheduleEvaluate() {
+    private func scheduleEvaluate(withAppearanceRetries: Bool = false) {
         pendingEvalWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.evaluateActiveDialog()
         }
         pendingEvalWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        if withAppearanceRetries {
+            scheduleDialogAppearanceRetries()
+        }
+    }
+
+    private func scheduleDialogAppearanceRetries() {
+        cancelDialogAppearanceRetries()
+        for delay in Self.dialogAppearanceRetryDelays {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isRunning, !self.isDisplayOrSessionPaused, !self.isNavigating,
+                      self.targetWindow == nil, self.targetInProcessPanel == nil else { return }
+                self.evaluateActiveDialog(isPeriodicFallback: false)
+            }
+            dialogAppearanceRetryWorks.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func cancelDialogAppearanceRetries() {
+        for work in dialogAppearanceRetryWorks {
+            work.cancel()
+        }
+        dialogAppearanceRetryWorks.removeAll()
+    }
+
+    private var isInteractingWithPanel: Bool {
+        (panel?.isPresentingMenu == true)
+            || (panel?.isKeyWindow == true)
+            || ((NSApp?.isActive ?? false) && panel != nil && (NSApp?.keyWindow === panel || NSApp?.mainWindow === panel))
     }
 
     // MARK: - Dialog Detection
@@ -489,11 +832,25 @@ final class FileDialogCompanionService {
         let discoveredXPCPIDs: [pid_t]
         let updatedLastHostPID: pid_t?
         let idleFrontSignature: FrontWindowSignature?
+        let currentTargetStillValid: Bool
     }
 
     private func evaluateActiveDialog(isPeriodicFallback: Bool = false) {
-        guard isRunning, !isDisplayOrSessionPaused, !isNavigating, !isEvaluatingDialog else { return }
-        isEvaluatingDialog = true
+        guard isRunning, !isDisplayOrSessionPaused, !isNavigating else { return }
+
+        let interactingWithPanel = isInteractingWithPanel
+        // Fast path: FinderX's own in-process NSOpenPanel / NSSavePanel (including runModal() and sheets)
+        if let localPanel = Self.activeInProcessSavePanel(isAppActive: (NSApp?.isActive ?? false) || interactingWithPanel) {
+            evalGeneration &+= 1
+            evalCoalescer.reset()
+            showInProcessCompanion(for: localPanel)
+            return
+        }
+        if targetInProcessPanel != nil {
+            targetInProcessPanel = nil
+        }
+
+        guard evalCoalescer.beginOrQueue(isPeriodicFallback: isPeriodicFallback) else { return }
         let gen = evalGeneration
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -502,9 +859,6 @@ final class FileDialogCompanionService {
                 .map(\.processIdentifier)
         )
         let front = NSWorkspace.shared.frontmostApplication
-        let interactingWithPanel = (panel?.isPresentingMenu == true)
-            || (panel?.isKeyWindow == true)
-            || (NSApp.isActive && panel != nil && (NSApp.keyWindow === panel || NSApp.mainWindow === panel))
         let lastHostAlive = lastHostAppPID > 0 && NSRunningApplication(processIdentifier: lastHostAppPID) != nil
 
         let input = DialogProbeInput(
@@ -527,8 +881,13 @@ final class FileDialogCompanionService {
             let result = Self.probeActiveFileDialogOffMain(input)
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.isEvaluatingDialog = false
-                guard self.isRunning, !self.isNavigating, self.evalGeneration == gen else { return }
+                let (shouldRerun, rerunPeriodic) = self.evalCoalescer.finish()
+                defer {
+                    if shouldRerun, self.isRunning, !self.isDisplayOrSessionPaused, !self.isNavigating {
+                        self.evaluateActiveDialog(isPeriodicFallback: rerunPeriodic)
+                    }
+                }
+                guard self.isRunning, !self.isDisplayOrSessionPaused, !self.isNavigating, self.evalGeneration == gen else { return }
                 if let hostPID = result.updatedLastHostPID {
                     self.lastHostAppPID = hostPID
                 }
@@ -536,15 +895,40 @@ final class FileDialogCompanionService {
                     self.ensureObserver(for: xpcPID)
                 }
                 if let detected = result.detected {
-                    self.lastIdleFrontSignature = nil
-                    self.showCompanion(
-                        for: detected.window,
-                        pid: detected.pid,
-                        hostPID: detected.hostPID,
-                        isXPC: detected.isXPC,
-                        frame: detected.frame
+                    let currentIdentity: TargetIdentity? = self.targetWindow != nil
+                        ? TargetIdentity(pid: self.targetPID, hostPID: self.targetHostPID, isXPC: self.targetIsXPC)
+                        : nil
+                    let candidateIdentity = TargetIdentity(pid: detected.pid, hostPID: detected.hostPID, isXPC: detected.isXPC)
+                    let decision = self.targetSwitchHysteresis.evaluate(
+                        current: currentIdentity,
+                        currentStillValid: result.currentTargetStillValid,
+                        candidate: candidateIdentity,
+                        now: ProcessInfo.processInfo.systemUptime
                     )
+                    switch decision {
+                    case .accept:
+                        self.pendingSwitchRetryWork?.cancel()
+                        self.pendingSwitchRetryWork = nil
+                        self.lastIdleFrontSignature = nil
+                        self.showCompanion(
+                            for: detected.window,
+                            pid: detected.pid,
+                            hostPID: detected.hostPID,
+                            isXPC: detected.isXPC,
+                            frame: detected.frame
+                        )
+                    case .deferSwitch(let retryAfter):
+                        self.pendingSwitchRetryWork?.cancel()
+                        let retryWork = DispatchWorkItem { [weak self] in
+                            self?.evaluateActiveDialog(isPeriodicFallback: false)
+                        }
+                        self.pendingSwitchRetryWork = retryWork
+                        DispatchQueue.main.asyncAfter(deadline: .now() + retryAfter, execute: retryWork)
+                    }
                 } else {
+                    self.targetSwitchHysteresis.reset()
+                    self.pendingSwitchRetryWork?.cancel()
+                    self.pendingSwitchRetryWork = nil
                     self.lastIdleFrontSignature = result.idleFrontSignature
                     self.hideCompanion()
                 }
@@ -552,15 +936,22 @@ final class FileDialogCompanionService {
         }
     }
 
+    nonisolated private static func isCurrentTargetStillValid(_ input: DialogProbeInput) -> Bool {
+        guard canUseBackgroundAX(for: input.currentTargetPID),
+              let currentWin = input.currentTargetWindow else { return false }
+        if isMinimized(currentWin) { return false }
+        guard let frame = axFrame(of: currentWin), frame.width >= 360, frame.height >= 220 else {
+            return false
+        }
+        return true
+    }
+
     nonisolated private static func probeActiveFileDialogOffMain(_ input: DialogProbeInput) -> DialogProbeResult {
         // Keep the current target attached while the user is interacting with our companion bar
         // (typing in the path field or browsing Favorites/Recents menus).
-        if input.interactingWithPanel, let currentWin = input.currentTargetWindow {
+        if input.interactingWithPanel, canUseBackgroundAX(for: input.currentTargetPID),
+           let currentWin = input.currentTargetWindow {
             let frame = axFrame(of: currentWin)
-                ?? (input.currentTargetIsXPC
-                    ? onScreenWindowsSnapshot(ownPID: input.ownPID, xpcPIDs: input.xpcRunningPIDs)
-                        .xpcDialogFramesByPID[input.currentTargetPID]
-                    : nil)
             if let frame, frame.width >= 360 {
                 let kept = DetectedDialog(
                     window: currentWin,
@@ -569,7 +960,13 @@ final class FileDialogCompanionService {
                     isXPC: input.currentTargetIsXPC,
                     frame: frame
                 )
-                return DialogProbeResult(detected: kept, discoveredXPCPIDs: [], updatedLastHostPID: nil, idleFrontSignature: nil)
+                return DialogProbeResult(
+                    detected: kept,
+                    discoveredXPCPIDs: [],
+                    updatedLastHostPID: nil,
+                    idleFrontSignature: nil,
+                    currentTargetStillValid: true
+                )
             }
         }
 
@@ -577,13 +974,108 @@ final class FileDialogCompanionService {
         var discoveredXPCPIDs: [pid_t] = []
         var updatedLastHostPID: pid_t?
 
-        // 1. Check sandboxed XPC Open/Save Panel Service windows that are genuinely visible on-screen
         var candidateXPCPIDs = input.xpcRunningPIDs
         candidateXPCPIDs.formUnion(onScreenSnapshot.xpcDialogFramesByPID.keys)
+        let onScreenXPCPIDs = candidateXPCPIDs.filter {
+            canUseBackgroundAX(for: $0) && $0 != input.ownPID && onScreenSnapshot.largeWindowPIDs.contains($0)
+        }
+        discoveredXPCPIDs.append(contentsOf: onScreenXPCPIDs)
 
-        for pid in candidateXPCPIDs {
-            guard onScreenSnapshot.largeWindowPIDs.contains(pid) else { continue }
-            discoveredXPCPIDs.append(pid)
+        let currentFrontSig = onScreenSnapshot.frontSignature
+        // 静默兜底轮询下：若无在屏 XPC 面板且前台应用窗口签名较上次空探测未变化，直接短路跳过跨进程 AX IPC。
+        if input.isPeriodicFallback,
+           onScreenXPCPIDs.isEmpty,
+           let currentFrontSig,
+           input.previousIdleSignature == currentFrontSig {
+            return DialogProbeResult(
+                detected: nil,
+                discoveredXPCPIDs: discoveredXPCPIDs,
+                updatedLastHostPID: updatedLastHostPID,
+                idleFrontSignature: currentFrontSig,
+                currentTargetStillValid: false
+            )
+        }
+
+        func makeDetectedResult(_ detected: DetectedDialog) -> DialogProbeResult {
+            let sameTarget = input.currentTargetWindow != nil
+                && input.currentTargetPID == detected.pid
+                && input.currentTargetHostPID == detected.hostPID
+                && input.currentTargetIsXPC == detected.isXPC
+            let stillValid = sameTarget ? true : isCurrentTargetStillValid(input)
+            return DialogProbeResult(
+                detected: detected,
+                discoveredXPCPIDs: discoveredXPCPIDs,
+                updatedLastHostPID: updatedLastHostPID,
+                idleFrontSignature: nil,
+                currentTargetStillValid: stillValid
+            )
+        }
+
+        // 1. Check frontmost application's own qualified file dialog FIRST (prevents stale/background XPC helpers from hijacking)
+        // Finder X itself uses the in-process fast path; external XPC panels are still checked below.
+        if let frontPID = frontmostProbePID(input.frontPID == input.ownPID ? nil : input.frontPID,
+                                            frontBundle: input.frontBundle) {
+            let frontBundle = input.frontBundle
+            let appEl = makeAXApp(frontPID)
+
+            let focused = axElement(appEl, attribute: kAXFocusedWindowAttribute)
+            let allWindows = axElements(appEl, attribute: kAXWindowsAttribute) ?? []
+
+            // 1a. Check attached AXSheets on the focused window and all app windows first
+            if let focused, let sheets = axElements(focused, attribute: "AXSheets") {
+                for sheet in sheets {
+                    if let matched = validateInProcessDialog(sheet, bundleID: frontBundle) {
+                        return makeDetectedResult(
+                            DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
+                        )
+                    }
+                }
+            }
+            for win in allWindows {
+                if let sheets = axElements(win, attribute: "AXSheets") {
+                    for sheet in sheets {
+                        if let matched = validateInProcessDialog(sheet, bundleID: frontBundle) {
+                            return makeDetectedResult(
+                                DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 1b. Check explicit AXDialog / AXSheet windows before falling back to AXStandardWindow
+            for win in allWindows {
+                let subrole = axString(win, attribute: kAXSubroleAttribute) ?? ""
+                let identifier = (axString(win, attribute: kAXIdentifierAttribute) ?? "").lowercased()
+                let isExplicit = subrole == "AXDialog" || subrole == "AXSheet"
+                    || identifier.contains("openpanel") || identifier.contains("savepanel")
+                guard isExplicit else { continue }
+                if let matched = validateInProcessDialog(win, bundleID: frontBundle) {
+                    return makeDetectedResult(
+                        DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
+                    )
+                }
+            }
+
+            // 1c. Check focused window and remaining AXStandardWindow candidates on event-driven evaluations & appearance retries
+            if !input.isPeriodicFallback {
+                if let focused, let matched = validateInProcessDialog(focused, bundleID: frontBundle) {
+                    return makeDetectedResult(
+                        DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
+                    )
+                }
+                for win in allWindows {
+                    if let matched = validateInProcessDialog(win, bundleID: frontBundle) {
+                        return makeDetectedResult(
+                            DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Check sandboxed XPC Open/Save Panel Service windows with structural validation (including AXSheets, never falling back to appEl)
+        for pid in onScreenXPCPIDs {
             let appEl = makeAXApp(pid)
             let (hostPID, resolvedFrontHost) = resolveXPCHostPID(
                 xpcPID: pid,
@@ -598,141 +1090,42 @@ final class FileDialogCompanionService {
                 updatedLastHostPID = resolvedFrontHost
             }
             if let windows = axElements(appEl, attribute: kAXWindowsAttribute) {
-                var best: (AXUIElement, CGRect, Int)?
+                var candidates: [AXUIElement] = []
                 for win in windows {
-                    if isMinimized(win) { continue }
-                    guard let frame = axFrame(of: win), frame.width >= 360, frame.height >= 220 else { continue }
-                    let subrole = axString(win, attribute: kAXSubroleAttribute) ?? ""
+                    if let sheets = axElements(win, attribute: "AXSheets") {
+                        candidates.append(contentsOf: sheets)
+                    }
+                    candidates.append(win)
+                }
+                var best: (AXUIElement, CGRect, Int)?
+                for candidate in candidates {
+                    guard let matched = validateInProcessDialog(candidate, bundleID: xpcOpenSaveBundleID) else { continue }
+                    let subrole = axString(matched.window, attribute: kAXSubroleAttribute) ?? ""
                     let priority = (subrole == "AXDialog" || subrole == "AXSheet") ? 2 : (subrole == "AXStandardWindow" ? 1 : 0)
-                    let area = frame.width * frame.height
+                    let area = matched.frame.width * matched.frame.height
                     if let cur = best {
                         if priority > cur.2 || (priority == cur.2 && area > cur.1.width * cur.1.height) {
-                            best = (win, frame, priority)
+                            best = (matched.window, matched.frame, priority)
                         }
                     } else {
-                        best = (win, frame, priority)
+                        best = (matched.window, matched.frame, priority)
                     }
                 }
                 if let (win, frame, _) = best {
-                    let detected = DetectedDialog(window: win, pid: pid, hostPID: hostPID, isXPC: true, frame: frame)
-                    return DialogProbeResult(
-                        detected: detected,
-                        discoveredXPCPIDs: discoveredXPCPIDs,
-                        updatedLastHostPID: updatedLastHostPID,
-                        idleFrontSignature: nil
-                    )
-                }
-            }
-            if let cgFrame = onScreenSnapshot.xpcDialogFramesByPID[pid], cgFrame.width >= 360, cgFrame.height >= 220 {
-                let detected = DetectedDialog(window: appEl, pid: pid, hostPID: hostPID, isXPC: true, frame: cgFrame)
-                return DialogProbeResult(
-                    detected: detected,
-                    discoveredXPCPIDs: discoveredXPCPIDs,
-                    updatedLastHostPID: updatedLastHostPID,
-                    idleFrontSignature: nil
-                )
-            }
-        }
-
-        // 2. Check frontmost application's sheets or focused dialog window
-        guard let frontPID = input.frontPID else {
-            return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID, idleFrontSignature: nil)
-        }
-        // 静默兜底轮询下：若无在屏 XPC 面板且前台应用窗口签名较上次空探测未变化，直接短路跳过跨进程 AX IPC。
-        let currentFrontSig = onScreenSnapshot.frontSignature
-        if input.isPeriodicFallback,
-           let currentFrontSig,
-           input.previousIdleSignature == currentFrontSig {
-            return DialogProbeResult(
-                detected: nil,
-                discoveredXPCPIDs: discoveredXPCPIDs,
-                updatedLastHostPID: updatedLastHostPID,
-                idleFrontSignature: currentFrontSig
-            )
-        }
-        let frontBundle = input.frontBundle
-        let appEl = makeAXApp(frontPID)
-
-        let focused = axElement(appEl, attribute: kAXFocusedWindowAttribute)
-        let allWindows = axElements(appEl, attribute: kAXWindowsAttribute) ?? []
-
-        // 2a. Check attached AXSheets on the focused window and all app windows first
-        if let focused, let sheets = axElements(focused, attribute: "AXSheets") {
-            for sheet in sheets {
-                if let matched = validateInProcessDialog(sheet, bundleID: frontBundle) {
-                    let detected = DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
-                    return DialogProbeResult(
-                        detected: detected,
-                        discoveredXPCPIDs: discoveredXPCPIDs,
-                        updatedLastHostPID: updatedLastHostPID,
-                        idleFrontSignature: nil
+                    return makeDetectedResult(
+                        DetectedDialog(window: win, pid: pid, hostPID: hostPID, isXPC: true, frame: frame)
                     )
                 }
             }
         }
-        for win in allWindows {
-            if let sheets = axElements(win, attribute: "AXSheets") {
-                for sheet in sheets {
-                    if let matched = validateInProcessDialog(sheet, bundleID: frontBundle) {
-                        let detected = DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
-                        return DialogProbeResult(
-                            detected: detected,
-                            discoveredXPCPIDs: discoveredXPCPIDs,
-                            updatedLastHostPID: updatedLastHostPID,
-                            idleFrontSignature: nil
-                        )
-                    }
-                }
-            }
-        }
 
-        // 2b. Check explicit AXDialog / AXSheet windows before falling back to AXStandardWindow
-        for win in allWindows {
-            let subrole = axString(win, attribute: kAXSubroleAttribute) ?? ""
-            let identifier = (axString(win, attribute: kAXIdentifierAttribute) ?? "").lowercased()
-            let isExplicit = subrole == "AXDialog" || subrole == "AXSheet"
-                || identifier.contains("openpanel") || identifier.contains("savepanel")
-            guard isExplicit else { continue }
-            if let matched = validateInProcessDialog(win, bundleID: frontBundle) {
-                let detected = DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
-                return DialogProbeResult(
-                    detected: detected,
-                    discoveredXPCPIDs: discoveredXPCPIDs,
-                    updatedLastHostPID: updatedLastHostPID,
-                    idleFrontSignature: nil
-                )
-            }
-        }
-
-        // Skip expensive AXStandardWindow BFS during periodic fallback ticks;
-        // event-driven AXObserver / didActivateApplication evaluations still inspect them.
-        if input.isPeriodicFallback {
-            return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID, idleFrontSignature: currentFrontSig)
-        }
-
-        // 2c. Check focused window and remaining windows (unwrapping any nested AXSheet/AXDialog)
-        if let focused, let matched = validateInProcessDialog(focused, bundleID: frontBundle) {
-            let detected = DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
-            return DialogProbeResult(
-                detected: detected,
-                discoveredXPCPIDs: discoveredXPCPIDs,
-                updatedLastHostPID: updatedLastHostPID,
-                idleFrontSignature: nil
-            )
-        }
-        for win in allWindows {
-            if let matched = validateInProcessDialog(win, bundleID: frontBundle) {
-                let detected = DetectedDialog(window: matched.window, pid: frontPID, hostPID: frontPID, isXPC: false, frame: matched.frame)
-                return DialogProbeResult(
-                    detected: detected,
-                    discoveredXPCPIDs: discoveredXPCPIDs,
-                    updatedLastHostPID: updatedLastHostPID,
-                    idleFrontSignature: nil
-                )
-            }
-        }
-
-        return DialogProbeResult(detected: nil, discoveredXPCPIDs: discoveredXPCPIDs, updatedLastHostPID: updatedLastHostPID, idleFrontSignature: currentFrontSig)
+        return DialogProbeResult(
+            detected: nil,
+            discoveredXPCPIDs: discoveredXPCPIDs,
+            updatedLastHostPID: updatedLastHostPID,
+            idleFrontSignature: currentFrontSig,
+            currentTargetStillValid: false
+        )
     }
 
     nonisolated private static func resolveXPCHostPID(
@@ -847,64 +1240,87 @@ final class FileDialogCompanionService {
         return ids
     }
 
+    nonisolated private static func hasStructuralNonCancelDefaultButton(on element: AXUIElement) -> Bool {
+        guard let defaultBtn = axElement(element, attribute: kAXDefaultButtonAttribute) else {
+            return false
+        }
+        let role = axString(defaultBtn, attribute: kAXRoleAttribute) ?? ""
+        guard role == kAXButtonRole as String else { return false }
+        let title = axString(defaultBtn, attribute: kAXTitleAttribute) ?? ""
+        return !isCancelButtonTitle(title)
+    }
+
+    nonisolated private static func isForbiddenBackgroundElement(_ element: AXUIElement) -> Bool {
+        guard !Thread.isMainThread else { return false }
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success && pid == ProcessInfo.processInfo.processIdentifier
+    }
+
     nonisolated private static func validateInProcessDialog(_ element: AXUIElement, bundleID: String?) -> (window: AXUIElement, frame: CGRect)? {
+        if isForbiddenBackgroundElement(element) { return nil }
         if isMinimized(element) { return nil }
         guard let frame = axFrame(of: element), frame.width >= 360, frame.height >= 220 else {
             return nil
         }
-        if bundleID == xpcOpenSaveBundleID {
-            return (element, frame)
-        }
 
+        let role = axString(element, attribute: kAXRoleAttribute) ?? ""
         let subrole = axString(element, attribute: kAXSubroleAttribute) ?? ""
         let identifier = (axString(element, attribute: kAXIdentifierAttribute) ?? "").lowercased()
-        let isExplicitDialog = subrole == "AXDialog"
+        let isExplicitDialog = role == "AXSheet"
+            || subrole == "AXDialog"
             || subrole == "AXSheet"
             || identifier.contains("openpanel")
             || identifier.contains("savepanel")
-        let isStandardWindow = subrole == "AXStandardWindow"
+        let isStandardWindow = subrole == "AXStandardWindow" || (bundleID == xpcOpenSaveBundleID && role == kAXWindowRole as String)
         guard isExplicitDialog || isStandardWindow else { return nil }
 
-        // Bounded BFS to confirm it contains a file browser (AXOutline/AXBrowser) + dialog action buttons.
-        // If an AXStandardWindow hosts a nested AXSheet/AXDialog (common in Electron apps), track that
-        // inner dialog so the companion bar docks tightly to the dialog rather than the outer app window.
+        // Bounded BFS to confirm it contains a file list (AXOutline/AXBrowser/AXTable/AXList/AXCollection)
+        // + dialog action buttons (recognizing kAXDefaultButtonAttribute regardless of custom prompt title).
         var queue: [(AXUIElement, Int)] = [(element, 0)]
         var visited = 0
         var hasFileList = false
         var hasCancelBtn = false
         var hasPrimaryActionBtn = false
+        var hasStructuralDefaultBtn = hasStructuralNonCancelDefaultButton(on: element)
         var nestedDialog: (window: AXUIElement, frame: CGRect)?
 
         while !queue.isEmpty && visited < 160 {
             let (node, depth) = queue.removeFirst()
             visited += 1
-            let role = axString(node, attribute: kAXRoleAttribute) ?? ""
+            let nodeRole = axString(node, attribute: kAXRoleAttribute) ?? ""
             if depth > 0 && isStandardWindow && nestedDialog == nil {
                 let nodeSubrole = axString(node, attribute: kAXSubroleAttribute) ?? ""
                 let nodeID = (axString(node, attribute: kAXIdentifierAttribute) ?? "").lowercased()
-                if role == "AXSheet" || nodeSubrole == "AXSheet" || nodeSubrole == "AXDialog"
+                if nodeRole == "AXSheet" || nodeSubrole == "AXSheet" || nodeSubrole == "AXDialog"
                     || nodeID.contains("openpanel") || nodeID.contains("savepanel") {
                     if let subFrame = axFrame(of: node), subFrame.width >= 360, subFrame.height >= 220 {
                         nestedDialog = (node, subFrame)
+                        if !hasStructuralDefaultBtn {
+                            hasStructuralDefaultBtn = hasStructuralNonCancelDefaultButton(on: node)
+                        }
                     }
                 }
             }
-            if role == kAXOutlineRole as String || role == kAXBrowserRole as String {
+            if isFileListRole(nodeRole) {
                 hasFileList = true
-            } else if role == kAXButtonRole as String {
+            } else if nodeRole == kAXButtonRole as String {
                 let rawTitle = axString(node, attribute: kAXTitleAttribute) ?? ""
-                let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if title == "cancel" || title == "取消" {
+                if isCancelButtonTitle(rawTitle) {
                     hasCancelBtn = true
                 } else if isDialogActionButtonTitle(rawTitle) {
                     hasPrimaryActionBtn = true
                 }
             }
-            if isExplicitDialog && hasFileList && (hasCancelBtn || hasPrimaryActionBtn) {
-                return (element, frame)
-            }
-            if isStandardWindow && hasFileList && hasCancelBtn && hasPrimaryActionBtn {
-                return nestedDialog ?? (element, frame)
+            let signals = DialogStructureSignals(
+                isExplicitDialog: isExplicitDialog,
+                isStandardWindow: isStandardWindow,
+                hasFileList: hasFileList,
+                hasCancelButton: hasCancelBtn,
+                hasPrimaryActionButton: hasPrimaryActionBtn,
+                hasStructuralDefaultButton: hasStructuralDefaultBtn
+            )
+            if matchesFileDialogStructure(signals) {
+                return isExplicitDialog ? (element, frame) : (nestedDialog ?? (element, frame))
             }
             if depth < 7, let children = axElements(node, attribute: kAXChildrenAttribute) {
                 for child in children.prefix(32) {
@@ -917,8 +1333,58 @@ final class FileDialogCompanionService {
 
     // MARK: - Companion Panel Lifecycle
 
+    private func ensureCompanionPanel() -> FileDialogCompanionPanel {
+        if let existing = panel { return existing }
+        let p = FileDialogCompanionPanel()
+        p.onSubmitPath = { [weak self] rawPath in
+            self?.navigateTargetDialog(to: rawPath)
+        }
+        p.onCancelFocus = { [weak self] in
+            self?.refocusTargetDialog()
+        }
+        panel = p
+        return p
+    }
+
+    private func startTrackingTimerIfNeeded() {
+        guard trackingTimer == nil else { return }
+        trackingTimer = Self.scheduleCommonModeTimer(interval: 0.25, tolerance: 0.05) { [weak self] in
+            self?.syncTrackedDialogGeometry()
+        }
+    }
+
+    private func showInProcessCompanion(for localPanel: NSSavePanel) {
+        cancelDialogAppearanceRetries()
+        pendingSwitchRetryWork?.cancel()
+        pendingSwitchRetryWork = nil
+        targetSwitchHysteresis.reset()
+        lastIdleFrontSignature = nil
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let changedTarget = (targetInProcessPanel !== localPanel || targetWindow != nil)
+        targetWindow = nil
+        targetInProcessPanel = localPanel
+        targetPID = ownPID
+        targetHostPID = ownPID
+        targetIsXPC = false
+
+        if changedTarget {
+            let f = localPanel.frame
+            DebugLog.info("FileDialog", "Attached to in-process panel frame=\(Int(f.width))x\(Int(f.height))")
+        }
+
+        let companion = ensureCompanionPanel()
+        let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
+        companion.update(cocoaDialogFrame: localPanel.frame, openDirectories: openDirs)
+
+        syncDiscoveryTimerCadence()
+        startTrackingTimerIfNeeded()
+    }
+
     private func showCompanion(for window: AXUIElement, pid: pid_t, hostPID: pid_t, isXPC: Bool, frame: CGRect) {
-        let changedTarget = (targetPID != pid || targetHostPID != hostPID || targetIsXPC != isXPC)
+        cancelDialogAppearanceRetries()
+        let changedTarget = (targetPID != pid || targetHostPID != hostPID || targetIsXPC != isXPC || targetInProcessPanel != nil)
+        targetInProcessPanel = nil
         targetWindow = window
         targetPID = pid
         targetHostPID = hostPID
@@ -929,31 +1395,13 @@ final class FileDialogCompanionService {
             DebugLog.info("FileDialog", "Attached to dialog pid=\(pid) host=\(hostName)(\(hostPID)) xpc=\(isXPC) frame=\(Int(frame.width))x\(Int(frame.height))")
         }
 
-        let companion = panel ?? {
-            let p = FileDialogCompanionPanel()
-            p.onSubmitPath = { [weak self] rawPath in
-                self?.navigateTargetDialog(to: rawPath)
-            }
-            p.onCancelFocus = { [weak self] in
-                self?.refocusTargetDialog()
-            }
-            panel = p
-            return p
-        }()
-
+        let companion = ensureCompanionPanel()
         let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
         companion.update(axDialogFrame: frame, openDirectories: openDirs)
 
         // 附着活跃文件对话框期间暂停发现兜底定时器，交由 trackingTimer 独立维护几何同步。
         syncDiscoveryTimerCadence()
-
-        if trackingTimer == nil {
-            trackingTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.syncTrackedDialogGeometry()
-                }
-            }
-        }
+        startTrackingTimerIfNeeded()
     }
 
     private func syncTrackedDialogGeometry() {
@@ -962,6 +1410,17 @@ final class FileDialogCompanionService {
             return
         }
         if isNavigating || isSyncingGeometry || panel?.isPresentingMenu == true {
+            return
+        }
+        if let localPanel = targetInProcessPanel {
+            let appStillActive = (NSApp?.isActive ?? false) || isInteractingWithPanel
+            if localPanel.isVisible && !localPanel.isMiniaturized && appStillActive {
+                let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
+                panel?.update(cocoaDialogFrame: localPanel.frame, openDirectories: openDirs)
+            } else {
+                targetInProcessPanel = nil
+                evaluateActiveDialog()
+            }
             return
         }
         guard let targetWindow else {
@@ -979,6 +1438,15 @@ final class FileDialogCompanionService {
             : Set<pid_t>()
 
         Self.axProbeQueue.async { [weak self] in
+            guard Self.canUseBackgroundAX(for: pid) else {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isSyncingGeometry = false
+                    guard self.isRunning, !self.isNavigating, self.evalGeneration == gen, self.targetPID == pid else { return }
+                    self.evaluateActiveDialog()
+                }
+                return
+            }
             let minimized = Self.isMinimized(winBox.value)
             let resolvedFrame: CGRect?
             if minimized {
@@ -1024,11 +1492,12 @@ final class FileDialogCompanionService {
     }
 
     private func hideCompanion() {
-        let wasAttached = (targetWindow != nil)
+        let wasAttached = (targetWindow != nil || targetInProcessPanel != nil)
         evalGeneration &+= 1
         trackingTimer?.invalidate()
         trackingTimer = nil
         targetWindow = nil
+        targetInProcessPanel = nil
         targetPID = 0
         targetHostPID = 0
         targetIsXPC = false
@@ -1061,6 +1530,11 @@ final class FileDialogCompanionService {
     }
 
     private func refocusTargetDialog() {
+        if let localPanel = targetInProcessPanel {
+            panel?.prepareForTargetFocus()
+            localPanel.makeKeyAndOrderFront(nil)
+            return
+        }
         guard let win = targetWindow else { return }
         refocusTargetDialog(pid: targetPID, hostPID: targetHostPID, isXPC: targetIsXPC, window: win)
     }
@@ -1110,6 +1584,14 @@ final class FileDialogCompanionService {
         let resolvedURL = URL(fileURLWithPath: resolvedPath)
         let recentDir = isDir.boolValue ? resolvedPath : resolvedURL.deletingLastPathComponent().path
         AppStorage.recordFileDialogRecentPath(recentDir)
+
+        if let localPanel = targetInProcessPanel {
+            Self.applyPath(resolvedURL, isDirectory: isDir.boolValue, to: localPanel)
+            panel?.prepareForTargetFocus()
+            localPanel.makeKeyAndOrderFront(nil)
+            DebugLog.info("FileDialog", "Navigated in-process panel directly to \(resolvedPath)")
+            return
+        }
 
         guard let win = targetWindow else {
             DebugLog.warn("FileDialog", "navigateTargetDialog aborted: targetWindow is nil")
@@ -1593,6 +2075,7 @@ final class FileDialogCompanionService {
     }
 
     nonisolated private static func axElement(_ element: AXUIElement, attribute: String) -> AXUIElement? {
+        if isForbiddenBackgroundElement(element) { return nil }
         AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
@@ -1605,6 +2088,7 @@ final class FileDialogCompanionService {
     }
 
     nonisolated private static func axElements(_ element: AXUIElement, attribute: String) -> [AXUIElement]? {
+        if isForbiddenBackgroundElement(element) { return nil }
         AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
@@ -1618,6 +2102,7 @@ final class FileDialogCompanionService {
     }
 
     nonisolated private static func axString(_ element: AXUIElement, attribute: String) -> String? {
+        if isForbiddenBackgroundElement(element) { return nil }
         AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else {
@@ -1627,6 +2112,7 @@ final class FileDialogCompanionService {
     }
 
     nonisolated private static func isMinimized(_ element: AXUIElement) -> Bool {
+        if isForbiddenBackgroundElement(element) { return false }
         AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXMinimizedAttribute as CFString, &value) == .success else {
@@ -1636,6 +2122,7 @@ final class FileDialogCompanionService {
     }
 
     nonisolated private static func axFrame(of element: AXUIElement) -> CGRect? {
+        if isForbiddenBackgroundElement(element) { return nil }
         AXUIElementSetMessagingTimeout(element, axTimeoutSeconds)
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?

@@ -558,7 +558,24 @@ enum DockWindowActionExecutor {
         return flag.boolValue ? .minimized : .visible
     }
 
+    /// Runs `body` on the main thread. A background queue may wait for main,
+    /// but a caller already on main never waits on itself (no deadlock).
+    static func onMainThread<T>(_ body: () -> T) -> T {
+        if Thread.isMainThread { return body() }
+        return DispatchQueue.main.sync(execute: body)
+    }
+
+    static func isOwnProcess(_ pid: pid_t) -> Bool { pid == getpid() }
+
     static func perform(_ behavior: DockClickBehavior, on app: NSRunningApplication, fallbackToHide: Bool,
+                        ledger: inout DockMinimizeLedger<AXUIElement>, shouldProceed: () -> Bool) -> Bool {
+        // Never send in-process AX writes to Finder X from a background queue.
+        // Callers that target Finder X use `performOwn` with a window-number ledger.
+        if isOwnProcess(app.processIdentifier), behavior != .hideApplication { return false }
+        return performExternal(behavior, on: app, fallbackToHide: fallbackToHide, ledger: &ledger, shouldProceed: shouldProceed)
+    }
+
+    private static func performExternal(_ behavior: DockClickBehavior, on app: NSRunningApplication, fallbackToHide: Bool,
                         ledger: inout DockMinimizeLedger<AXUIElement>, shouldProceed: () -> Bool) -> Bool {
         guard shouldProceed(), !app.isTerminated else { return false }
         let visible = visibleWindowFrames(for: app.processIdentifier)
@@ -619,6 +636,7 @@ enum DockWindowActionExecutor {
     }
 
     static func restore(on app: NSRunningApplication, ledger: inout DockMinimizeLedger<AXUIElement>, shouldProceed: () -> Bool) -> Bool {
+        if isOwnProcess(app.processIdentifier) { return false }
         guard shouldProceed(), !app.isTerminated else { return false }
         let entries = ledger.entries
         var accepted = false
@@ -646,6 +664,145 @@ enum DockWindowActionExecutor {
             if let focused, shouldProceed(), minimizedState(focused) == .visible { _ = AXUIElementPerformAction(focused, kAXRaiseAction as CFString) }
         }
         return accepted
+    }
+
+    // MARK: Finder X's own windows (native AppKit, main thread only)
+
+    /// Windows Finder X itself may minimize from a Dock click: ordinary titled,
+    /// miniaturizable document windows. Panels, sheets and fullscreen windows are excluded.
+    static func isManageableOwnWindow(_ window: NSWindow) -> Bool {
+        !(window is NSPanel) && window.styleMask.contains(.titled) && window.sheetParent == nil
+    }
+
+    static func ownWindowState(_ windowNumber: Int) -> DockNativeWindowState {
+        guard let window = NSApp.windows.first(where: { $0.windowNumber == windowNumber }) else { return .gone }
+        return window.isMiniaturized ? .minimized : .visible
+    }
+
+    /// Cocoa frame converted to the top-left CG coordinate space used by CGWindowList bounds.
+    static func cgFrame(of window: NSWindow) -> CGRect {
+        let frame = window.frame
+        let primaryTop = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.maxY
+            ?? NSScreen.screens.first?.frame.maxY ?? 0
+        return CGRect(x: frame.minX, y: primaryTop - frame.maxY, width: frame.width, height: frame.height)
+    }
+
+    /// Minimizes Finder X's own visible windows with `NSWindow.miniaturize`.
+    /// Must be called with the own-window ledger; never touches Accessibility.
+    static func performOwn(_ behavior: DockClickBehavior, fallbackToHide: Bool,
+                           ledger: inout DockMinimizeLedger<Int>, shouldProceed: () -> Bool) -> Bool {
+        var local = ledger
+        let accepted = onMainThread { () -> (Bool, DockMinimizeLedger<Int>) in
+            var ledger = local
+            let ok = performOwnOnMain(behavior, fallbackToHide: fallbackToHide, ledger: &ledger, shouldProceed: shouldProceed)
+            return (ok, ledger)
+        }
+        local = accepted.1
+        ledger = local
+        return accepted.0
+    }
+
+    private static func performOwnOnMain(_ behavior: DockClickBehavior, fallbackToHide: Bool,
+                                         ledger: inout DockMinimizeLedger<Int>, shouldProceed: () -> Bool) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard shouldProceed() else { return false }
+        if behavior == .hideApplication {
+            guard DockNativeWindowPolicy.permitsHide(bundleIdentifier: Bundle.main.bundleIdentifier, explicitlyRequested: true,
+                                                    fallbackEnabled: false, allEligibleUnsupported: false), shouldProceed() else { return false }
+            NSApp.hide(nil)
+            return true
+        }
+        let visible = visibleWindowFrames(for: getpid())
+        guard !visible.isEmpty else { return false }
+        let focused = NSApp.keyWindow ?? NSApp.mainWindow
+        let windows = NSApp.windows.filter { isManageableOwnWindow($0) && $0.windowNumber > 0 }
+        // Keep the focused window until last, so native focus does not move away early.
+        let ordered = windows.sorted { a, b in (a !== focused) && (b === focused) }
+        var eligible = 0
+        var unsupported = 0
+        var safeFallback = windows.count < maxWindows
+        var candidates: [(window: NSWindow, rect: CGRect)] = []
+        for window in ordered.prefix(maxWindows) {
+            guard shouldProceed() else { return false }
+            let rect = cgFrame(of: window)
+            guard window.isVisible, !window.isMiniaturized, !window.styleMask.contains(.fullScreen),
+                  DockNativeWindowPolicy.matchesVisibleFrame(rect, visibleFrames: visible) else {
+                safeFallback = false; continue
+            }
+            candidates.append((window, rect))
+        }
+        let candidateFrames = candidates.map(\.rect)
+        var accepted = false
+        for candidate in candidates {
+            guard shouldProceed() else { return accepted }
+            let window = candidate.window
+            guard DockNativeWindowPolicy.unambiguousCurrentSpace(frame: candidate.rect, candidateFrames: candidateFrames, visibleFrames: visible) else {
+                safeFallback = false; continue
+            }
+            eligible += 1
+            guard window.styleMask.contains(.miniaturizable) else { unsupported += 1; continue }
+            guard shouldProceed(), window.isVisible, !window.isMiniaturized else { safeFallback = false; continue }
+            let number = window.windowNumber
+            window.miniaturize(nil)
+            let now = ProcessInfo.processInfo.systemUptime
+            ledger.recordAccepted(number, state: window.isMiniaturized ? .minimized : .visible,
+                                  wasFocused: window === focused, now: now)
+            accepted = true
+        }
+        if !accepted, safeFallback, eligible > 0, eligible == unsupported,
+           DockNativeWindowPolicy.permitsHide(bundleIdentifier: Bundle.main.bundleIdentifier, explicitlyRequested: false,
+                fallbackEnabled: fallbackToHide, allEligibleUnsupported: true), shouldProceed() {
+            NSApp.hide(nil)
+            return true
+        }
+        return accepted
+    }
+
+    static func restoreOwn(ledger: inout DockMinimizeLedger<Int>, shouldProceed: () -> Bool) -> Bool {
+        let snapshot = ledger
+        let result = onMainThread { () -> (Bool, DockMinimizeLedger<Int>) in
+            var ledger = snapshot
+            let ok = restoreOwnOnMain(ledger: &ledger, shouldProceed: shouldProceed)
+            return (ok, ledger)
+        }
+        ledger = result.1
+        return result.0
+    }
+
+    private static func restoreOwnOnMain(ledger: inout DockMinimizeLedger<Int>, shouldProceed: () -> Bool) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard shouldProceed() else { return false }
+        let entries = ledger.entries
+        var accepted = false
+        var focused: NSWindow?
+        for entry in entries {
+            guard shouldProceed() else { break }
+            let state = ownWindowState(entry.window)
+            if state == .gone || (state == .visible && entry.confirmed) { ledger.forget(entry.window); continue }
+            guard state == .minimized,
+                  let window = NSApp.windows.first(where: { $0.windowNumber == entry.window }),
+                  shouldProceed() else { continue }
+            window.deminiaturize(nil)
+            accepted = true
+            if !window.isMiniaturized { ledger.forget(entry.window) }
+            if entry.wasFocused { focused = window }
+        }
+        if accepted, shouldProceed() {
+            if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+            if let focused, shouldProceed(), !focused.isMiniaturized { focused.makeKeyAndOrderFront(nil) }
+        }
+        return accepted
+    }
+
+    static func reconcileOwn(ledger: inout DockMinimizeLedger<Int>, now: TimeInterval) -> Bool {
+        let snapshot = ledger
+        let result = onMainThread { () -> (Bool, DockMinimizeLedger<Int>) in
+            var ledger = snapshot
+            let ok = ledger.reconcile(now: now, state: ownWindowState)
+            return (ok, ledger)
+        }
+        ledger = result.1
+        return result.0
     }
 
     static func makeAXApp(_ pid: pid_t) -> AXUIElement {
@@ -716,6 +873,8 @@ private final class DockClickWorker: @unchecked Sendable {
     private var lastTriggeredByPID: [pid_t: LastTriggerRecord] = [:]
     private struct ProcessLedger { let process: DockRunningAppSnapshot; var ledger: DockMinimizeLedger<AXUIElement> }
     private var minimizedByPID: [pid_t: ProcessLedger] = [:]
+    /// Finder X's own minimized windows, tracked by `NSWindow.windowNumber` (never AX handles).
+    private var ownMinimized = DockMinimizeLedger<Int>(same: ==)
     private var pendingAction: DispatchWorkItem?
 
     func configure(_ next: DockClickPolicyConfig) {
@@ -728,7 +887,7 @@ private final class DockClickWorker: @unchecked Sendable {
             queue.async { [self] in
                 pendingDown = nil
                 pendingAction?.cancel(); pendingAction = nil
-                if !next.isEnabled { lastTriggeredByPID.removeAll(); minimizedByPID.removeAll() }
+                if !next.isEnabled { lastTriggeredByPID.removeAll(); minimizedByPID.removeAll(); ownMinimized = DockMinimizeLedger<Int>(same: ==) }
             }
         }
     }
@@ -757,7 +916,10 @@ private final class DockClickWorker: @unchecked Sendable {
             lock.lock(); generation &+= 1; lock.unlock()
         }
         queue.async { [self] in
-            if let pid { lastTriggeredByPID.removeValue(forKey: pid); minimizedByPID.removeValue(forKey: pid) }
+            if let pid {
+                lastTriggeredByPID.removeValue(forKey: pid); minimizedByPID.removeValue(forKey: pid)
+                if pid == getpid() { ownMinimized = DockMinimizeLedger<Int>(same: ==) }
+            }
             else { inspector.invalidateCache(); pendingDown = nil; pendingAction?.cancel(); pendingAction = nil }
         }
     }
@@ -798,7 +960,14 @@ private final class DockClickWorker: @unchecked Sendable {
                 guard let clicked = DockClickDecisionPolicy.uniquelyResolve(item, running: running) else { return }
                 let pid = clicked.processIdentifier
                 var hasOwnedMinimized = false
-                if var tracked = minimizedByPID[pid] {
+                if pid == getpid() {
+                    let hadOwnedWindows = !ownMinimized.entries.isEmpty
+                    hasOwnedMinimized = DockWindowActionExecutor.reconcileOwn(ledger: &ownMinimized, now: timestamp)
+                    if policy.behavior == .minimizeWindows,
+                       DockClickDecisionPolicy.suppressMinimizeAfterLedgerReconcile(hadOwnedWindows: hadOwnedWindows, stillOwned: hasOwnedMinimized) {
+                        return
+                    }
+                } else if var tracked = minimizedByPID[pid] {
                     if tracked.process.isSameProcess(as: clicked) {
                         let hadOwnedWindows = !tracked.ledger.entries.isEmpty
                         hasOwnedMinimized = tracked.ledger.reconcile(now: timestamp, state: DockWindowActionExecutor.minimizedState)
@@ -846,6 +1015,11 @@ private final class DockClickWorker: @unchecked Sendable {
                   target.isSameProcess(as: Self.snapshot(app)) else { return }
             let valid = { self.active(token, click: click) && !app.isTerminated && ProcessInfo.processInfo.systemUptime - timestamp < 1.6 }
             let pid = target.processIdentifier
+            if pid == getpid() {
+                self.performOwnSchedule(behavior: behavior, fallback: fallback, valid: valid, frontAtRelease: frontAtRelease,
+                                        target: target, token: token, click: click, timestamp: timestamp, retrying: retrying)
+                return
+            }
             var tracked = self.minimizedByPID[pid] ?? ProcessLedger(process: target, ledger: DockMinimizeLedger(same: { CFEqual($0, $1) }))
             guard tracked.process.isSameProcess(as: target) else { self.minimizedByPID.removeValue(forKey: pid); return }
             let accepted: Bool
@@ -872,6 +1046,37 @@ private final class DockClickWorker: @unchecked Sendable {
         }
         pendingAction = work
         queue.asyncAfter(deadline: .now() + (retrying ? 0.12 : 0.045), execute: work)
+    }
+
+    /// Same minimize/restore bookkeeping as other apps, but Finder X's own
+    /// windows are changed on the main thread with native `NSWindow` APIs.
+    private func performOwnSchedule(behavior: DockClickBehavior?, fallback: Bool, valid: @escaping () -> Bool,
+                                    frontAtRelease: pid_t?, target: DockRunningAppSnapshot, token: UInt64, click: UInt64,
+                                    timestamp: TimeInterval, retrying: Bool) {
+        let pid = getpid()
+        let accepted: Bool
+        if let behavior {
+            guard valid(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            if behavior == .hideApplication {
+                accepted = DockWindowActionExecutor.onMainThread {
+                    guard valid() else { return false }
+                    NSApp.hide(nil)
+                    return true
+                }
+            } else {
+                accepted = DockWindowActionExecutor.performOwn(behavior, fallbackToHide: fallback, ledger: &ownMinimized, shouldProceed: valid)
+            }
+        } else {
+            let currentFront = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard currentFront == pid || currentFront == frontAtRelease else { return }
+            guard DockWindowActionExecutor.reconcileOwn(ledger: &ownMinimized, now: ProcessInfo.processInfo.systemUptime) else { return }
+            accepted = DockWindowActionExecutor.restoreOwn(ledger: &ownMinimized, shouldProceed: valid)
+        }
+        if accepted { lastTriggeredByPID[pid] = LastTriggerRecord(timestamp: timestamp, intent: behavior == nil ? .restoreMinimized : .minimizeOrHide) }
+        else if behavior == nil, !retrying, !ownMinimized.entries.isEmpty, valid() {
+            schedule(target: target, behavior: nil, fallback: false, token: token, click: click,
+                     frontAtRelease: frontAtRelease, timestamp: timestamp, retrying: true)
+        }
     }
 
     private static func snapshot(_ app: NSRunningApplication) -> DockRunningAppSnapshot {

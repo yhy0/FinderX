@@ -509,8 +509,24 @@ final class SpatialDockContextMenuTests: XCTestCase {
                 timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:panel.panel.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1))
             panel.bar.rightMouseDown(with:event)
         }
-        let tile = try XCTUnwrap(panel.bar.membershipFrames[entry.id])
-        try rightClick(NSPoint(x:tile.midX,y:tile.midY))
+        // AppKit/WindowServer can retain the previous presentation frame
+        // after the model settles. Wait for the test's synthetic tile to
+        // actually be inside the visible rail, not a fixed delay or a model
+        // frame that a real pointer could never hit. Still require real
+        // responder routing and report the readiness duration.
+        let readyStart = ProcessInfo.processInfo.systemUptime
+        let readyDeadline = readyStart + 1.5
+        var tile = try XCTUnwrap(panel.bar.membershipFrames[entry.id])
+        while !panel.bar.bounds.contains(NSPoint(x:tile.midX,y:tile.midY)),
+              ProcessInfo.processInfo.systemUptime < readyDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+            tile = try XCTUnwrap(panel.bar.membershipFrames[entry.id])
+        }
+        let point = NSPoint(x:tile.midX,y:tile.midY)
+        print("DOCK_MENU_FIXTURE_READY_MS \(Int((ProcessInfo.processInfo.systemUptime-readyStart)*1000))")
+        XCTAssertTrue(panel.bar.bounds.contains(point), "Presentation tile must be inside the bar before clicking: tile=\(tile) bar=\(panel.bar.bounds)")
+        XCTAssertFalse(panel.panel.ignoresMouseEvents, "Input gate changed before right click")
+        try rightClick(point)
         XCTAssertEqual(routed,.item)
         XCTAssertFalse(try XCTUnwrap(routed).showsNativeDockRestore(hidesNativeDock:true))
         routed = nil
@@ -716,6 +732,84 @@ final class SpatialDockContextMenuTests: XCTestCase {
         XCTAssertTrue(eligible("New Window", actions: ["AXShowMenu", "AXPress"]))
     }
 
+    func testExplicitActionRankingKeepsDistinctWindowAndCreationCommands() {
+        func a(_ title: String, _ menu: String = "File", _ rank: Int) -> SpatialDockAppAction {
+            .init(title: title, menuTitle: menu, itemTitle: title, priority: rank)
+        }
+        let rows = [a("New Window", "File", 0), a("New Private Window", "File", 1),
+                    a("New Tab", "File", 2), a("New Terminal Tab", "Shell", 2),
+                    a("New Chat", "File", 4), a("New Chat", "Window", 4),
+                    a("New Session", "File", 4)]
+        let ranked = SpatialDockQuickActions.rankedUnique(rows, limit: 8)
+        XCTAssertEqual(Set(ranked.map(\.title)), ["New Window", "New Private Window", "New Tab",
+            "New Terminal Tab", "New Session"])
+        XCTAssertEqual(ranked.first?.title, "New Window")
+        XCTAssertEqual(SpatialDockQuickActions.rankedUnique(rows, limit: 1).first?.title, "New Window")
+        XCTAssertEqual(SpatialDockQuickActions.explicitPriority(title: "Neues Dokument", menuTitle: "Datei", command: "N", modifiers: 0), 6)
+        XCTAssertNil(SpatialDockQuickActions.explicitPriority(title: "Jump to Symbol", menuTitle: "Go", command: "T", modifiers: 0))
+        XCTAssertNil(SpatialDockQuickActions.explicitPriority(title: "Delete", menuTitle: "Edit", command: "N", modifiers: 0))
+        XCTAssertNil(SpatialDockQuickActions.explicitPriority(title: "Delete", menuTitle: "File", command: "N", modifiers: 0))
+        XCTAssertEqual(SpatialDockQuickActions.priority(for: "打开新的窗口"), 0)
+        XCTAssertEqual(SpatialDockQuickActions.priority(for: "打开新的无痕式窗口"), 1)
+        XCTAssertNil(SpatialDockQuickActions.explicitPriority(title: "Other", menuTitle: "File", command: "N", modifiers: 1))
+        XCTAssertFalse(SpatialDockQuickActions.isCreationCommandContext(menuTitle: "Window", isApplicationMenu: false, command: nil))
+        XCTAssertFalse(SpatialDockQuickActions.isCreationCommandContext(menuTitle: "历史记录", isApplicationMenu: false, command: "1"))
+        XCTAssertTrue(SpatialDockQuickActions.isCreationCommandContext(menuTitle: "Shell", isApplicationMenu: false, command: nil))
+        XCTAssertTrue(SpatialDockQuickActions.isCreationCommandContext(menuTitle: "窗口", isApplicationMenu: false, command: "N"))
+        XCTAssertEqual(SpatialDockQuickActions.priority(for: "New Terminal Tab"), 2)
+        XCTAssertEqual(SpatialDockQuickActions.priority(for: "新聊天"), 4)
+        XCTAssertEqual(SpatialDockQuickActions.priority(for: "New Session"), 4)
+        // An explicit creation command is not authority for automatic
+        // current-Space window creation.
+        XCTAssertFalse(SpatialDockQuickActions.isEligibleNewWindowAction(title: "New Session", role: "AXMenuItem", enabled: true, actionNames: ["AXPress"]))
+    }
+
+    func testReadOnlyLiveQuickActionDiscoveryForRunningApps() throws {
+        guard ProcessInfo.processInfo.environment["FINDERX_DOCK_QUICK_ACTIONS_LIVE"] == "1",
+              AXIsProcessTrusted() else { throw XCTSkip("Opt-in real Dock application command inventory; read-only") }
+        let apps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.activationPolicy == .regular && $0.processIdentifier != getpid() }
+        var positive = 0
+        for app in apps.prefix(40) {
+            let start = ProcessInfo.processInfo.systemUptime
+            let actions = SpatialDockQuickActions.discover(pid: app.processIdentifier)
+            if !actions.isEmpty { positive += 1 }
+            XCTAssertEqual(Set(actions.map { SpatialDockQuickActions.normalizedTitle($0.title) }).count, actions.count)
+            XCTAssertTrue(actions.allSatisfy { $0.reference != nil }, "External actions must have an original AX handle")
+            print("DOCK_QUICK_ACTIONS_LIVE app=\(app.localizedName ?? "App") count=\(actions.count) ms=\(Int((ProcessInfo.processInfo.systemUptime-start)*1000)) actions=\(actions.map(\.title).joined(separator: "|"))")
+        }
+        print("DOCK_QUICK_ACTIONS_LIVE apps=\(apps.count) positive=\(positive)")
+        guard positive > 0 else { throw XCTSkip("No accessible application quick actions during read-only sampling") }
+    }
+
+    /// Explicit right-click command on a disposable external fixture only.
+    /// The fixture writes a counter rather than creating/activating a user window.
+    func testLiveExactQuickActionExecutesOnceAndRejectsStaleTitle() throws {
+        guard let raw = ProcessInfo.processInfo.environment["FINDERX_DOCK_QUICK_ACTION_FIXTURE_PID"],
+              let pid = pid_t(raw), AXIsProcessTrusted(),
+              let app = NSRunningApplication(processIdentifier: pid),
+              app.bundleIdentifier?.hasPrefix("local.finderx.dockfixture.quickactions.") == true,
+              let identity = SpatialDockProcessIdentity.read(app),
+              let marker = ProcessInfo.processInfo.environment["FINDERX_DOCK_QUICK_ACTION_FIXTURE_MARKER"] else {
+            throw XCTSkip("Opt-in owned Dock quick action fixture")
+        }
+        func count() -> Int { (try? String(contentsOfFile: marker, encoding: .utf8)).flatMap(Int.init) ?? 0 }
+        let initial = count()
+        let actions = SpatialDockQuickActions.discover(pid: pid)
+        let win = try XCTUnwrap(actions.first(where: { $0.title == "New Window" }))
+        XCTAssertTrue(actions.contains(where: { $0.title == "New Tab" }))
+        XCTAssertFalse(actions.contains(where: { $0.title == "New Private Window" }), "Disabled rows must not be offered")
+        var stale = SpatialDockAppAction(title: win.title, menuTitle: win.menuTitle, itemTitle: "Changed title",
+            priority: win.priority, reference: win.reference)
+        XCTAssertFalse(SpatialDockQuickActions.performNative(stale, pid: pid, expectedIdentity: identity))
+        stale = .init(title: win.title, menuTitle: win.menuTitle, itemTitle: win.itemTitle, priority: win.priority)
+        XCTAssertFalse(SpatialDockQuickActions.performNative(stale, pid: pid, expectedIdentity: identity))
+        XCTAssertEqual(count(), initial)
+        XCTAssertTrue(SpatialDockQuickActions.performNative(win, pid: pid, expectedIdentity: identity))
+        let deadline = Date().addingTimeInterval(1)
+        while count() == initial && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        XCTAssertEqual(count(), initial + 1)
+    }
+
     func testQuickActionTitleClassificationAndSelfDiscovery() {
         XCTAssertEqual(SpatialDockQuickActions.priority(for: "新建窗口"), 0)
         XCTAssertEqual(SpatialDockQuickActions.priority(for: "New Window"), 0)
@@ -730,4 +824,53 @@ final class SpatialDockContextMenuTests: XCTestCase {
         let ownActions = SpatialDockQuickActions.discover(pid: getpid())
         XCTAssertEqual(ownActions.map(\.itemTitle), ["newWindow", "newTab"])
     }
+
+    func testNewWindowStaysFirstBesideCreationCommandsAndMnemonicTitles() {
+        XCTAssertEqual(SpatialDockQuickActions.priority(for: "New &&Window"), 0)
+        XCTAssertEqual(SpatialDockQuickActions.priority(for: "新建窗口(&W)"), 0)
+        XCTAssertEqual(SpatialDockQuickActions.normalizedTitle("New &&Window"), "new window")
+        func a(_ title: String, _ menu: String = "File", _ rank: Int) -> SpatialDockAppAction {
+            .init(title: title, menuTitle: menu, itemTitle: title, priority: rank)
+        }
+        let rows = [a("New Agent", "File", 5), a("New Terminal", "File", 5), a("New Browser", "File", 5),
+                    a("New Window", "File", 0)]
+        let ranked = SpatialDockQuickActions.rankedUnique(rows, limit: 8)
+        XCTAssertEqual(ranked.map(\.title), ["New Window", "New Agent", "New Terminal", "New Browser"])
+    }
+
+    func testDuplicateNewWindowKeepsFileMenuCopyWhileOtherDuplicateTitlesStayHidden() {
+        func a(_ title: String, _ menu: String, _ rank: Int) -> SpatialDockAppAction {
+            .init(title: title, menuTitle: menu, itemTitle: title, priority: rank)
+        }
+        let rows = [a("New Window", "Window", 0), a("New Agent", "File", 5),
+                    a("New Window", "File", 0), a("New Chat", "File", 4), a("New Chat", "Window", 4)]
+        let ranked = SpatialDockQuickActions.rankedUnique(rows, limit: 8)
+        XCTAssertEqual(ranked.filter { $0.title == "New Window" }.count, 1)
+        XCTAssertEqual(ranked.first(where: { $0.title == "New Window" })?.menuTitle, "File")
+        XCTAssertEqual(ranked.first?.title, "New Window")
+        XCTAssertFalse(ranked.contains(where: { $0.title == "New Chat" }))
+        XCTAssertTrue(ranked.contains(where: { $0.title == "New Agent" }))
+    }
+
+    func testNewWindowFallbackMarkerAndSelfProcessExecutionGuard() {
+        let fallback = SpatialDockAppAction(
+            title: "New Window",
+            menuTitle: SpatialDockQuickActions.newWindowFallbackMenuTitle,
+            itemTitle: SpatialDockQuickActions.newWindowFallbackMenuTitle,
+            priority: 0
+        )
+        XCTAssertTrue(SpatialDockQuickActions.isNewWindowFallback(fallback))
+        XCTAssertTrue(SpatialDockQuickActions.isNewWindowAction(fallback))
+        XCTAssertNil(fallback.reference)
+        let identity = SpatialDockProcessIdentity.launch(Date())
+        XCTAssertFalse(SpatialDockQuickActions.performNative(fallback, pid: getpid(), expectedIdentity: identity))
+        let missingHandle = SpatialDockAppAction(title: "New Agent", menuTitle: "File", itemTitle: "New Agent", priority: 5)
+        XCTAssertFalse(SpatialDockQuickActions.performNative(missingHandle, pid: getpid(), expectedIdentity: identity))
+        let cursor = URL(fileURLWithPath: "/Applications/Cursor.app")
+        if FileManager.default.fileExists(atPath: cursor.path) {
+            XCTAssertNotNil(SpatialDockQuickActions.vscodeNewWindowCLI(for: cursor))
+        }
+        XCTAssertNil(SpatialDockQuickActions.vscodeNewWindowCLI(for: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")))
+    }
+
 }

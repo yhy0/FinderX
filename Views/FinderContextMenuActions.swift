@@ -68,6 +68,7 @@ final class FinderContextMenuActions: ContextMenuActionHandler {
                         FileUndoHistory.shared.record(.rename, changes: [
                             FileChange(original: item.url, current: renamed, identity: identity)
                         ])
+                        HUDFileResultPresenter.showRename(to: [renamed])
                     }
                     return
                 } catch {

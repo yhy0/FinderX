@@ -93,16 +93,21 @@ struct DockHoverLayout {
     }
 
     static func cardMetrics(rowCount: Int, available: CGSize, preferredCardWidth: CGFloat = 144,
-                            showsProfiles: Bool = false) -> CardMetrics? {
+                            showsProfiles: Bool = false, preview: Bool = false) -> CardMetrics? {
         let gap = LiquidGlassTokens.Spacing.control
-        let inset: CGFloat = 22, height: CGFloat = showsProfiles ? 68 : 54, minimumWidth: CGFloat = 128
+        let inset: CGFloat = 22, minimumWidth: CGFloat = 128
+        // Preview cards add a 16:10 thumbnail well above the title line.
+        let titleBand: CGFloat = showsProfiles ? 68 : 54
+        let previewWidth: CGFloat = preview ? 168 : 0
+        let height: CGFloat = preview ? (previewWidth * 10 / 16).rounded() + 30 : titleBand
         let header: CGFloat = 42
         guard rowCount > 0, available.width.isFinite, available.height.isFinite,
               preferredCardWidth.isFinite, available.width >= minimumWidth + inset,
               available.height >= height + header else { return nil }
         // One window is still a real selectable window, not a background
         // app. Give it a modestly wider single card for useful title text.
-        let preferred = rowCount == 1 ? min(218, max(160, preferredCardWidth)) :
+        let preferred = preview ? max(previewWidth, rowCount == 1 ? min(218, preferredCardWidth) : 0) :
+            rowCount == 1 ? min(218, max(160, preferredCardWidth)) :
             min(164, max(minimumWidth, preferredCardWidth))
         // Four windows form a balanced 2×2 grid, five or more at most
         // three across. Narrow displays naturally reduce the column count.
@@ -165,6 +170,8 @@ private struct DockHoverRow: Sendable {
     var focused = false
     var canDrag = true
     var profileName: String? = nil
+    /// CGWindowID used only for an already-permitted thumbnail capture.
+    var windowID: CGWindowID? = nil
 }
 private struct DockHoverResult: Sendable {
     let app: DockRunningAppSnapshot
@@ -244,7 +251,8 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
             let winSize = Self.copySize(from: handle) ?? CGSize(width: 900, height: 620)
             let id = UUID()
             let visible = target.bundleIdentifier == SpatialDockChromeProfile.bundleID ? SpatialDockChromeProfile.privacyTitle(title) : title
-            rows.append(DockHoverRow(id: id, title: visible, minimized: state == .minimized, size: winSize))
+            rows.append(DockHoverRow(id: id, title: visible, minimized: state == .minimized, size: winSize,
+                                     windowID: SpatialDockAXWindowID.read(handle)))
             handlesByID[id] = handle
         }
         guard current(token), !rows.isEmpty else { return nil }
@@ -310,7 +318,8 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
                 let row = DockHoverRow(id: UUID(), title: String(choice.displayTitle.prefix(240)), minimized: choice.window.minimized,
                     size: size.width >= 120 && size.height >= 80 ? size : CGSize(width: 900, height: 620),
                     focused: choice.isFocused, canDrag: handle != nil && allowed.contains(choice.window.id),
-                    profileName: profiles[index])
+                    profileName: profiles[index],
+                    windowID: choice.window.id)
                 rows.append(row)
                 if let handle { byID[row.id] = handle }
                 else if choice.nativeMenuOnly { nativeRows[row.id] = choice }
@@ -370,6 +379,16 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
         return size
     }
 
+    /// Spring-load during a file drag: unminimize/raise the exact window but keep
+    /// the snapshot so a later drop on the same card can still resolve it.
+    func raise(_ id: UUID, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        lock.lock(); let token = generation; lock.unlock()
+        queue.async { [self] in
+            let success = activateRow(id, token: token)
+            DispatchQueue.main.async { completion(success) }
+        }
+    }
+
     func choose(_ id: UUID, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
         lock.lock(); let token = generation; lock.unlock()
         queue.async { [self] in
@@ -394,6 +413,8 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
         guard current(token), snapshotGeneration == token, draggable.contains(id), let window = windows[id], let target = app,
               let running = NSRunningApplication(processIdentifier: target.processIdentifier), !running.isTerminated,
               target.isSameProcess(as: Self.snapshot(running)), validatesSpatialProcessAndDesktop(running, window: window) else { return false }
+        // Own windows are moved on the main thread by `performLocalRow`; never AX-write Finder X off main.
+        guard target.processIdentifier != getpid() else { return false }
         var pid: pid_t = 0
         AXUIElementSetMessagingTimeout(window, 0.2)
         guard AXUIElementGetPid(window, &pid) == .success, pid == target.processIdentifier,
@@ -427,6 +448,8 @@ private final class DockHoverWindowProbe: @unchecked Sendable {
                                                          reference: choice.nativeMenuReference, shouldProceed: { self.current(token) })
         }
         guard let window = windows[id] else { return false }
+        // Own windows are activated on the main thread by `performLocalRow`; never AX-write Finder X off main.
+        guard target.processIdentifier != getpid() else { return false }
         var pid: pid_t = 0
         AXUIElementSetMessagingTimeout(window, 0.15)
         guard AXUIElementGetPid(window, &pid) == .success, pid == target.processIdentifier,
@@ -595,6 +618,125 @@ private final class DockHoverRowButton: NSButton {
     private var cardStyle = false
     private var cardSelected = false
     private var cardHovered = false
+    private(set) var previewStyle = false
+    private(set) var previewThumbnail: NSImage?
+    private var previewMinimized = false
+    private(set) var dropTargeted = false
+    private weak var thumbnailView: NSImageView?
+
+    /// MorphGlass-style preview card: a thumbnail well (or the app icon when no
+    /// live bitmap is available) above a single title line and status badge.
+    func configurePreviewCard(rowTitle: String, focused: Bool, minimized: Bool, thumbnail: NSImage?,
+                              appIcon: NSImage?, profileName: String? = nil) {
+        cardStyle = true; previewStyle = true; cardSelected = focused
+        previewThumbnail = thumbnail; previewMinimized = minimized
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.masksToBounds = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        let accessibleTitle = profileName.map { rowTitle + ", " + L("个人资料", "Profile") + ": " + $0 } ?? rowTitle
+        setAccessibilityLabel(accessibleTitle)
+        let status = minimized ? L("已最小化", "Minimized") : focused ? L("当前窗口", "Current window") : L("打开的窗口", "Open window")
+        setAccessibilityHelp(status)
+        cell?.setAccessibilityLabel(accessibleTitle)
+        cell?.setAccessibilityHelp(status)
+        let inset: CGFloat = 6
+        let footer: CGFloat = profileName == nil ? 26 : 38
+        let well = NSView(frame: CGRect(x: inset, y: isFlipped ? inset : footer,
+                                       width: bounds.width - inset * 2, height: bounds.height - footer - inset))
+        well.identifier = .init("dockHover.previewWell")
+        well.wantsLayer = true
+        well.layer?.cornerRadius = 7
+        well.layer?.masksToBounds = true
+        well.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+        addSubview(well)
+        if let thumbnail, !minimized {
+            let image = NSImageView(frame: well.bounds)
+            image.identifier = .init("dockHover.thumbnail")
+            image.image = thumbnail
+            image.imageScaling = .scaleProportionallyUpOrDown
+            image.autoresizingMask = [.width, .height]
+            image.setAccessibilityElement(false)
+            well.addSubview(image)
+            thumbnailView = image
+        } else {
+            let side: CGFloat = min(44, max(24, well.bounds.height - 16))
+            let icon = NSImageView(frame: CGRect(x: (well.bounds.width - side) / 2, y: (well.bounds.height - side) / 2 + (minimized ? 6 : 0),
+                                                 width: side, height: side))
+            icon.identifier = .init("dockHover.fallbackIcon")
+            icon.image = appIcon ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            icon.alphaValue = minimized ? 0.7 : 1
+            icon.setAccessibilityElement(false)
+            well.addSubview(icon)
+            if minimized {
+                let badge = NSTextField(labelWithString: L("已最小化", "Minimized"))
+                badge.identifier = .init("dockHover.minimizedBadge")
+                badge.font = .systemFont(ofSize: 10, weight: .semibold)
+                badge.textColor = .labelColor
+                badge.alignment = .center
+                badge.wantsLayer = true
+                badge.layer?.cornerRadius = 7
+                badge.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.72).cgColor
+                badge.sizeToFit()
+                let width = min(well.bounds.width - 8, badge.frame.width + 12)
+                badge.frame = CGRect(x: (well.bounds.width - width) / 2, y: 5, width: width, height: 15)
+                well.addSubview(badge)
+            }
+        }
+        let statusWidth: CGFloat = (focused || minimized) ? 16 : 0
+        let titleY: CGFloat = isFlipped ? bounds.height - footer + 5 : (profileName == nil ? 6 : 18)
+        let title = NSTextField(labelWithString: rowTitle)
+        title.identifier = .init("dockHover.cardTitle")
+        title.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+        title.textColor = .labelColor
+        title.lineBreakMode = .byTruncatingTail
+        title.frame = CGRect(x: inset + 2, y: titleY, width: bounds.width - inset * 2 - 4 - statusWidth, height: 15)
+        title.toolTip = rowTitle
+        title.setAccessibilityElement(false)
+        addSubview(title)
+        if let profileName {
+            let profile = NSTextField(labelWithString: profileName)
+            profile.identifier = .init("dockHover.profileName")
+            profile.font = .systemFont(ofSize: 10, weight: .medium)
+            profile.textColor = LiquidGlassTokens.readableSecondaryText
+            profile.lineBreakMode = .byTruncatingTail
+            profile.frame = CGRect(x: inset + 2, y: isFlipped ? titleY - 14 : 4, width: bounds.width - inset * 2 - 4, height: 13)
+            profile.setAccessibilityElement(false)
+            addSubview(profile)
+        }
+        if focused || minimized {
+            let mark = NSImageView(frame: CGRect(x: bounds.width - inset - 14, y: titleY + 1, width: 12, height: 12))
+            mark.image = NSImage(systemSymbolName: minimized ? "minus.rectangle" : "checkmark.circle.fill", accessibilityDescription: nil)
+            mark.contentTintColor = focused && !minimized ? .controlAccentColor : LiquidGlassTokens.readableSecondaryText
+            mark.setAccessibilityElement(false)
+            addSubview(mark)
+        }
+        applyCardAppearance()
+    }
+
+    func setPreviewThumbnail(_ image: NSImage) {
+        guard previewStyle, !previewMinimized else { return }
+        previewThumbnail = image
+        if let thumbnailView { thumbnailView.image = image; return }
+        guard let well = subviews.first(where: { $0.identifier?.rawValue == "dockHover.previewWell" }) else { return }
+        for sub in well.subviews { sub.removeFromSuperview() }
+        let view = NSImageView(frame: well.bounds)
+        view.identifier = .init("dockHover.thumbnail")
+        view.image = image
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.autoresizingMask = [.width, .height]
+        view.setAccessibilityElement(false)
+        well.addSubview(view)
+        thumbnailView = view
+    }
+
+    func setDropTargeted(_ targeted: Bool) {
+        guard dropTargeted != targeted else { return }
+        dropTargeted = targeted
+        applyCardAppearance()
+    }
 
     func configureCard(rowTitle: String, focused: Bool, minimized: Bool, profileName: String? = nil) {
         cardStyle = true; cardSelected = focused
@@ -674,11 +816,13 @@ private final class DockHoverRowButton: NSButton {
             } ?? false
             // One real glass plane; cards only add restrained semantic ink.
             // No nested opaque white backgrounds or harsh blue outline.
-            let fill = cardSelected
+            let fill = dropTargeted
+                ? NSColor.controlAccentColor.withAlphaComponent(0.28)
+                : cardSelected
                 ? NSColor.controlAccentColor.withAlphaComponent(cardHovered ? 0.21 : 0.11)
                 : NSColor.labelColor.withAlphaComponent(cardHovered ? 0.12 : 0.055)
             layer?.backgroundColor = fill.cgColor
-            layer?.borderWidth = highContrast ? 0.75 : (cardSelected ? 0.5 : 0)
+            layer?.borderWidth = dropTargeted ? 1.5 : highContrast ? 0.75 : (cardSelected ? 0.5 : 0)
             layer?.borderColor = (cardSelected ? NSColor.controlAccentColor.withAlphaComponent(highContrast ? 0.85 : 0.28)
                                                : NSColor.separatorColor).cgColor
         }
@@ -748,8 +892,46 @@ private final class DockHoverRowButton: NSButton {
     }
 }
 
+@MainActor
 private final class DockHoverCardGrid: NSView {
     override var isFlipped: Bool { true }
+    weak var dropPanel: DockHoverPanel?
+
+    private func fileURLs(_ sender: NSDraggingInfo) -> [URL] {
+        guard dropPanel?.fileDropEnabled == true else { return [] }
+        return DockHoverFileDropPolicy.fileURLs(on: sender.draggingPasteboard)
+    }
+    private func card(at sender: NSDraggingInfo) -> DockHoverRowButton? {
+        let local = convert(sender.draggingLocation, from: nil)
+        return subviews.compactMap { $0 as? DockHoverRowButton }.first { !$0.isHidden && $0.frame.contains(local) }
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard DockHoverFileDropPolicy.accepts(fileURLs: fileURLs(sender)) else { dropPanel?.onFileDragTarget?(nil); return [] }
+        let target = card(at: sender)
+        dropPanel?.highlightDropTarget(target?.rowID)
+        dropPanel?.onFileDragTarget?(target?.rowID)
+        return target == nil ? [] : .copy
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dropPanel?.highlightDropTarget(nil)
+        dropPanel?.onFileDragTarget?(nil)
+    }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        DockHoverFileDropPolicy.accepts(fileURLs: fileURLs(sender)) && card(at: sender) != nil
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = fileURLs(sender)
+        defer { highlightClear() }
+        guard DockHoverFileDropPolicy.accepts(fileURLs: urls), let target = card(at: sender) else { return false }
+        return dropPanel?.onFileDrop?(target.rowID, urls) ?? false
+    }
+    private func highlightClear() { dropPanel?.highlightDropTarget(nil) }
+
+    /// Test hook: card frames in grid coordinates, in row order.
+    var cardFramesForTesting: [(UUID, CGRect)] {
+        subviews.compactMap { view in (view as? DockHoverRowButton).map { ($0.rowID, $0.frame) } }
+    }
 }
 
 @MainActor
@@ -779,9 +961,20 @@ private final class DockHoverPanel: NSPanel {
             stack.bottomAnchor.constraint(equalTo: glass.contentContainer.bottomAnchor, constant: -10)
         ])
     }
+    private(set) var previewCards = false
+    private var spatialPlacement = true
+    private(set) var renderedRows: [DockHoverRow] = []
+    private var cardButtons: [DockHoverRowButton] = []
+    private var renderedAppIcon: NSImage?
+    var fileDropEnabled = false
+    var onFileDragTarget: ((UUID?) -> Void)?
+    var onFileDrop: ((UUID, [URL]) -> Bool)?
+    private var dropGrid: DockHoverCardGrid?
+
     @discardableResult
     func render(_ result: DockHoverResult, anchor: CGRect, screen: NSScreen, spatial: Bool = false,
-                fullscreenReveal: Bool = false) -> Bool {
+                fullscreenReveal: Bool = false, previewCardsRequested: Bool = false,
+                thumbnails: [UUID: NSImage] = [:]) -> Bool {
         clearRows()
         let targetLevel:NSWindow.Level=fullscreenReveal ? .init(rawValue:NSWindow.Level.statusBar.rawValue+1):.floating
         let targetBehavior:NSWindow.CollectionBehavior=fullscreenReveal
@@ -791,13 +984,23 @@ private final class DockHoverPanel: NSPanel {
         if collectionBehavior != targetBehavior {collectionBehavior=targetBehavior}
         let gap: CGFloat = spatial ? 8 : 30
         let available = DockHoverLayout.availablePanelFrame(anchor: anchor, screenFrame: screen.frame, visible: screen.visibleFrame, forceBottom: spatial, gap: gap)
-        if spatial {
+        previewCards = false; spatialPlacement = spatial
+        if spatial || previewCardsRequested {
             let font = NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
             let preferred = result.rows.map { row in
                 ceil((row.title as NSString).size(withAttributes: [.font: font]).width) + (row.focused || row.minimized ? 44 : 24)
             }.max() ?? 128
+            let profiles = result.rows.contains { $0.profileName != nil }
+            self.previewCards = false; renderedRows = result.rows; cardButtons = []; dropGrid = nil
+            renderedAppIcon = NSRunningApplication(processIdentifier: result.app.processIdentifier)?.icon
+            if previewCardsRequested,
+               let metrics = DockHoverLayout.cardMetrics(rowCount: result.rows.count, available: available.size, preferredCardWidth: preferred,
+                                                         showsProfiles: profiles, preview: true) {
+                self.previewCards = true
+                return renderCards(result, metrics: metrics, anchor: anchor, screen: screen, gap: gap, thumbnails: thumbnails)
+            }
             if let metrics = DockHoverLayout.cardMetrics(rowCount: result.rows.count, available: available.size, preferredCardWidth: preferred,
-                                                         showsProfiles: result.rows.contains { $0.profileName != nil }) {
+                                                         showsProfiles: profiles) {
                 return renderCards(result, metrics: metrics, anchor: anchor, screen: screen, gap: gap)
             }
         }
@@ -855,7 +1058,8 @@ private final class DockHoverPanel: NSPanel {
         return true
     }
     private func renderCards(_ result: DockHoverResult, metrics: DockHoverLayout.CardMetrics,
-                             anchor: CGRect, screen: NSScreen, gap: CGFloat) -> Bool {
+                             anchor: CGRect, screen: NSScreen, gap: CGFloat,
+                             thumbnails: [UUID: NSImage] = [:]) -> Bool {
         let appName = result.app.localizedName ?? L("窗口", "Windows")
         let count = result.hasMore ? L("已识别 \(result.rows.count) 个窗口", "\(result.rows.count) known windows")
                                    : L("\(result.rows.count) 个窗口", "\(result.rows.count) windows")
@@ -909,6 +1113,8 @@ private final class DockHoverPanel: NSPanel {
         scroll.autohidesScrollers = true
         let grid = DockHoverCardGrid(frame: CGRect(x: 0, y: 0, width: metrics.width - 22, height: metrics.documentHeight))
         scroll.documentView = grid
+        dropGrid = grid
+        grid.dropPanel = self
         stack.addArrangedSubview(scroll)
         NSLayoutConstraint.activate([scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
                                      scroll.heightAnchor.constraint(equalToConstant: metrics.viewportHeight)])
@@ -920,7 +1126,13 @@ private final class DockHoverPanel: NSPanel {
             button.frame = CGRect(x: x, y: y, width: metrics.cardWidth, height: metrics.cardHeight)
             button.bezelStyle = .inline; button.isBordered = false
             button.rowID = row.id; button.rowTitle = row.title; button.windowSize = row.size; button.canDragWindow = row.canDrag
-            button.configureCard(rowTitle: row.title, focused: row.focused, minimized: row.minimized, profileName: row.profileName)
+            if previewCards {
+                button.configurePreviewCard(rowTitle: row.title, focused: row.focused, minimized: row.minimized,
+                                            thumbnail: thumbnails[row.id], appIcon: renderedAppIcon, profileName: row.profileName)
+            } else {
+                button.configureCard(rowTitle: row.title, focused: row.focused, minimized: row.minimized, profileName: row.profileName)
+            }
+            cardButtons.append(button)
             button.onTrackingChange = { [weak self] tracking in self?.onRowTracking?(tracking) }
             button.onDragBegan = { [weak self] id, title, size, pt in self?.onDragBegan?(id, title, size, pt) }
             button.onDragMoved = { [weak self] pt in self?.onDragMoved?(pt) }
@@ -931,7 +1143,7 @@ private final class DockHoverPanel: NSPanel {
             if index < metrics.columns * 2 { animated.append(button) }
         }
         let target = DockHoverLayout.panelFrame(anchor: anchor, screenFrame: screen.frame, visible: screen.visibleFrame,
-            size: CGSize(width: metrics.width, height: metrics.height), forceBottom: true, gap: gap)
+            size: CGSize(width: metrics.width, height: metrics.height), forceBottom: spatialPlacement, gap: gap)
         setFrame(target, display: false)
         glass.applyCurrentSettings()
         alphaValue = 1
@@ -959,7 +1171,26 @@ private final class DockHoverPanel: NSPanel {
     }
 
     @objc private func picked(_ sender: DockHoverRowButton) { onChoose?(sender.rowID) }
+
+    func highlightDropTarget(_ id: UUID?) {
+        for button in cardButtons { button.setDropTargeted(id != nil && button.rowID == id) }
+    }
+
+    func applyThumbnail(_ image: NSImage, for id: UUID) {
+        cardButtons.first { $0.rowID == id }?.setPreviewThumbnail(image)
+    }
+
+    var cardButtonsForTesting: [NSButton] { cardButtons }
+    var dropGridForTesting: NSView? { dropGrid }
+
+    func setFileDropActive(_ active: Bool) {
+        fileDropEnabled = active
+        if active { dropGrid?.registerForDraggedTypes([.fileURL]) }
+        else { dropGrid?.unregisterDraggedTypes(); highlightDropTarget(nil) }
+    }
+
     func clearRows() {
+        cardButtons = []; dropGrid = nil
         for view in stack.arrangedSubviews { stack.removeArrangedSubview(view); view.removeFromSuperview() }
     }
 }
@@ -1080,7 +1311,7 @@ final class DockHoverWindowListService {
     }
     private func startMonitorsIfNeeded() {
         guard installEventMonitors, enabled, !paused, globalMonitor == nil else { return }
-        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .leftMouseUp]
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
             MainActor.assumeIsolated { self?.handle(type: event.type, point: NSEvent.mouseLocation) }
         }
@@ -1258,7 +1489,8 @@ final class DockHoverWindowListService {
             DockHoverRow(id: UUID(), title: window.title.isEmpty ? "Finder X" : String(window.title.prefix(240)),
                          minimized: window.isMiniaturized, size: window.frame.size, nativeWindowNumber: Int(id),
                          focused: id == best && !window.isMiniaturized,
-                         canDrag: !window.styleMask.contains(.fullScreen) && (result.localAllowedIDs?.contains(id) ?? true))
+                         canDrag: !window.styleMask.contains(.fullScreen) && (result.localAllowedIDs?.contains(id) ?? true),
+                         windowID: id)
         }
         localRows = Dictionary(uniqueKeysWithValues: rows.compactMap { row in row.nativeWindowNumber.map { (row.id, $0) } })
         return DockHoverResult(app: result.app, anchor: result.anchor, rows: rows, hasMore: available.count > rows.count,
@@ -1284,16 +1516,217 @@ final class DockHoverWindowListService {
         panel.onDragEnded = { [weak self] id, pt, cancelled in self?.endWindowDrag(id: id, at: pt, cancelled: cancelled) }
         let renderTrace=motionTraceStart()
         let rendered=panel.render(result, anchor: anchor, screen: screen, spatial: spatial,
-                                  fullscreenReveal: spatial && self.spatial?.fullscreenReveal == true)
+                                  fullscreenReveal: spatial && self.spatial?.fullscreenReveal == true,
+                                  previewCardsRequested: true,
+                                  thumbnails: cachedThumbnails(for: result))
         motionTraceEnd("preview.render",renderTrace)
         guard rendered else { panel.close(); localRows.removeAll(); return false }
         currentAppIcon = NSRunningApplication(processIdentifier: result.app.processIdentifier)?.icon
         self.panel = panel; self.anchor = anchor; targetPID = result.app.processIdentifier
+        presentedRows = result.rows
+        presentedApp = result.app
+        panel.setFileDropActive(fileDragSession)
+        panel.onFileDragTarget = { [weak self] id in self?.fileDragTargetChanged(id) }
+        panel.onFileDrop = { [weak self] id, urls in self?.performFileDrop(id: id, urls: urls) ?? false }
+        requestThumbnails(for: result, panel: panel)
+        return true
+    }
+
+    // MARK: - Window thumbnails
+
+    private var presentedRows: [DockHoverRow] = []
+    private var presentedApp: DockRunningAppSnapshot?
+    /// Test override; production reads the preflight permission only.
+    var thumbnailPermissionOverrideForTesting: Bool?
+    private var thumbnailsAllowed: Bool {
+        thumbnailPermissionOverrideForTesting ?? DockHoverWindowThumbnailProvider.shared.permissionGranted
+    }
+
+    private func thumbnailRequests(for rows: [DockHoverRow]) -> [(row: UUID, id: CGWindowID, size: CGSize)] {
+        rows.compactMap { row in
+            guard DockHoverThumbnailPolicy.shouldCapture(permissionGranted: thumbnailsAllowed, minimized: row.minimized,
+                                                         windowID: row.windowID), let id = row.windowID else { return nil }
+            return (row.id, id, row.size)
+        }
+    }
+
+    private func cachedThumbnails(for result: DockHoverResult) -> [UUID: NSImage] {
+        guard thumbnailsAllowed else { return [:] }
+        var images: [UUID: NSImage] = [:]
+        for request in thumbnailRequests(for: result.rows) {
+            if let image = thumbnailFixtures?[request.id] ?? DockHoverWindowThumbnailProvider.shared.cached(request.id) {
+                images[request.row] = image
+            }
+        }
+        return images
+    }
+    private var thumbnailFixtures: [CGWindowID: NSImage]?
+
+    private func requestThumbnails(for result: DockHoverResult, panel: DockHoverPanel) {
+        guard panel.previewCards, thumbnailsAllowed, thumbnailFixtures == nil else { return }
+        let requests = thumbnailRequests(for: result.rows)
+        guard !requests.isEmpty else { return }
+        let rowByWindow = Dictionary(requests.map { ($0.id, $0.row) }, uniquingKeysWith: { first, _ in first })
+        let hits = DockHoverWindowThumbnailProvider.shared.thumbnails(for: requests.map { ($0.id, $0.size) }) { [weak self, weak panel] windowID, image in
+            guard let self, let panel, self.panel === panel, let row = rowByWindow[windowID] else { return }
+            panel.applyThumbnail(image, for: row)
+        }
+        for (windowID, image) in hits {
+            if let row = rowByWindow[windowID] { panel.applyThumbnail(image, for: row) }
+        }
+    }
+
+    // MARK: - File drag onto a Dock icon -> window cards -> drop into a window
+
+    private(set) var fileDragSession = false
+    private var fileDragOwner: AnyObject?
+    private var fileDragSpringWork: DispatchWorkItem?
+    private var fileDragSpringTarget: UUID?
+    private(set) var fileDragRaisedWindow: UUID?
+    /// Injectable opener so tests never launch applications.
+    var fileDropOpener: (URL?, [URL]) -> Void = { appURL, urls in
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        if let appURL {
+            NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: configuration) { _, _ in }
+        } else {
+            for url in urls { NSWorkspace.shared.open(url) }
+        }
+    }
+    var fileDragSessionActive: Bool { fileDragSession }
+    func fileDragPointerInsidePanel(_ point: CGPoint) -> Bool {
+        guard fileDragSession, let panel, panel.isVisible, let anchor else { return false }
+        return DockHoverLayout.keepsPanelOpen(point: point, anchor: anchor, panel: panel.frame)
+    }
+    var fileDragPanelVisibleForTesting: Bool { fileDragSession && panel?.isVisible == true }
+
+    /// Native Dock: a file drag arrives as leftMouseDragged. Reveal the window
+    /// cards of the app icon under the pointer after a short dwell.
+    private func handleFileDrag(point: CGPoint) {
+        guard enabled, !paused, !choosing, !SpatialNativeDockVisibility.shared.active else { return }
+        if let panel, let anchor, DockHoverLayout.keepsPanelOpen(point: point, anchor: anchor, panel: panel.frame) {
+            cancelLeave(); return
+        }
+        if panel != nil { scheduleFileDragLeave(); return }
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) else { return }
+        let f = screen.frame
+        guard min(abs(point.x-f.minX), abs(point.x-f.maxX), abs(point.y-f.minY)) <= 200 else { cancelDwell(); return }
+        guard DockHoverFileDropPolicy.accepts(fileURLs: DockHoverFileDropPolicy.fileURLs(on: NSPasteboard(name: .drag))) else { return }
+        if let old = dwellPoint, hypot(old.x-point.x, old.y-point.y) <= 5 { return }
+        token &+= 1; pending?.cancel(); dwellPoint = point
+        fileDragSession = true
+        let requested = token
+        let work = DispatchWorkItem { [weak self] in self?.beginProbe(token: requested, point: point) }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + DockHoverFileDropPolicy.revealDwell, execute: work)
+    }
+
+    private func scheduleFileDragLeave() {
+        guard leaveWork == nil else { return }
+        leaveGeneration &+= 1
+        let requested = leaveGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.leaveGeneration == requested else { return }
+            self.leaveWork = nil
+            let location = NSEvent.mouseLocation
+            guard let panel = self.panel, let anchor = self.anchor,
+                  DockHoverLayout.shouldDismissAfterGrace(point: location, anchor: anchor, panel: panel.frame, rowTracking: false) else { return }
+            self.endFileDragSession()
+        }
+        leaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + DockHoverLayout.leaveGrace, execute: work)
+    }
+
+    /// Spatial Dock: called from the rail's drag destination while files hover an app tile.
+    @discardableResult
+    func offerSpatialFileDrag(owner: AnyObject, entry: SpatialDockRailItem, displayID: CGDirectDisplayID,
+                              runningPID: (() -> pid_t?)? = nil, fullscreenReveal: Bool = false,
+                              anchor: @escaping () -> CGRect?) -> Bool {
+        guard enabled, !paused, AppSettings.shared.dockHoverWindowListEnabled else { return false }
+        fileDragSession = true
+        fileDragOwner = owner
+        let offered = offerSpatialHover(owner: owner, entry: entry, displayID: displayID, runningPID: runningPID,
+                                        fullscreenReveal: fullscreenReveal, anchor: anchor, fallbackName: {})
+        panel?.setFileDropActive(true)
+        return offered
+    }
+
+    func endSpatialFileDrag(owner: AnyObject) {
+        guard fileDragSession, fileDragOwner === owner || spatial?.owner === owner || spatialCandidate?.owner === owner else { return }
+        endFileDragSession()
+    }
+
+    func endFileDragSession() {
+        guard fileDragSession else { return }
+        fileDragSpringWork?.cancel(); fileDragSpringWork = nil; fileDragSpringTarget = nil
+        fileDragSession = false; fileDragOwner = nil
+        dismiss()
+    }
+
+    private func fileDragTargetChanged(_ id: UUID?) {
+        guard fileDragSession else { return }
+        cancelLeave()
+        guard id != fileDragSpringTarget else { return }
+        fileDragSpringWork?.cancel(); fileDragSpringWork = nil; fileDragSpringTarget = id
+        guard let id else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.fileDragSession, self.fileDragSpringTarget == id, self.panel != nil else { return }
+            self.fileDragSpringWork = nil
+            self.raiseForFileDrag(id)
+        }
+        fileDragSpringWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + DockHoverFileDropPolicy.springLoadDelay, execute: work)
+    }
+
+    private func raiseForFileDrag(_ id: UUID) {
+        fileDragRaisedWindow = id
+        if let nativeID = localRows[id], let window = NSApp.windows.first(where: { $0.windowNumber == nativeID }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+            return
+        }
+        probe.raise(id) { _ in }
+    }
+
+    /// Drop on a card: bring that exact window forward (unminimizing if needed),
+    /// then open the files with the window's application.
+    @discardableResult
+    private func performFileDrop(id: UUID, urls: [URL]) -> Bool {
+        guard DockHoverFileDropPolicy.accepts(fileURLs: urls), presentedRows.contains(where: { $0.id == id }) else { return false }
+        let app = presentedApp
+        fileDragSpringWork?.cancel(); fileDragSpringWork = nil
+        let nativeID = localRows[id]
+        let finish: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            if let nativeID, let window = NSApp.windows.first(where: { $0.windowNumber == nativeID }) {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+            }
+            self.fileDropOpener(nativeID == nil ? app?.bundleURL : Bundle.main.bundleURL, urls)
+            self.fileDragSession = false; self.fileDragOwner = nil
+            self.suppressUntilMotion = NSEvent.mouseLocation
+            self.dismiss()
+        }
+        if nativeID != nil { finish(); return true }
+        probe.choose(id) { _ in finish() }
         return true
     }
 
     private func handle(type: NSEvent.EventType, point: CGPoint, panelEvent: Bool = false) {
         guard enabled, !paused else { return }
+        if type == .leftMouseUp, fileDragSession, spatial == nil, spatialCandidate == nil {
+            // Let the card's drop destination finish performDragOperation first.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.fileDragSession, self.spatial == nil, self.spatialCandidate == nil else { return }
+                self.endFileDragSession()
+            }
+            return
+        }
+        if type == .leftMouseDragged, !rowTracking {
+            if fileDragSession, spatial != nil || spatialCandidate != nil { return }
+            if panel != nil, !fileDragSession { dismiss(); suppressUntilMotion = point; return }
+            handleFileDrag(point: point); return
+        }
         if type != .mouseMoved {
             if choosing {
                 if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown { dismiss(); suppressUntilMotion = point }
@@ -1532,6 +1965,7 @@ final class DockHoverWindowListService {
         guard let current=panel else{return}
         current.orderOut(nil);current.clearRows()
         current.onChoose=nil;current.onRowTracking=nil
+        current.onFileDragTarget=nil;current.onFileDrop=nil;current.setFileDropActive(false)
         current.onDragBegan=nil;current.onDragMoved=nil;current.onDragEnded=nil
         panel=nil
         guard reusable,!choosing,enabled,!paused else{current.close();return}
@@ -1585,6 +2019,51 @@ final class DockHoverWindowListService {
         targetPID = getpid()
         return native
     }
+    /// Preview-card fixture. `thumbnails` maps row index to a synthetic image;
+    /// `permissionGranted` false forces the no-Screen-Recording fallback.
+    func renderThumbnailFixture(anchor: CGRect, screen: NSScreen, count: Int,
+                                minimizedIndices: Set<Int> = [], permissionGranted: Bool,
+                                thumbnails: [Int: NSImage] = [:], fileDrag: Bool = false) -> NSPanel? {
+        precondition(!installEventMonitors)
+        dismiss()
+        thumbnailPermissionOverrideForTesting = permissionGranted
+        let rows = (0..<count).map { index in
+            DockHoverRow(id: UUID(), title: "Fixture window \(index)",
+                         minimized: minimizedIndices.contains(index),
+                         size: CGSize(width: 800, height: 500), focused: index == 0,
+                         windowID: CGWindowID(9000 + index))
+        }
+        var images: [UUID: NSImage] = [:]
+        if permissionGranted {
+            for (index, image) in thumbnails where rows.indices.contains(index) && !rows[index].minimized {
+                images[rows[index].id] = image
+            }
+        }
+        let result = DockHoverResult(app: .init(processIdentifier: getpid(), bundleIdentifier: nil,
+            bundleURL: nil, localizedName: "Fixture App", isHidden: false), anchor: anchor, rows: rows, hasMore: false)
+        let native = DockHoverPanel()
+        fileDragSession = fileDrag
+        guard native.render(result, anchor: anchor, screen: screen, spatial: true, previewCardsRequested: true, thumbnails: images) else { return nil }
+        native.setFileDropActive(fileDrag)
+        native.onFileDragTarget = { [weak self] id in self?.fileDragTargetChanged(id) }
+        native.onFileDrop = { [weak self] id, urls in self?.performFileDrop(id: id, urls: urls) ?? false }
+        panel = native
+        presentedRows = rows
+        presentedApp = result.app
+        targetPID = getpid()
+        self.anchor = anchor
+        return native
+    }
+    var thumbnailFixtureCards: [NSButton] { panel?.cardButtonsForTesting ?? [] }
+    var thumbnailFixtureDropGrid: NSView? { panel?.dropGridForTesting }
+    var thumbnailFixturePreviewCards: Bool { panel?.previewCards ?? false }
+    var thumbnailFixtureRowIDs: [UUID] { presentedRows.map(\.id) }
+    func thumbnailFixtureTarget(_ id: UUID?) { fileDragTargetChanged(id) }
+    @discardableResult
+    func thumbnailFixtureDrop(_ id: UUID, urls: [URL]) -> Bool { performFileDrop(id: id, urls: urls) }
+    func thumbnailFixtureBeginFileDrag() { dismiss(); fileDragSession = true }
+    var thumbnailFixturePanelVisible: Bool { panel?.isVisible == true }
+
     var spatialHoverPanelForTesting: NSPanel? { spatial == nil ? nil : panel }
     var cancellationFixtureToken: UInt64 { token }
     var cancellationFixtureHasTarget: Bool { panel != nil || targetPID != nil || pending != nil }

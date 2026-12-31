@@ -316,7 +316,8 @@ final class DisplayBrightnessService: @unchecked Sendable {
             guard valid(), send(service, value: target, stillValid: valid) else { return nil }
             if verifyReadback {
                 usleep(70_000)
-                return read(service).map { Double($0.current) / Double($0.maximum) }
+                guard valid(), let value = read(service), valid() else { return nil }
+                return Double(value.current) / Double(value.maximum)
             }
             return Double(target) / Double(maximum)
         case nil: return nil

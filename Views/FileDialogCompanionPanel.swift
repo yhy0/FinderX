@@ -48,6 +48,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         isMovable = false
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
+        worksWhenModal = true
 
         setupUI()
     }
@@ -256,6 +257,15 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         }
     }
 
+    func update(cocoaDialogFrame: NSRect, openDirectories: [URL]) {
+        glassBackdrop.applyCurrentSettings()
+        updateOpenDirectories(openDirectories)
+        position(cocoaDialogFrame: cocoaDialogFrame)
+        if !isVisible {
+            orderFrontRegardless()
+        }
+    }
+
     func showInvalidPathFeedback() {
         NSSound.beep()
         glassBackdrop.layer?.borderColor = NSColor.systemRed.withAlphaComponent(0.75).cgColor
@@ -316,7 +326,24 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? NSScreen.main?.frame.maxY ?? 900
         let dialogBottom = primaryMaxY - axDialogFrame.origin.y - axDialogFrame.size.height
         let dialogTop = primaryMaxY - axDialogFrame.origin.y
-        let dialogCenterX = axDialogFrame.midX
+        position(
+            dialogBottom: dialogBottom,
+            dialogTop: dialogTop,
+            dialogCenterX: axDialogFrame.midX,
+            dialogWidth: axDialogFrame.width
+        )
+    }
+
+    private func position(cocoaDialogFrame: NSRect) {
+        position(
+            dialogBottom: cocoaDialogFrame.minY,
+            dialogTop: cocoaDialogFrame.maxY,
+            dialogCenterX: cocoaDialogFrame.midX,
+            dialogWidth: cocoaDialogFrame.width
+        )
+    }
+
+    private func position(dialogBottom: CGFloat, dialogTop: CGFloat, dialogCenterX: CGFloat, dialogWidth: CGFloat) {
         let dialogCenterY = (dialogBottom + dialogTop) * 0.5
 
         let targetScreen = NSScreen.screens.first(where: {
@@ -324,7 +351,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
         }) ?? NSScreen.main ?? NSScreen.screens.first
 
         let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let barWidth = min(max(axDialogFrame.width - 20, 440), min(640, visible.width - 24))
+        let barWidth = min(max(dialogWidth - 20, 440), min(640, visible.width - 24))
         let barHeight: CGFloat = 74
         let dockGap: CGFloat = 6
 
@@ -411,7 +438,10 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
                 menuItems.append(.action(
                     title: item.url.lastPathComponent,
                     subtitle: parentName.isEmpty ? targetPath : parentName,
-                    symbol: item.url.hasDirectoryPath ? "folder.fill" : "doc.fill"
+                    symbol: item.url.hasDirectoryPath ? "folder.fill" : "doc.fill",
+                    trailingHint: item.cachedIsDirectory == false
+                        ? item.cachedFileSize.map { FileItem.formattedSize($0) }
+                        : nil
                 ) { [weak self] in
                     FinderHaptics.tap()
                     self?.pathField.stringValue = targetPath

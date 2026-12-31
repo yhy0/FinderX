@@ -25,9 +25,13 @@ final class FileUndoHistory {
     }
 
     private struct Entry {
+        let id = UUID()
         let kind: Kind
         var changes: [FileChange]
     }
+
+    /// 最近一次记录的撤销条目编号，供结果胶囊把「撤销」精确绑定到那一次操作。
+    private(set) var latestEntryID: UUID?
 
     private var history: [Entry] = []
     private var redoHistory: [Entry] = []
@@ -38,9 +42,23 @@ final class FileUndoHistory {
 
     func record(_ kind: Kind, changes: [FileChange]) {
         guard !changes.isEmpty else { return }
-        history.append(Entry(kind: kind, changes: changes))
+        let entry = Entry(kind: kind, changes: changes)
+        history.append(entry)
+        latestEntryID = entry.id
         redoHistory.removeAll()
         if history.count > 30 { history.removeFirst() }
+    }
+
+    /// 仅当该条目仍是撤销栈顶时才撤销，避免结果胶囊误撤销之后发生的另一次操作。
+    func canUndo(entryID: UUID) -> Bool {
+        !undoing && history.last?.id == entryID
+    }
+
+    @discardableResult
+    func undo(entryID: UUID, in owner: NSWindow?) -> Bool {
+        guard canUndo(entryID: entryID) else { return false }
+        undo(in: owner)
+        return true
     }
 
     func undo(in owner: NSWindow?) {

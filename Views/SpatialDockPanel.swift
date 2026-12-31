@@ -1650,6 +1650,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     }
     override func draggingUpdated(_ sender:NSDraggingInfo)->NSDragOperation {
         let point=convert(sender.draggingLocation,from:nil)
+        updateFileDragWindowReveal(sender,point:point)
         if let source=sender.draggingSource as? SpatialDockBarView,let kind=source.draggedActivity {
             guard activityMove != nil,let target=item(at:point)?.activityKind,target != kind else{resetDropLine();return []}
             let others=activities.map(\.kind).filter{$0 != kind}
@@ -1675,7 +1676,39 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
         drawDropLine(x)
         return sender.draggingSource as? SpatialDockBarView != nil ? .move:.copy
     }
-    override func draggingExited(_ sender:NSDraggingInfo?) { resetDrop() }
+    override func draggingExited(_ sender:NSDraggingInfo?) {
+        resetDrop()
+        // Moving from the icon up into the revealed window cards leaves the rail;
+        // keep the cards while the pointer is inside them or the bridge.
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.25) { [weak self] in
+            guard let self else { return }
+            if !self.hoverService.fileDragPointerInsidePanel(NSEvent.mouseLocation) { self.hoverService.endSpatialFileDrag(owner:self) }
+        }
+    }
+    override func draggingEnded(_ sender:NSDraggingInfo) {
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.3) { [weak self] in
+            guard let self else { return }
+            self.hoverService.endSpatialFileDrag(owner:self)
+        }
+    }
+
+    /// Reveal the hovered app's window cards while files are dragged over its tile,
+    /// so the file can be steered onto one specific window card.
+    private func updateFileDragWindowReveal(_ sender:NSDraggingInfo,point:NSPoint) {
+        guard sender.draggingSource as? SpatialDockBarView == nil,!incomingURLs.isEmpty,
+              let id=item(at:point),id.activityKind == nil,id != .trash,
+              let entry=shown.first(where:{$0.id==id}),entry.appPID != nil || entry.runningElsewhere,
+              let window,let displayID=hoverDisplayID ?? window.screen.flatMap(SpatialDockController.displayID) else {
+            if hoverService.fileDragSessionActive { hoverService.endSpatialFileDrag(owner:self) }
+            return
+        }
+        hoverService.offerSpatialFileDrag(owner:self,entry:entry,displayID:displayID,
+            runningPID:{[weak self] in entry.runningElsewhere ? self?.hoverPIDResolver?(entry) : nil},
+            fullscreenReveal:fullscreenLayout,anchor:{[weak self] in
+            guard let self,let tile=self.tiles[id],let window=self.window else{return nil}
+            return window.convertToScreen(self.convert(self.viewportRect(tile.visibleFrame),to:nil))
+        })
+    }
     override func performDragOperation(_ sender:NSDraggingInfo)->Bool {
         defer {resetDrop()}
         let point=convert(sender.draggingLocation,from:nil)

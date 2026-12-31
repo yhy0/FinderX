@@ -19,6 +19,8 @@ struct GlassMorphMenuItem {
     }
 
     let kind: Kind
+    /// 行尾结果提示，与标题下方的 subtitle 相互独立。
+    var trailingHint: String? = nil
 
     static func action(
         title: String,
@@ -28,9 +30,10 @@ struct GlassMorphMenuItem {
         tint: NSColor? = nil,
         isSelected: Bool = false,
         isEnabled: Bool = true,
+        trailingHint: String? = nil,
         handler: @escaping @MainActor () -> Void
     ) -> GlassMorphMenuItem {
-        GlassMorphMenuItem(
+        var item = GlassMorphMenuItem(
             kind: .action(
                 title: title,
                 subtitle: subtitle,
@@ -42,6 +45,8 @@ struct GlassMorphMenuItem {
                 handler: handler
             )
         )
+        item.trailingHint = trailingHint
+        return item
     }
 
     static func sectionHeader(_ title: String) -> GlassMorphMenuItem {
@@ -89,6 +94,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         from anchorView: NSView,
         preferredWidth: CGFloat = 220,
         alignment: Alignment = .leading,
+        showKeyboardHints: Bool = true,
         onDismiss: (@MainActor () -> Void)? = nil
     ) -> GlassMorphMenu? {
         activeMenu?.dismiss(animated: false)
@@ -102,6 +108,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
             anchorScreenRect: anchorScreenRect,
             preferredWidth: preferredWidth,
             alignment: alignment,
+            showKeyboardHints: showKeyboardHints,
             onDismiss: onDismiss
         )
         activeMenu = menu
@@ -115,6 +122,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         anchorScreenRect: NSRect,
         preferredWidth: CGFloat = 220,
         alignment: Alignment = .leading,
+        showKeyboardHints: Bool = true,
         onDismiss: (@MainActor () -> Void)? = nil
     ) -> GlassMorphMenu? {
         activeMenu?.dismiss(animated: false)
@@ -123,6 +131,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
             anchorScreenRect: anchorScreenRect,
             preferredWidth: preferredWidth,
             alignment: alignment,
+            showKeyboardHints: showKeyboardHints,
             onDismiss: onDismiss
         )
         activeMenu = menu
@@ -139,6 +148,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         anchorScreenRect: NSRect,
         preferredWidth: CGFloat,
         alignment: Alignment,
+        showKeyboardHints: Bool = true,
         onDismiss: (@MainActor () -> Void)?
     ) {
         self.anchorScreenRect = anchorScreenRect
@@ -148,8 +158,11 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         let rowSpacing: CGFloat = 2
         let contentHeight = Self.measureHeight(items: items, paddingV: paddingV, rowSpacing: rowSpacing)
         let maxMenuHeight = Self.maxVisibleMenuHeight(for: anchorScreenRect)
-        let needsScroll = contentHeight > maxMenuHeight
-        let menuSize = NSSize(width: preferredWidth, height: min(contentHeight, maxMenuHeight))
+        let showsFooter = showKeyboardHints && !items.isEmpty
+        let footerHeight: CGFloat = showsFooter ? GlassMorphMenuKeyboardFooter.height : 0
+        let availableContentHeight = maxMenuHeight - footerHeight
+        let needsScroll = contentHeight > availableContentHeight
+        let menuSize = NSSize(width: preferredWidth, height: min(contentHeight, availableContentHeight) + footerHeight)
         let targetFrame = Self.computeFrame(
             size: menuSize,
             anchorScreenRect: anchorScreenRect,
@@ -201,16 +214,36 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
             self?.handleKeyCommand(key)
         }
 
-        buildRows(items: items, in: glass.contentContainer, paddingV: paddingV, rowSpacing: rowSpacing, scrollable: needsScroll)
+        var footer: GlassMorphMenuKeyboardFooter?
+        if showsFooter {
+            let hasEnabledAction = items.contains { item in
+                if case .action(_, _, _, _, _, _, let enabled, _) = item.kind { return enabled }
+                return false
+            }
+            let f = GlassMorphMenuKeyboardFooter(hasEnabledAction: hasEnabledAction)
+            f.translatesAutoresizingMaskIntoConstraints = false
+            glass.contentContainer.addSubview(f)
+            NSLayoutConstraint.activate([
+                f.leadingAnchor.constraint(equalTo: glass.contentContainer.leadingAnchor),
+                f.trailingAnchor.constraint(equalTo: glass.contentContainer.trailingAnchor),
+                f.bottomAnchor.constraint(equalTo: glass.contentContainer.bottomAnchor),
+                f.heightAnchor.constraint(equalToConstant: footerHeight)
+            ])
+            footer = f
+        }
+        buildRows(items: items, in: glass.contentContainer, paddingV: paddingV, rowSpacing: rowSpacing,
+                  scrollable: needsScroll, footer: footer)
     }
 
     #if DEBUG
-    static func accessibilityFixture(items: [GlassMorphMenuItem]) -> GlassMorphMenu {
+    static func accessibilityFixture(items: [GlassMorphMenuItem], width: CGFloat = 220,
+                                     showKeyboardHints: Bool = true) -> GlassMorphMenu {
         // Production row routing with an unpresented fixture panel; never
         // set activeMenu or install actual input monitors.
         GlassMorphMenu(items: items, anchorScreenRect: NSRect(x: 0, y: 0, width: 100, height: 30),
-                       preferredWidth: 220, alignment: .leading, onDismiss: nil)
+                       preferredWidth: width, alignment: .leading, showKeyboardHints: showKeyboardHints, onDismiss: nil)
     }
+    var fixtureWindow: NSWindow { panel }
     var accessibilityFixtureRows: [GlassMorphMenuRowView] { rowViews }
     #endif
 
@@ -267,7 +300,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         return NSRect(x: round(x), y: round(y), width: size.width, height: size.height)
     }
 
-    private func buildRows(items: [GlassMorphMenuItem], in container: NSView, paddingV: CGFloat, rowSpacing: CGFloat, scrollable: Bool) {
+    private func buildRows(items: [GlassMorphMenuItem], in container: NSView, paddingV: CGFloat, rowSpacing: CGFloat, scrollable: Bool, footer: NSView? = nil) {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .width
@@ -295,10 +328,11 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
             self.scrollView = sv
 
             NSLayoutConstraint.activate([
+                footer.map { sv.bottomAnchor.constraint(equalTo: $0.topAnchor) }
+                    ?? sv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
                 sv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
                 sv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
                 sv.topAnchor.constraint(equalTo: container.topAnchor),
-                sv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
 
                 docView.leadingAnchor.constraint(equalTo: sv.contentView.leadingAnchor),
                 docView.trailingAnchor.constraint(equalTo: sv.contentView.trailingAnchor),
@@ -315,7 +349,8 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                 stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
                 stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
                 stack.topAnchor.constraint(equalTo: container.topAnchor, constant: paddingV),
-                stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -paddingV)
+                footer.map { stack.bottomAnchor.constraint(equalTo: $0.topAnchor, constant: -paddingV) }
+                    ?? stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -paddingV)
             ])
         }
 
@@ -330,7 +365,8 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                     image: image,
                     tint: tint,
                     isSelected: isSelected,
-                    isEnabled: isEnabled
+                    isEnabled: isEnabled,
+                    trailingHint: item.trailingHint
                 )
                 row.onHoverChanged = { [weak self] hovering in
                     guard let self else { return }
@@ -545,7 +581,17 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
         }
     }
 
+    /// 异步加载结果提示；菜单已关闭时忽略迟到的结果。
+    func updateTrailingHints(_ hints: [Int: String]) {
+        guard !isDismissing else { return }
+        for (index, hint) in hints where rowViews.indices.contains(index) {
+            rowViews[index].setTrailingHint(hint)
+        }
+        panel.contentView?.layoutSubtreeIfNeeded()
+    }
+
     private func handleKeyCommand(_ key: GlassMorphMenuKeyPanel.KeyCommand) {
+        guard !isDismissing else { return }
         let enabledIndices = rowViews.enumerated().compactMap { $0.element.isEnabled ? $0.offset : nil }
         switch key {
         case .escape:
@@ -673,6 +719,10 @@ final class GlassMorphMenuRowView: NSView {
     private var checkView: NSImageView?
     private var trackingAreaRef: NSTrackingArea?
     private var isHighlighted = false
+    private(set) var trailingHintLabel: NSTextField?
+    private var baseTrailingAnchor: NSLayoutXAxisAnchor?
+    private var baseTrailingPadding: CGFloat = -10
+    private var textTrailingConstraints: [NSLayoutConstraint] = []
 
     init(
         title: String,
@@ -681,7 +731,8 @@ final class GlassMorphMenuRowView: NSView {
         image: NSImage?,
         tint: NSColor?,
         isSelected: Bool,
-        isEnabled: Bool
+        isEnabled: Bool,
+        trailingHint: String? = nil
     ) {
         self.isEnabled = isEnabled
         super.init(frame: .zero)
@@ -771,6 +822,9 @@ final class GlassMorphMenuRowView: NSView {
             trailingPadding = -6
         }
 
+        baseTrailingAnchor = trailingLimitAnchor
+        baseTrailingPadding = trailingPadding
+
         if let subtitle, !subtitle.isEmpty {
             let sub = NSTextField(labelWithString: subtitle)
             sub.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
@@ -780,22 +834,89 @@ final class GlassMorphMenuRowView: NSView {
             addSubview(sub)
             subtitleLabel = sub
 
-            NSLayoutConstraint.activate([
-                titleLabel.leadingAnchor.constraint(equalTo: leadingAnchorTarget, constant: leadingPadding),
+            textTrailingConstraints = [
                 titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingLimitAnchor, constant: trailingPadding),
+                sub.trailingAnchor.constraint(lessThanOrEqualTo: trailingLimitAnchor, constant: trailingPadding)
+            ]
+            NSLayoutConstraint.activate(textTrailingConstraints + [
+                titleLabel.leadingAnchor.constraint(equalTo: leadingAnchorTarget, constant: leadingPadding),
                 titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
 
                 sub.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-                sub.trailingAnchor.constraint(lessThanOrEqualTo: trailingLimitAnchor, constant: trailingPadding),
                 sub.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1)
             ])
         } else {
-            NSLayoutConstraint.activate([
+            textTrailingConstraints = [
+                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingLimitAnchor, constant: trailingPadding)
+            ]
+            NSLayoutConstraint.activate(textTrailingConstraints + [
                 titleLabel.leadingAnchor.constraint(equalTo: leadingAnchorTarget, constant: leadingPadding),
-                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingLimitAnchor, constant: trailingPadding),
                 titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
             ])
         }
+        if let trailingHint { setTrailingHint(trailingHint) }
+    }
+
+    func setTrailingHint(_ hint: String) {
+        let singleLine = hint.components(separatedBy: .newlines).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !singleLine.isEmpty else { return }
+        if trailingHintLabel == nil, let baseTrailingAnchor {
+            let label = NSTextField(labelWithString: singleLine)
+            label.identifier = NSUserInterfaceItemIdentifier("glassMenu.trailingHint")
+            label.font = NSFont.monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
+            label.alignment = userInterfaceLayoutDirection == .rightToLeft ? .left : .right
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
+            label.usesSingleLineMode = true
+            label.cell?.wraps = false
+            label.setAccessibilityElement(false)
+            label.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(760), for: .horizontal)
+            label.setContentHuggingPriority(NSLayoutConstraint.Priority(760), for: .horizontal)
+            label.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(label)
+            trailingHintLabel = label
+
+            NSLayoutConstraint.deactivate(textTrailingConstraints)
+            textTrailingConstraints = [titleLabel, subtitleLabel].compactMap { $0 }.map {
+                $0.trailingAnchor.constraint(lessThanOrEqualTo: label.leadingAnchor, constant: -LiquidGlassTokens.Spacing.control)
+            }
+            for field in [titleLabel, subtitleLabel].compactMap({ $0 }) {
+                field.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(740), for: .horizontal)
+            }
+            NSLayoutConstraint.activate(textTrailingConstraints + [
+                label.trailingAnchor.constraint(equalTo: baseTrailingAnchor, constant: baseTrailingPadding),
+                label.centerYAnchor.constraint(equalTo: centerYAnchor),
+                label.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.38)
+            ])
+        }
+        trailingHintLabel?.stringValue = singleLine
+        let fullText = [titleLabel.stringValue, subtitleLabel?.stringValue, singleLine]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        toolTip = fullText
+        titleLabel.toolTip = fullText
+        subtitleLabel?.toolTip = fullText
+        trailingHintLabel?.toolTip = fullText
+        setAccessibilityLabel(titleLabel.stringValue + ", " + singleLine)
+        refreshTrailingHintColor()
+        needsLayout = true
+    }
+
+    private func refreshTrailingHintColor() {
+        guard let label = trailingHintLabel else { return }
+        // 现有高亮是浅色强调色底，而非实心蓝底；使用主文本色保证深浅外观下都清晰。
+        if isHighlighted && isEnabled {
+            label.textColor = .labelColor
+            label.font = NSFont.monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .medium)
+        } else {
+            label.textColor = LiquidGlassTokens.readableSecondaryText
+            label.font = NSFont.monospacedDigitSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshTrailingHintColor()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -849,10 +970,133 @@ final class GlassMorphMenuRowView: NSView {
     func setHighlighted(_ highlighted: Bool) {
         guard isEnabled, isHighlighted != highlighted else { return }
         isHighlighted = highlighted
+        refreshTrailingHintColor()
         highlightLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
         CATransaction.begin()
         CATransaction.setAnimationDuration(FinderMotion.shouldReduceMotion ? 0 : 0.10)
         highlightLayer.opacity = highlighted ? 1 : 0
+        CATransaction.commit()
+    }
+}
+
+// MARK: - Keyboard Hint Footer
+
+final class GlassMorphMenuKeyboardFooter: NSView {
+    static let height: CGFloat = 27
+    let label = NSTextField(labelWithString: "")
+    private let separator = CALayer()
+    private let hasEnabledAction: Bool
+    private var observer: NSObjectProtocol?
+
+    init(hasEnabledAction: Bool) {
+        self.hasEnabledAction = hasEnabledAction
+        super.init(frame: .zero)
+        identifier = NSUserInterfaceItemIdentifier("glassMenu.keyboardFooter")
+        wantsLayer = true
+        layer?.addSublayer(separator)
+        label.font = NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
+        label.alignment = .center
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.usesSingleLineMode = true
+        label.cell?.wraps = false
+        label.setAccessibilityElement(false)
+        addSubview(label)
+        // 仅提示真实实现的按键；菜单没有输入筛选功能。
+        let full = candidates[0]
+        label.stringValue = full
+        label.toolTip = full
+        toolTip = full
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel(full)
+        refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit {
+        if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+    }
+
+    private var candidates: [String] {
+        guard hasEnabledAction else { return [L("Esc 关闭", "Esc Close"), "Esc"] }
+        return [
+            L("↑↓ 选择 · ⏎ 执行 · Esc 关闭", "↑↓ Pick · ⏎ Do it · Esc Close"),
+            L("↑↓ 选择  ⏎ 执行  Esc 关闭", "↑↓ Select  ⏎ Run  Esc Close"),
+            L("↑↓ 选 · ⏎ 执行 · Esc", "↑↓  ⏎ Run  Esc"),
+            "↑↓ · ⏎ · Esc"
+        ]
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let observer {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            self.observer = nil
+        }
+        if window != nil {
+            observer = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshAppearance() }
+            }
+        }
+        refreshAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    private func refreshAppearance() {
+        applyAppearance(
+            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+            increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        )
+    }
+
+    func applyAppearance(reduceTransparency: Bool, increaseContrast: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if reduceTransparency {
+                layer?.backgroundColor = (dark
+                    ? NSColor(srgbRed: 0.14, green: 0.14, blue: 0.15, alpha: 1)
+                    : NSColor.white).cgColor
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+            }
+            separator.backgroundColor = (increaseContrast ? LiquidGlassTokens.readableSecondaryText : NSColor.separatorColor).cgColor
+            CATransaction.commit()
+            label.textColor = (reduceTransparency || increaseContrast)
+                ? .labelColor : LiquidGlassTokens.readableSecondaryText
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let inset = LiquidGlassTokens.Spacing.related
+        let available = max(0, bounds.width - inset * 2)
+        let font = label.font ?? NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
+        let options = candidates
+        let chosen = options.first { text in
+            ceil((text as NSString).size(withAttributes: [.font: font]).width) + 6 <= available
+        } ?? options[options.count - 1]
+        label.stringValue = chosen
+        let textHeight = ceil(font.ascender - font.descender + font.leading) + 1
+        label.frame = NSRect(x: inset, y: floor((bounds.height - textHeight) / 2),
+                             width: available, height: textHeight)
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        let hairline = 1 / scale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        separator.frame = NSRect(x: LiquidGlassTokens.Spacing.control, y: bounds.height - hairline,
+                                 width: max(0, bounds.width - LiquidGlassTokens.Spacing.control * 2),
+                                 height: hairline)
         CATransaction.commit()
     }
 }

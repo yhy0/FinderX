@@ -1302,7 +1302,7 @@ final class WorkspaceTabHostViewController: NSViewController {
         spaceTabVC?.prepareForClose() ?? true
     }
 
-    func closeOtherTabs(keeping keepID: UUID) {
+    private func tabsClosingOthers(keeping keepID: UUID) -> [(Int, TabEntry)] {
         var toRemove: [(Int, TabEntry)] = []
         let workspaceTotal = tabs.filter(\.isWorkspace).count
         var remainingWorkspaces = workspaceTotal
@@ -1315,6 +1315,11 @@ final class WorkspaceTabHostViewController: NSViewController {
             }
             toRemove.append((idx, entry))
         }
+        return toRemove
+    }
+
+    func closeOtherTabs(keeping keepID: UUID) {
+        let toRemove = tabsClosingOthers(keeping: keepID)
         guard !toRemove.isEmpty else { return }
 
         for (_, entry) in toRemove {
@@ -1535,7 +1540,8 @@ final class WorkspaceTabHostViewController: NSViewController {
         var items: [GlassMorphMenuItem] = [
             .action(
                 title: L("新建工作区标签页", "New Workspace Tab"),
-                symbol: "plus.rectangle.on.rectangle"
+                symbol: "plus.rectangle.on.rectangle",
+                trailingHint: activeWorkspaceGrid.layout.title
             ) { [weak self] in
                 self?.createNewWorkspaceTab()
             },
@@ -1575,16 +1581,18 @@ final class WorkspaceTabHostViewController: NSViewController {
 
         if tabs.count > 1 {
             let keepID = activeTabID!
+            let closingCount = tabsClosingOthers(keeping: keepID).count
             items.append(.separator())
             items.append(.action(
                 title: L("仅保留当前与固定标签页", "Close Other Unpinned Tabs"),
-                symbol: "xmark.rectangle"
+                symbol: "xmark.rectangle",
+                trailingHint: L("关闭 \(closingCount) 个", "Close \(closingCount)")
             ) { [weak self] in
                 self?.closeOtherTabs(keeping: keepID)
             })
         }
 
-        GlassMorphMenu.present(items: items, from: sender, preferredWidth: 256, alignment: .trailing)
+        GlassMorphMenu.present(items: items, from: sender, preferredWidth: 288, alignment: .trailing)
     }
 
     @objc private func menuNewWorkspaceAction() { createNewWorkspaceTab() }

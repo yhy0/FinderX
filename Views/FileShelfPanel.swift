@@ -3036,6 +3036,10 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         let service = FileShelfService.shared
         var menuItems: [GlassMorphMenuItem] = []
 
+        let unpinnedCount = service.items.filter { !$0.isPinned }.count
+        let unpinnedHint: String? = unpinnedCount > 0
+            ? L("\(unpinnedCount) 项", unpinnedCount == 1 ? "1 item" : "\(unpinnedCount) items")
+            : nil
         let pauseTitle = service.isCountdownPaused
             ? L("恢复倒计时", "Resume Countdown")
             : L("暂停倒计时", "Pause Countdown")
@@ -3043,7 +3047,8 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
             title: pauseTitle,
             symbol: service.isCountdownPaused ? "play.fill" : "pause.fill",
             tint: service.isCountdownPaused ? .systemGreen : .systemOrange,
-            isEnabled: service.configuredTTLSeconds > 0
+            isEnabled: service.configuredTTLSeconds > 0,
+            trailingHint: unpinnedHint
         ) {
             FileShelfService.shared.toggleCountdownPause()
             let paused = FileShelfService.shared.isCountdownPaused
@@ -3057,7 +3062,15 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
         menuItems.append(.action(
             title: L("重置当前倒计时", "Reset Countdown"),
             symbol: "arrow.counterclockwise",
-            isEnabled: service.configuredTTLSeconds > 0 && service.hasUnpinnedItems
+            isEnabled: service.configuredTTLSeconds > 0 && service.hasUnpinnedItems,
+            trailingHint: unpinnedHint.flatMap { _ -> String? in
+                let ttl = service.configuredTTLSeconds
+                let duration: String
+                if ttl >= 3600 && ttl % 3600 == 0 { duration = L("\(ttl / 3600) 小时", "\(ttl / 3600)h") }
+                else if ttl >= 60 && ttl % 60 == 0 { duration = L("\(ttl / 60) 分钟", "\(ttl / 60)m") }
+                else { duration = L("\(ttl) 秒", "\(ttl)s") }
+                return "→ " + duration
+            }
         ) {
             FileShelfService.shared.resetAllUnpinnedTimers()
             DynamicIslandHUD.shared.showStatus(
@@ -3621,13 +3634,25 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
                     FileShelfService.shared.add(urls: created)
                 }
                 let zipName = created.first?.lastPathComponent ?? "\(baseName).zip"
-                DynamicIslandHUD.shared.finishProgress(
-                    id: opID,
-                    symbol: "checkmark.circle.fill",
-                    title: L("已打包并加入暂存架", "Zipped & Added to Shelf"),
-                    detail: zipName,
-                    accentColor: .systemGreen
-                )
+                if !created.isEmpty {
+                    DynamicIslandHUD.shared.finishProgress(
+                        id: opID,
+                        symbol: "checkmark.circle.fill",
+                        title: L("已打包并加入暂存架", "Zipped & Added to Shelf"),
+                        detail: zipName,
+                        accentColor: .systemGreen,
+                        duration: 0.4
+                    )
+                    HUDFileResultPresenter.showArchive(extract: false, results: created)
+                } else {
+                    DynamicIslandHUD.shared.finishProgress(
+                        id: opID,
+                        symbol: "checkmark.circle.fill",
+                        title: L("已打包并加入暂存架", "Zipped & Added to Shelf"),
+                        detail: zipName,
+                        accentColor: .systemGreen
+                    )
+                }
             case .failure(let error):
                 let nsError = error as NSError
                 let isCancelled = (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError)

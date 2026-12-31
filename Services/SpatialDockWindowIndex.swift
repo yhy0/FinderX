@@ -2836,7 +2836,8 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                                         shouldProceed: () -> Bool) -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
         let deadline = started + SpatialDockPinnedMotionPolicy.exactFocusBudget
-        guard isInteractionCurrent(token), shouldProceed() else { return false }
+        // Finder X's own pinned windows are focused natively by `focusOwnPinnedWindow`.
+        guard app.processIdentifier != getpid(), isInteractionCurrent(token), shouldProceed() else { return false }
         let axApp = DockWindowActionExecutor.makeAXApp(app.processIdentifier)
         var selectedCode: Int32?, frontmostCode: Int32?, raiseCode: Int32?
         var selectMs = 0, frontmostMs = 0, raiseMs = 0, nativeMs = 0, polls = 0

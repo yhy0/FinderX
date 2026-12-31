@@ -261,6 +261,129 @@ final class ControlCenterTests: XCTestCase {
         XCTAssertFalse(DisplayDeepDimmingPolicy.supports(builtin))
         XCTAssertFalse(DisplayDeepDimmingPolicy.supports(unsupported))
     }
+    func testDeepDimmingGateCoalescesDragAndRejectsStaleOrFailedReadbacks() throws {
+        let d = DisplayBrightnessService.Display(id: 1, name: "External", identity: "A", builtIn: false, level: 0.6, route: .ddc(1, "A"), topology: 1)
+        let changed = DisplayBrightnessService.Display(id: 1, name: "External", identity: "A", builtIn: false, level: 0.6, route: .ddc(1, "A"), topology: 2)
+        let other = DisplayBrightnessService.Display(id: 2, name: "External", identity: "B", builtIn: false, level: 0.6, route: .ddc(2, "B"), topology: 1)
+        func plan(_ value: Double) -> DisplayDeepDimmingPolicy.Plan { DisplayDeepDimmingPolicy.plan(value, enabled: true)! }
+        var gate = DisplayDeepDimmingGate()
+        guard case .verify(let first) = gate.update(d, plan: plan(0.10), final: false) else { return XCTFail("Expected initial verification") }
+        for i in 0..<500 {
+            XCTAssertEqual(gate.update(d, plan: plan(Double(i % 14) / 100), final: false), .waiting)
+        }
+        XCTAssertEqual(gate.update(d, plan: plan(0.03), final: true), .waiting)
+        let verified = try XCTUnwrap(gate.finish(d, ticket: first, readback: 0))
+        XCTAssertEqual(verified.shade, plan(0.03).shade, accuracy: 0.00001)
+        XCTAssertTrue(verified.final)
+        for i in 0..<500 {
+            XCTAssertEqual(gate.update(d, plan: plan(Double(i % 14) / 100), final: false), .apply(0))
+        }
+        XCTAssertEqual(gate.update(d, plan: plan(0.6), final: false), .hardware)
+        XCTAssertNil(gate.finish(d, ticket: first, readback: 0))
+        guard case .verify(let second) = gate.update(d, plan: plan(0.03), final: false),
+              case .verify(let independent) = gate.update(other, plan: plan(0.03), final: true) else { return XCTFail("Expected independent verification") }
+        let failed = try XCTUnwrap(gate.finish(d, ticket: second, readback: 0.4))
+        XCTAssertEqual(failed.shade, 0)
+        XCTAssertFalse(failed.final)
+        for _ in 0..<50 { XCTAssertEqual(gate.update(d, plan: plan(0.01), final: false), .waiting) }
+        guard case .verify(let retry) = gate.update(d, plan: plan(0.01), final: true) else { return XCTFail("Expected bounded retry on release") }
+        let timeout = try XCTUnwrap(gate.finish(d, ticket: retry, readback: nil))
+        XCTAssertNil(timeout.hardware)
+        XCTAssertEqual(timeout.shade, 0)
+        XCTAssertTrue(timeout.final)
+        XCTAssertGreaterThan(try XCTUnwrap(gate.finish(other, ticket: independent, readback: 0.01)).shade, 0)
+        guard case .verify(let old) = gate.update(d, plan: plan(0.01), final: true),
+              case .verify(let fresh) = gate.update(changed, plan: plan(0.01), final: true) else { return XCTFail("Topology change must invalidate proof") }
+        XCTAssertNil(gate.finish(d, ticket: old, readback: 0))
+        gate.clearAll()
+        XCTAssertNil(gate.finish(changed, ticket: fresh, readback: 0))
+        gate.restoreExistingShade(d, hardware: 0.3, shade: 0.4)
+        guard case .verify = gate.update(d, plan: plan(0.01), final: true) else { return XCTFail("Above-floor snapshot is not proof") }
+        gate.clearAll()
+        gate.restoreExistingShade(d, hardware: 0, shade: 0.4)
+        XCTAssertEqual(gate.update(d, plan: plan(0.01), final: true), .apply(0))
+    }
+
+    @MainActor
+    func testDeepDimmingRealSliderRequiresReadbackAndRecoversWithoutExtraWrites() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.screens.first)
+        let d = DisplayBrightnessService.Display(id: 1, name: "External", identity: "A", builtIn: false, level: 0.6, route: .ddc(1, "A"), topology: 1)
+        typealias Completion = FinderXControlCenter.BrightnessFixtureIO.Completion
+        var writes: [(level: Double, verify: Bool, complete: Completion)] = []
+        var applied: [(Double, Double)] = []
+        var cleared = 0
+        var reads = 0
+        var current = true
+        let io = FinderXControlCenter.BrightnessFixtureIO(
+            write: { _, level, verify, complete in writes.append((level, verify, complete)) },
+            read: { reads += 1; return [d] },
+            applyShade: { _, hardware, shade in applied.append((hardware, shade)); return shade },
+            clearShade: { _ in cleared += 1 },
+            isCurrent: { _ in current }
+        )
+        let c = FinderXControlCenter()
+        _ = try XCTUnwrap(c.presentFixture(screen: screen, notch: nil, appearance: nil, displays: [d], brightnessIO: io))
+        defer { c.close() }
+        var slider = try XCTUnwrap(c.fixtureBrightnessSliders.first)
+        func move(_ value: Double) {
+            slider.doubleValue = value
+            XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
+        }
+        move(0.10)
+        move(0.08)
+        move(0.03)
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertTrue(writes[0].verify)
+        XCTAssertEqual(writes[0].level, 0)
+        XCTAssertTrue(applied.isEmpty)
+        writes[0].complete(0)
+        XCTAssertEqual(applied.count, 1)
+        XCTAssertEqual(applied[0].0, 0)
+        XCTAssertEqual(applied[0].1, DisplayDeepDimmingPolicy.plan(0.03, enabled: true)!.shade, accuracy: 0.00001)
+        for i in 0..<100 { move(Double(i % 14) / 100) }
+        XCTAssertEqual(writes.count, 1, "No hardware I/O while already in confirmed low range")
+        XCTAssertEqual(applied.count, 101)
+        let beforeExit = cleared
+        move(0.55)
+        XCTAssertGreaterThan(cleared, beforeExit)
+        XCTAssertEqual(writes.count, 2)
+        XCTAssertFalse(writes[1].verify)
+        move(0.05)
+        XCTAssertEqual(writes.count, 3)
+        XCTAssertTrue(writes[2].verify)
+        let beforeFailure = applied.count
+        writes[1].complete(0.47) // Unverified, stale hardware callback.
+        writes[2].complete(0.25) // Monitor did not reach its floor.
+        XCTAssertEqual(applied.count, beforeFailure)
+        XCTAssertEqual(slider.doubleValue, DisplayDeepDimmingPolicy.slider(hardware: 0.25, shade: 0, enabled: true), accuracy: 0.00001)
+        move(0.05)
+        XCTAssertEqual(writes.count, 4)
+        writes[3].complete(nil)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(applied.count, beforeFailure)
+        slider = try XCTUnwrap(c.fixtureBrightnessSliders.first)
+        move(0.05)
+        XCTAssertEqual(writes.count, 5)
+        move(0.6)
+        XCTAssertEqual(writes.count, 6)
+        writes[4].complete(0) // Leaving low range invalidates delayed confirmation.
+        XCTAssertEqual(applied.count, beforeFailure)
+        move(0.04)
+        XCTAssertEqual(writes.count, 7)
+        current = false
+        writes[6].complete(0) // Disconnect / identity invalidation.
+        XCTAssertEqual(applied.count, beforeFailure)
+        XCTAssertEqual(reads, 2)
+        current = true
+        slider = try XCTUnwrap(c.fixtureBrightnessSliders.first)
+        move(0.04)
+        XCTAssertEqual(writes.count, 8)
+        c.close()
+        writes[7].complete(0) // Closed control center must not recreate a shade.
+        XCTAssertEqual(applied.count, beforeFailure)
+    }
+
     @MainActor
     func testDeepDimmingPanelNeverReceivesInputOrCoversRecoveryUI() {
         _ = NSApplication.shared

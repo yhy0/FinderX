@@ -912,6 +912,18 @@ final class FinderXControlCenter: NSObject {
     // 分区四：底部 4 枚等宽圆角玻璃微磁贴
     private var presenceLockTile: BentoQuickActionTile?
 
+    // 悬停一行状态提示：电源卡 / 时钟 / 声音卡，隐藏时零占高。
+    private var batteryPeekStrip: HoverStatusPeekStripView?
+    private var calendarPeekStrip: HoverStatusPeekStripView?
+    private var audioPeekStrip: HoverStatusPeekStripView?
+    private var clockLabel: NSTextField?
+    private var clockTimer: Timer?
+    private var peekTopAppsToken: UUID?
+    private var peekTopApp: HoverStatusPeekFormatter.TopApp?
+    private var peekMeeting: SpatialDockUpcomingMeeting?
+    private var peekMeetingQueriedAt: Date?
+    private var peekMeetingQueryInFlight = false
+
     // 订阅与生命周期状态（打开挂载、关闭即卸，坚守零后台轮询）
     private var track: SpatialMediaTrack?
     private var pressureToken: UUID?
@@ -971,9 +983,25 @@ final class FinderXControlCenter: NSObject {
     private var dismissingPanel: Panel?
     private var dismissGeneration: UInt64 = 0
     private let deepDimming = DisplayDeepDimmingService()
+    private var deepDimmingGate = DisplayDeepDimmingGate()
+    private var brightnessRefreshing = false
+
+    // Only the brightness I/O is substituted for native control-center
+    // regression tests; the actual NSSlider action path remains unchanged.
+    struct BrightnessFixtureIO {
+        typealias Display = DisplayBrightnessService.Display
+        typealias Completion = @MainActor (Double?) -> Void
+        let write: (Display, Double, Bool, @escaping Completion) -> Void
+        let read: () -> [Display]
+        let applyShade: (Display, Double, Double) -> Double
+        let clearShade: (UInt32) -> Void
+        let isCurrent: (Display) -> Bool
+    }
+    private var brightnessFixtureIO: BrightnessFixtureIO?
+    private var brightnessInteractive: Bool { live || brightnessFixtureIO != nil }
     private var lockObserver: NSObjectProtocol?
     /// 真实运行模式下外接 DDC 屏默认启用无缝连续 0%–100% 深度调光，零手动开关心智负担；fixture 保持直通映射以兼容既有单测。
-    private var deepEnabled: Bool { live }
+    private var deepEnabled: Bool { brightnessInteractive }
 
     func configure(button: NSStatusBarButton?, actions: Actions) {
         if statusButton != nil, button == nil, pinned { close() }
@@ -986,7 +1014,7 @@ final class FinderXControlCenter: NSObject {
 
     func sync() {
         refreshNotch()
-        if statusButton == nil && (!hoverEnabled || hoverTarget == nil) { deepDimming.clearAll() }
+        if statusButton == nil && (!hoverEnabled || hoverTarget == nil) { deepDimmingGate.clearAll(); deepDimming.clearAll() }
         if !hoverEnabled { DynamicIslandHUD.shared.cancelNotchPeek() }
         if !hoverEnabled, !pinned, panel != nil { close() }
         syncPressure()
@@ -1292,6 +1320,7 @@ final class FinderXControlCenter: NSObject {
         refreshBrightness()
         refreshAudioState()
         refreshUpcomingMeeting()
+        startPeekClock()
         refreshRemovableVolumes()
     }
 
@@ -1370,9 +1399,26 @@ final class FinderXControlCenter: NSObject {
         more.toolTip = L("更多操作", "More Actions")
         more.setAccessibilityTitle(L("更多操作", "More Actions"))
 
-        let headerRow = row([heading, awakeBadge, spacer(), settings, more], spacing: 4)
+        var headerViews: [NSView] = [heading, awakeBadge, spacer()]
+        if live {
+            let clock = label(HoverStatusPeekFormatter.clockText(Date()), size: 12, bold: true, secondary: true)
+            clock.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+            clock.toolTip = L("悬停查看下一场日程", "Hover to see the next event")
+            clock.setAccessibilityLabel(L("当前时间", "Current time"))
+            clockLabel = clock
+            headerViews.append(clock)
+        }
+        headerViews += [settings, more]
+        let headerRow = row(headerViews, spacing: 6)
         headerRow.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
         line(stack, headerRow, height: 26)
+        if live {
+            installPeekSensor(on: headerRow) { [weak self] inside in self?.hoverPeek(.calendar, inside) }
+            let strip = makePeekStrip()
+            calendarPeekStrip = strip
+            line(stack, strip, height: HoverStatusPeekStripView.height)
+            strip.isHidden = true
+        }
 
         // 分区一：系统与电源 Bento 双卡（左右并排 2 张等高圆角玻璃卡）
         let sysCard = BentoGlassCardView(cornerRadius: 15, interactive: live)
@@ -1503,6 +1549,13 @@ final class FinderXControlCenter: NSObject {
         let topDualCards = row([sysCard, powerCard], spacing: 10)
         topDualCards.distribution = .fillEqually
         line(stack, topDualCards, height: 86)
+        if live {
+            installPeekSensor(on: powerCard) { [weak self] inside in self?.hoverPeek(.battery, inside) }
+            let strip = makePeekStrip()
+            batteryPeekStrip = strip
+            line(stack, strip, height: HoverStatusPeekStripView.height)
+            strip.isHidden = true
+        }
 
         // 原地展开的 1 行温度 + 风扇档位 Bento 微卡（默认隐藏占 0pt，关闭面板自动收起）
         if live {
@@ -1675,6 +1728,11 @@ final class FinderXControlCenter: NSObject {
             line(soundHost, sPicker)
             sPicker.isHidden = true
             line(stack, soundCard)
+            installPeekSensor(on: soundCard) { [weak self] inside in self?.hoverPeek(.audio, inside) }
+            let strip = makePeekStrip()
+            audioPeekStrip = strip
+            line(stack, strip, height: HoverStatusPeekStripView.height)
+            strip.isHidden = true
         }
 
         // 分区三：动态场景槽（仅在有媒体播放 / 30 分钟内会议 / 活跃传输 / 外置挂载卷时出现，无事件零占位）
@@ -1776,6 +1834,166 @@ final class FinderXControlCenter: NSObject {
 
     // MARK: - 第一区：电源与电池守护
 
+
+    // MARK: - 悬停一行状态提示（电源 / 时钟 / 声音）
+
+    private func makePeekStrip() -> HoverStatusPeekStripView {
+        let strip = HoverStatusPeekStripView(frame: .zero)
+        strip.translatesAutoresizingMaskIntoConstraints = false
+        return strip
+    }
+
+    private func installPeekSensor(on host: NSView, handler: @escaping (Bool) -> Void) {
+        let sensor = HoverStatusPeekSensorView(frame: host.bounds)
+        sensor.translatesAutoresizingMaskIntoConstraints = false
+        sensor.onHover = handler
+        host.addSubview(sensor)
+        NSLayoutConstraint.activate([
+            sensor.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            sensor.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            sensor.topAnchor.constraint(equalTo: host.topAnchor),
+            sensor.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+    }
+
+    private func startPeekClock() {
+        clockTimer?.invalidate()
+        clockTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tickPeekClock() }
+        }
+        clockTimer?.tolerance = 5
+    }
+
+    private func tickPeekClock() {
+        clockLabel?.stringValue = HoverStatusPeekFormatter.clockText(Date())
+        if calendarPeekStrip?.isHidden == false { refreshCalendarPeek(force: false) }
+    }
+
+    private func hoverPeek(_ kind: HoverStatusPeekContent.Kind, _ inside: Bool) {
+        guard live, panel != nil else { return }
+        switch kind {
+        case .battery:
+            if inside {
+                beginPeekTopAppSampling()
+                refreshBatteryPeek()
+                setPeek(batteryPeekStrip, visible: true)
+            } else {
+                setPeek(batteryPeekStrip, visible: false)
+                endPeekTopAppSampling()
+            }
+        case .calendar:
+            if inside {
+                refreshCalendarPeek(force: true)
+            } else {
+                setPeek(calendarPeekStrip, visible: false)
+            }
+        case .audio:
+            if inside, !isShowingAudioPicker {
+                refreshAudioPeek()
+                setPeek(audioPeekStrip, visible: audioPeekStrip?.content != nil)
+            } else {
+                setPeek(audioPeekStrip, visible: false)
+            }
+        }
+    }
+
+    private func setPeek(_ strip: HoverStatusPeekStripView?, visible: Bool) {
+        guard let strip, strip.isHidden == visible else { return }
+        strip.isHidden = !visible
+        if visible && !FinderMotion.shouldReduceMotion {
+            strip.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                context.timingFunction = FinderMotion.Timing.easeOut
+                strip.animator().alphaValue = 1
+            }
+        } else {
+            strip.alphaValue = 1
+        }
+        resize(animated: true)
+    }
+
+    private func refreshBatteryPeek() {
+        batteryPeekStrip?.apply(HoverStatusPeekFormatter.battery(BatteryGuardService.shared.currentStatus, topApp: peekTopApp))
+    }
+
+    /// 仅在悬停电源卡期间挂接轻量遥测订阅（复用共享采样节奏），离开即退订。
+    private func beginPeekTopAppSampling() {
+        guard peekTopAppsToken == nil else { return }
+        peekTopAppsToken = SystemMonitorService.shared.subscribe(mode: .compact) { [weak self] snapshot in
+            guard let self else { return }
+            let top = snapshot.topCPUProcesses.first {
+                !$0.name.trimmingCharacters(in: .whitespaces).isEmpty && $0.cpuPercent.isFinite && $0.cpuPercent >= 1
+            }
+            self.peekTopApp = top.map { .init(name: $0.name, cpuPercent: $0.cpuPercent) }
+            if self.batteryPeekStrip?.isHidden == false { self.refreshBatteryPeek() }
+        }
+    }
+
+    private func endPeekTopAppSampling() {
+        if let token = peekTopAppsToken { SystemMonitorService.shared.unsubscribe(token) }
+        peekTopAppsToken = nil
+        peekTopApp = nil
+    }
+
+    private func refreshAudioPeek() {
+        guard let state = currentAudioState,
+              let content = HoverStatusPeekFormatter.audio(deviceName: state.deviceName, symbol: state.symbol,
+                                                           volume: state.volume, isMuted: state.isMuted,
+                                                           supportsVolumeControl: state.supportsVolumeControl) else {
+            setPeek(audioPeekStrip, visible: false)
+            return
+        }
+        audioPeekStrip?.apply(content)
+    }
+
+    /// 复用控制中心既有的按需会议查询：仅在已授权时读取，绝不弹权限框；结果缓存 60 秒。
+    private func refreshCalendarPeek(force: Bool) {
+        guard HoverStatusPeekCalendarAccess.isReadable else {
+            peekMeeting = nil
+            setPeek(calendarPeekStrip, visible: false)
+            return
+        }
+        let now = Date()
+        if let queried = peekMeetingQueriedAt, now.timeIntervalSince(queried) < 60 {
+            presentCalendarPeek(now: now)
+            return
+        }
+        guard !peekMeetingQueryInFlight else { return }
+        peekMeetingQueryInFlight = true
+        let g = generation
+        SpatialDockSystemActivityProvider.queryUpcomingMeetingForControlCenter(horizon: 12 * 60 * 60) { [weak self] meeting in
+            guard let self else { return }
+            self.peekMeetingQueryInFlight = false
+            guard self.generation == g, self.panel != nil else { return }
+            self.peekMeeting = meeting
+            self.peekMeetingQueriedAt = Date()
+            self.presentCalendarPeek(now: Date())
+        }
+    }
+
+    private func presentCalendarPeek(now: Date) {
+        guard let content = HoverStatusPeekFormatter.calendar(authorized: HoverStatusPeekCalendarAccess.isReadable,
+                                                              meeting: peekMeeting, now: now) else {
+            setPeek(calendarPeekStrip, visible: false)
+            return
+        }
+        calendarPeekStrip?.apply(content)
+        // 只有光标仍停在顶栏时才展开，避免异步结果回来时突然撑开面板。
+        if let header = clockLabel?.superview, let window = header.window {
+            let point = header.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            if header.bounds.contains(point) { setPeek(calendarPeekStrip, visible: true) }
+        }
+    }
+
+    private func stopHoverPeeks() {
+        clockTimer?.invalidate(); clockTimer = nil
+        endPeekTopAppSampling()
+        batteryPeekStrip = nil; calendarPeekStrip = nil; audioPeekStrip = nil
+        clockLabel = nil
+        peekMeeting = nil; peekMeetingQueriedAt = nil; peekMeetingQueryInFlight = false
+    }
+
     private func updateBattery() {
         let s = BatteryGuardService.shared.currentStatus
         if s.hasBattery {
@@ -1809,6 +2027,7 @@ final class FinderXControlCenter: NSObject {
             batteryIconView?.image = NSImage(systemSymbolName: "powerplug.fill", accessibilityDescription: L("电源", "Power"))
         }
         battery?.toolTip = s.chargeLimitSummary.isEmpty ? L("电池", "Battery") : s.chargeLimitSummary
+        if batteryPeekStrip?.isHidden == false { refreshBatteryPeek() }
 
         let awakeEnabled = AppSettings.shared.batteryKeepAwakeEnabled || s.isSleepAssertionActive
         keepAwakeBadge?.isHidden = !awakeEnabled
@@ -1928,6 +2147,7 @@ final class FinderXControlCenter: NSObject {
             )
             devBtn.toolTip = state.deviceName + "\n" + L("点击原地切换默认音频输出设备", "Click to switch default audio output device")
         }
+        if audioPeekStrip?.isHidden == false { refreshAudioPeek() }
     }
 
     @objc private func toggleVolumeMute() {
@@ -1983,6 +2203,7 @@ final class FinderXControlCenter: NSObject {
     @objc private func openAudioOutputPicker() {
         guard live, !isShowingAudioPicker, let normal = soundNormalStack, let picker = soundPickerStack else { return }
         isShowingAudioPicker = true
+        setPeek(audioPeekStrip, visible: false)
         normal.isHidden = true
         picker.isHidden = false
         populateAudioPicker(devices: nil)
@@ -2288,12 +2509,26 @@ final class FinderXControlCenter: NSObject {
     }
 
     private func refreshBrightness() {
+        // A new physical snapshot invalidates pending/confirmed low-range
+        // visits. Cancel queued targets so they cannot race that snapshot.
         brightnessGeneration += 1
+        brightnessRefreshing = true
+        deepDimmingGate.clearAll()
+        brightnessLease.cancel()
+        brightnessLease = DisplayBrightnessService.WriteLease()
+        for work in pendingBrightnessWorks.values { work.cancel() }
+        pendingBrightnessWorks.removeAll()
+        lastBrightnessSendAt.removeAll()
+        brightnessCommitTickets.removeAll()
+        brightnessGuardUntil.removeAll()
         let g = generation, b = brightnessGeneration
-        DisplayBrightnessService.shared.readDisplays { [weak self] displays in
+        let completion: @MainActor ([DisplayBrightnessService.Display]) -> Void = { [weak self] displays in
             guard let self,self.generation == g,self.brightnessGeneration == b,let rows = self.brightnessRows else { return }
+            self.brightnessRefreshing = false
             self.populateBrightness(displays, rows: rows)
         }
+        if let io = brightnessFixtureIO { completion(io.read()) }
+        else { DisplayBrightnessService.shared.readDisplays(completion: completion) }
     }
 
     private func populateBrightness(_ displays: [DisplayBrightnessService.Display], rows: NSStackView) {
@@ -2316,6 +2551,7 @@ final class FinderXControlCenter: NSObject {
             if let level = d.level, d.route != nil {
                 let combined = deepEnabled && DisplayDeepDimmingPolicy.supports(d)
                 let alpha = combined ? deepDimming.shade(for: d) : 0
+                if alpha > 0 { deepDimmingGate.restoreExistingShade(d, hardware: level, shade: alpha) }
                 let shown = DisplayDeepDimmingPolicy.slider(hardware: level, shade: alpha, enabled: combined)
                 let slider = LiquidGlassCapsuleSlider(
                     value: shown,
@@ -2395,7 +2631,8 @@ final class FinderXControlCenter: NSObject {
     }
 
     @objc private func brightnessChanged(_ sender: NSSlider) {
-        guard live, let (display, value) = adjustments[ObjectIdentifier(sender)], panel != nil else { return }
+        guard brightnessInteractive, !brightnessRefreshing,
+              let (display, value) = adjustments[ObjectIdentifier(sender)], panel != nil else { return }
         let combined = deepEnabled && DisplayDeepDimmingPolicy.supports(display)
         guard let plan = DisplayDeepDimmingPolicy.plan(sender.doubleValue, enabled: combined) else { return }
         let sliderKey = ObjectIdentifier(sender)
@@ -2405,10 +2642,23 @@ final class FinderXControlCenter: NSObject {
         // 拖动中与松手后 1.2s 保护窗口内严禁异步回调反向覆写滑块值，彻底杜绝“回退再慢慢爬动”。
         brightnessGuardUntil[display.id] = now + 1.2
         value.stringValue = "\(Int((sender.doubleValue * 100).rounded()))%"
-        if plan.shade == 0 {
-            deepDimming.clear(display.id)
-        } else if combined {
-            _ = deepDimming.apply(display, hardware: plan.hardware, shade: plan.shade)
+        let lowAction = deepDimmingGate.update(display, plan: plan, final: !isDragging)
+        switch lowAction {
+        case .hardware:
+            clearBrightnessShade(display.id)
+        case .verify(let ticket):
+            // Cancel a throttled nonzero target immediately on entering the
+            // low segment; the one floor write/read follows all issued writes.
+            pendingBrightnessWorks.removeValue(forKey: sliderKey)?.cancel()
+            brightnessCommitTickets[display.id, default: 0] &+= 1
+            clearBrightnessShade(display.id)
+            verifyBrightnessFloor(display, sender: sender, value: value, ticket: ticket)
+            return
+        case .waiting:
+            return
+        case .apply(let hardware):
+            presentVerifiedShade(display, sender: sender, value: value, hardware: hardware, shade: plan.shade, final: !isDragging)
+            return
         }
 
         if isDragging {
@@ -2439,17 +2689,78 @@ final class FinderXControlCenter: NSObject {
         commitBrightness(sender, isFinalCommit: true)
     }
 
+    private func writeBrightness(_ display: DisplayBrightnessService.Display, level: Double, verify: Bool,
+                                 completion: @escaping @MainActor (Double?) -> Void) {
+        if let io = brightnessFixtureIO { io.write(display, level, verify, completion) }
+        else { DisplayBrightnessService.shared.set(display, level: level, lease: brightnessLease, verifyReadback: verify, completion: completion) }
+    }
+
+    private func clearBrightnessShade(_ id: UInt32) {
+        if let io = brightnessFixtureIO { io.clearShade(id) }
+        else { deepDimming.clear(id) }
+    }
+
+    private func isBrightnessCurrent(_ display: DisplayBrightnessService.Display) -> Bool {
+        brightnessFixtureIO?.isCurrent(display) ?? DisplayBrightnessService.shared.isCurrent(display)
+    }
+
+    private func presentVerifiedShade(_ display: DisplayBrightnessService.Display, sender: NSSlider, value: NSTextField,
+                                      hardware: Double, shade: Double, final: Bool) {
+        guard isBrightnessCurrent(display) else {
+            deepDimmingGate.clear(display.id); clearBrightnessShade(display.id)
+            if final { refreshBrightness() }
+            return
+        }
+        let alpha: Double
+        if let io = brightnessFixtureIO { alpha = io.applyShade(display, hardware, shade) }
+        else { alpha = deepDimming.apply(display, hardware: hardware, shade: shade) }
+        sender.toolTip = brightnessDescription(hardware: hardware, shade: alpha, combined: true)
+        if alpha == 0 {
+            deepDimmingGate.clear(display.id)
+            if final {
+                let shown = DisplayDeepDimmingPolicy.slider(hardware: hardware, shade: 0, enabled: true)
+                sender.doubleValue = shown
+                value.stringValue = "\(Int((shown * 100).rounded()))%"
+            }
+        }
+    }
+
+    private func verifyBrightnessFloor(_ display: DisplayBrightnessService.Display, sender: NSSlider, value: NSTextField, ticket: UInt64) {
+        let g = generation, b = brightnessGeneration, lease = brightnessLease
+        writeBrightness(display, level: 0, verify: true) { [weak self, weak sender, weak value] readback in
+            guard let self, let sender, let value, self.generation == g,
+                  self.brightnessGeneration == b, lease.valid, self.panel != nil,
+                  let result = self.deepDimmingGate.finish(display, ticket: ticket, readback: readback) else { return }
+            if let actual = result.hardware, result.shade > 0 {
+                self.presentVerifiedShade(display, sender: sender, value: value, hardware: actual, shade: result.shade, final: result.final)
+            } else {
+                self.clearBrightnessShade(display.id)
+                // No unconfirmed dark layer; after release correct the
+                // slider with the physical value or refresh after timeout.
+                if result.final {
+                    self.brightnessGuardUntil.removeValue(forKey: display.id)
+                    if let actual = result.hardware, self.isBrightnessCurrent(display) {
+                        let shown = DisplayDeepDimmingPolicy.slider(hardware: actual, shade: 0, enabled: true)
+                        sender.doubleValue = shown
+                        value.stringValue = "\(Int((shown * 100).rounded()))%"
+                        sender.toolTip = self.brightnessDescription(hardware: actual, shade: 0, combined: true)
+                    } else { self.refreshBrightness() }
+                }
+            }
+        }
+    }
+
     private func commitBrightness(_ sender: NSSlider, isFinalCommit: Bool) {
-        guard live, let (display, value) = adjustments[ObjectIdentifier(sender)], panel != nil else { return }
+        guard brightnessInteractive, !brightnessRefreshing,
+              let (display, value) = adjustments[ObjectIdentifier(sender)], panel != nil else { return }
         let combined = deepEnabled && DisplayDeepDimmingPolicy.supports(display)
         let requestedSlider = sender.doubleValue
-        guard let plan = DisplayDeepDimmingPolicy.plan(requestedSlider, enabled: combined) else { return }
+        guard let plan = DisplayDeepDimmingPolicy.plan(requestedSlider, enabled: combined), plan.shade == 0 else { return }
         let g = generation, b = brightnessGeneration
         let nextTicket = (brightnessCommitTickets[display.id] ?? 0) &+ 1
         brightnessCommitTickets[display.id] = nextTicket
 
-        if plan.shade == 0 { deepDimming.clear(display.id) }
-        DisplayBrightnessService.shared.set(display, level: plan.hardware, lease: brightnessLease, verifyReadback: false) { [weak self, weak sender] actual in
+        writeBrightness(display, level: plan.hardware, verify: false) { [weak self, weak sender] actual in
             guard let self, self.generation == g, self.brightnessGeneration == b, let sender else { return }
             // 丢弃过期写入回调，只处理当前屏幕最新一次提交结果。
             guard self.brightnessCommitTickets[display.id] == nextTicket else { return }
@@ -2457,16 +2768,15 @@ final class FinderXControlCenter: NSObject {
             let inGuardWindow = CACurrentMediaTime() < (self.brightnessGuardUntil[display.id] ?? 0)
 
             if let actual {
-                let alpha = combined && self.deepEnabled ? self.deepDimming.apply(display, hardware: actual, shade: plan.shade) : 0
-                let shown = DisplayDeepDimmingPolicy.slider(hardware: actual, shade: alpha, enabled: combined)
-                sender.toolTip = self.brightnessDescription(hardware: actual, shade: alpha, combined: combined)
+                let shown = DisplayDeepDimmingPolicy.slider(hardware: actual, shade: 0, enabled: combined)
+                sender.toolTip = self.brightnessDescription(hardware: actual, shade: 0, combined: combined)
                 // 拖动中及保护窗口内绝不反向改写用户已拖定位置，仅在窗口外才同步校准。
                 if !draggingNow && !inGuardWindow {
                     sender.doubleValue = shown
                     value.stringValue = "\(Int((shown * 100).rounded()))%"
                 }
             } else if isFinalCommit && !draggingNow {
-                self.deepDimming.clear(display.id)
+                self.clearBrightnessShade(display.id)
                 self.brightnessGuardUntil.removeValue(forKey: display.id)
                 self.refreshBrightness()
             }
@@ -2549,6 +2859,8 @@ final class FinderXControlCenter: NSObject {
         lastBrightnessSendAt.removeAll()
         brightnessGuardUntil.removeAll()
         brightnessCommitTickets.removeAll()
+        deepDimmingGate.clearAll()
+        brightnessRefreshing = false
 
         guard let old = panel else { return }
         let oldSurface = surface
@@ -2583,6 +2895,8 @@ final class FinderXControlCenter: NSObject {
         mediaRow = nil; meetingRow = nil; meetingTitleLabel = nil; meetingTimeLabel = nil; meetingJoinButton = nil; activeMeeting = nil
         transferCard = nil; transferButton = nil; volumesStack = nil; removableVolumes.removeAll(); volumeRowButtons.removeAll()
         presenceLockTile = nil; track = nil; adjustments.removeAll()
+        brightnessFixtureIO = nil
+        stopHoverPeeks()
         if live { DynamicIslandHUD.shared.setControlCenterPresented(false,restore:restoreHUD); syncPressure(); syncMonitors() }
 
         if shouldAnimateExit, let layer = oldSurface?.layer {
@@ -2639,14 +2953,22 @@ final class FinderXControlCenter: NSObject {
     // Isolated native layout QA: same panel and production views, synthetic
     // telemetry; no readers, listeners, hardware setters or user app actions.
     func presentFixture(screen: NSScreen, notch: IslandNotchGeometry?, appearance: NSAppearance?,
-                        displays: [DisplayBrightnessService.Display]) -> NSPanel? {
+                        displays: [DisplayBrightnessService.Display], brightnessIO: BrightnessFixtureIO? = nil) -> NSPanel? {
         usage = .init(cpu: 35, memory: 62, gpu: 19, memoryPressure: .normal)
         open(screen:screen,notch:notch,anchor:nil,pinned:true,live:false)
         panel?.appearance = appearance
+        brightnessFixtureIO = brightnessIO
         if let rows = brightnessRows { populateBrightness(displays, rows:rows) }
         return panel
     }
     var fixtureContent: NSView? { content }
+    var fixtureBrightnessSliders: [NSSlider] {
+        guard !live, let root = brightnessRows else { return [] }
+        func descendants(_ view: NSView) -> [NSSlider] {
+            (view as? NSSlider).map { [$0] } ?? view.subviews.flatMap(descendants)
+        }
+        return descendants(root)
+    }
     var fixtureSurface: ReadableLiquidGlassCapsuleView? { surface }
     func fixtureMedia(_ track: SpatialMediaTrack?) { guard !live else { return }; updateMedia(track) }
 

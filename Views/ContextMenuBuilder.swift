@@ -216,13 +216,20 @@ final class ContextMenuBuilder {
             action: #selector(MenuActionProxy.compressAction),
             target: target
         ))
-        if ArchiveSettings.load(.compress).flags.includes(.showQuickCompress) {
-            menu.addItem(makeItem(
+        let archiveSettings = ArchiveSettings.load(.compress)
+        if archiveSettings.flags.includes(.showQuickCompress) {
+            let quick = makeItem(
                 title: L("快速压缩", "Quick Compress"),
                 symbol: "bolt",
                 action: #selector(MenuActionProxy.quickCompressAction),
                 target: target
-            ))
+            )
+            let format = "." + archiveSettings.format.rawValue
+            let hint = items.count > 1 && archiveSettings.flags.includes(.separateItems)
+                ? L("\(items.count) 个 \(format)", "\(items.count) × \(format)")
+                : format
+            setOutcomeHint(hint, on: quick)
+            menu.addItem(quick)
         }
         let archives = items.filter { !$0.isDirectory && LibArchiveEngine.canRead($0.url) }
         if let singleArchive = archives.first, items.count == 1 {
@@ -309,6 +316,9 @@ final class ContextMenuBuilder {
                         target: target
                     )
                     actItem.representedObject = action
+                    if let hint = mediaOutcomeHint(action, count: items.count) {
+                        setOutcomeHint(hint, on: actItem)
+                    }
                     mediaSubmenu.addItem(actItem)
                 }
             }
@@ -335,6 +345,9 @@ final class ContextMenuBuilder {
         // is performed only after the user actually chooses AirDrop.
         target.airDropSelection = AirDropSelection(items.map(\.url))
         airDrop.isEnabled = target.airDropSelection != nil
+        if items.count > 1, let selection = target.airDropSelection {
+            setOutcomeHint(L("\(selection.urls.count) 项", "\(selection.urls.count) items"), on: airDrop)
+        }
         menu.addItem(airDrop)
         menu.addItem(makeItem(
             title: L("共享…", "Share…"), symbol: "square.and.arrow.up",
@@ -699,6 +712,35 @@ final class ContextMenuBuilder {
         }
         parent.submenu = sub
         return parent
+    }
+
+    private static func mediaOutcomeHint(_ action: MediaQuickAction, count: Int) -> String? {
+        switch action {
+        case .convertImage(let format):
+            return "." + format.fileExtension
+        case .imagesToPDF, .mergePDFs:
+            return count > 1 ? L("\(count) 项 → 1 PDF", "\(count) → 1 PDF") : ".pdf"
+        case .pdfToPNGs:
+            return count == 1 ? L("PNG 文件夹", "PNG folder") : L("\(count) 个 PNG 文件夹", "\(count) PNG folders")
+        case .compressPDF:
+            return ".pdf"
+        case .extractAudioM4A:
+            return ".m4a"
+        case .compressVideo720p:
+            return ".mp4"
+        case .compressImageStandard, .compressImageCompact, .stripImageMetadata:
+            // 输出格式取决于图片内容，不预先猜测；多选时仅提示保留为独立副本。
+            return count > 1 ? L("\(count) 个副本", "\(count) copies") : L("新副本", "New copy")
+        }
+    }
+
+    private static func setOutcomeHint(_ hint: String, on item: NSMenuItem) {
+        if #available(macOS 14.0, *) {
+            item.badge = NSMenuItemBadge(string: hint)
+        } else {
+            item.title += "  ·  " + hint
+        }
+        item.toolTip = item.title + " — " + hint
     }
 
     private static func makeItem(

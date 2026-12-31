@@ -181,7 +181,55 @@
               "file": "Tests/RegressionTests/NativeAccessibilityInteractionTests.swift",
               "layer": "N",
               "execution": "default"
-            }
+            },
+              {
+                "test": "GlassMorphMenuEnhancementsTests.testTrailingHintsAlignRightWithoutOverlappingTitlesOrCheckmarks",
+                "file": "Tests/RegressionTests/GlassMorphMenuEnhancementsTests.swift",
+                "layer": "N",
+                "execution": "default"
+              },
+              {
+                "test": "GlassMorphMenuEnhancementsTests.testTrailingHintContrastIncreasesWhenHighlightedInBothAppearances",
+                "file": "Tests/RegressionTests/GlassMorphMenuEnhancementsTests.swift",
+                "layer": "N",
+                "execution": "default"
+              },
+              {
+                "test": "GlassMorphMenuEnhancementsTests.testKeyboardFooterFitsNarrowAndStandardMenusInBothLanguagesAndAppearances",
+                "file": "Tests/RegressionTests/GlassMorphMenuEnhancementsTests.swift",
+                "layer": "N",
+                "execution": "default"
+              },
+              {
+                "test": "GlassMorphMenuEnhancementsTests.testAdvertisedKeyboardKeysNavigateExecuteAndClose",
+                "file": "Tests/RegressionTests/GlassMorphMenuEnhancementsTests.swift",
+                "layer": "N",
+                "execution": "default"
+              },
+              {
+                "test": "GlassMorphMenuEnhancementsTests.testLegacyItemsAndOptionalFooterRemainBackwardCompatible",
+                "file": "Tests/RegressionTests/GlassMorphMenuEnhancementsTests.swift",
+                "layer": "N",
+                "execution": "default"
+              },
+              {
+                "test": "GlassMorphMenuEnhancementsTests.testLongMenuKeepsFooterFixedAndDisabledMenuOnlyAdvertisesEscape",
+                "file": "Tests/RegressionTests/GlassMorphMenuEnhancementsTests.swift",
+                "layer": "N",
+                "execution": "default"
+              },
+              {
+                "test": "GlassMorphMenuEnhancementsTests.testClipboardSourceCountsRespectTypeSearchAndIncludeUnattributedItemsInTotal",
+                "file": "Tests/RegressionTests/GlassMorphMenuEnhancementsTests.swift",
+                "layer": "U",
+                "execution": "default"
+              },
+              {
+                "test": "GlassMorphMenuEnhancementsTests.testNativeContextMenuShowsActualMediaOutputFormats",
+                "file": "Tests/RegressionTests/GlassMorphMenuEnhancementsTests.swift",
+                "layer": "N",
+                "execution": "default"
+              }
           ],
           "gap": "工作区四种布局与单窗格实际窗口中英文深浅窄宽、面包屑完整路径 tooltip；实际签名入口、悬浮检查器和动态数据截图仍待验收。"
         }
@@ -3880,7 +3928,7 @@
           "gap": "真实 WindowServer 控制面板与合成数据已测；仍需签名应用的真实菜单栏/实体刘海入口与跨屏用户操作验收。"
         },
         "display_hardware_brightness": {
-          "target": "独立显示器硬件亮度、DDC/CI 校验、无能力降级、取消与拓扑变化拒绝陈旧写入；可选深度调光分段映射、最低光输出保护、无输入拦截、断连与锁屏恢复",
+          "target": "独立显示器硬件亮度、DDC/CI 校验、无能力降级、取消与拓扑变化拒绝陈旧写入；无缝深度调光分段映射、硬件最低值读回确认与失败恢复、最低光输出保护、无输入拦截、断连与锁屏恢复",
           "status": "partial",
           "evidence": [
             {
@@ -3905,6 +3953,18 @@
               "test": "ControlCenterTests.testDeepDimmingMappingIsContinuousAndRequiresHardwareMinimum",
               "file": "Tests/RegressionTests/ControlCenterTests.swift",
               "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testDeepDimmingGateCoalescesDragAndRejectsStaleOrFailedReadbacks",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "ControlCenterTests.testDeepDimmingRealSliderRequiresReadbackAndRecoversWithoutExtraWrites",
+              "file": "Tests/RegressionTests/ControlCenterTests.swift",
+              "layer": "N",
               "execution": "default"
             },
             {
@@ -4985,6 +5045,38 @@
             }
           ],
           "gap": "Obsidian Prism 实际原生 AX 正证据及隔离双行浮层已验证；完整签名应用真实点击后台入口、快捷菜单、全屏多屏交接仍待验收。"
+        },
+        "native_context_menu_quick_actions": {
+          "target": "固定、统一和按桌面应用右键均保留可执行的新建命令；同优先级不同命令不丢失，实际 AX 菜单项绑定进程身份且失效不重试。",
+          "status": "partial",
+          "evidence": [
+            {
+              "test": "SpatialDockContextMenuTests.testExplicitActionRankingKeepsDistinctWindowAndCreationCommands",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "U",
+              "execution": "default"
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testReadOnlyLiveQuickActionDiscoveryForRunningApps",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_DOCK_QUICK_ACTIONS_LIVE": "1"
+              }
+            },
+            {
+              "test": "SpatialDockContextMenuTests.testLiveExactQuickActionExecutesOnceAndRejectsStaleTitle",
+              "file": "Tests/RegressionTests/SpatialDockContextMenuTests.swift",
+              "layer": "N",
+              "execution": "opt-in",
+              "env": {
+                "FINDERX_DOCK_QUICK_ACTION_FIXTURE_PID": "<owned fixture pid>",
+                "FINDERX_DOCK_QUICK_ACTION_FIXTURE_MARKER": "<owned fixture counter>"
+              }
+            }
+          ],
+          "gap": "真实应用菜单栏只读发现及隔离跨进程 AX 单次执行已验证；隐藏原生 Dock 时未获得其自定义 Dock 菜单，完整签名运行版右键对照仍待验收。"
         },
         "native_context_menu_recents": {
           "target": "新旧系统最近文档/项目格式按实际版本读取；清空历史后不得恢复旧版记录；仅在右键请求时加载",

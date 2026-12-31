@@ -2226,7 +2226,9 @@ final class SpatialDockController {
 
         if !quickActions.isEmpty, let pid, let expected {
             for action in quickActions {
-                rows.append(RailMenuEntry(title: action.title) {
+                rows.append(RailMenuEntry(title: action.title) { [weak self] in
+                    guard let self, self.shouldRun, self.spaceTransition == nil,
+                          self.appIdentities[pid] == expected, self.processIsCurrent(pid) else { return }
                     SpatialDockQuickActions.perform(action, pid: pid, expectedIdentity: expected)
                 })
             }
@@ -2545,17 +2547,19 @@ final class SpatialDockController {
                         rows.append(RailMenuEntry(title: L("前往已有窗口（可能切换桌面）", "Go to Existing Window (May Switch Desktop)"), action: openHandler))
                         rows.append(.divider)
                     }
-                    let otherActions = payload.quickActions.filter { $0.priority != 0 }
+                    // A new-window command creates a new instance of a window;
+                    // opening here may instead focus or move an existing one.
+                    // Keep the app's actual command alongside both routes.
                     if pid == nil {
                         if !entry.runningElsewhere { rows.append(RailMenuEntry(title: openTitle, action: openHandler)) }
-                        let extra = self.appMenu(entry, open: openHandler, quickActions: otherActions, hasWindows: false)
+                        let extra = self.appMenu(entry, open: openHandler, quickActions: payload.quickActions, hasWindows: false)
                             .filter { $0.title != L("打开", "Open") }
                         if !extra.isEmpty {
                             if extra.first?.separator != true { rows.append(.divider) }
                             rows += extra
                         }
                     } else {
-                        rows += self.appMenu(entry, open: openHandler, quickActions: otherActions, hasWindows: !windowRows.isEmpty)
+                        rows += self.appMenu(entry, open: openHandler, quickActions: payload.quickActions, hasWindows: !windowRows.isEmpty)
                     }
                     self.showMenu(entry.title, entries: rows, in: panel, anchor: anchor, anchorID: entry.id)
                 }
@@ -2672,12 +2676,15 @@ final class SpatialDockController {
         }
         var rows:[GlassMorphMenuItem]=[.sectionHeader(pin.title)]
         rows += items.prefix(style == .fan ? 12:24).map { item in
-            .action(title:item.title,image:folderStacks.artwork(item,in:pin) ?? FileIconCache.shared.icon(forPath:item.url.path,pointSize:28)) {
+            let isFolder = item.kind == "public.folder" || item.kind == "public.directory"
+            let ext = item.url.pathExtension
+            let hint: String? = isFolder ? L("文件夹","Folder") : (ext.isEmpty ? nil : "." + ext.lowercased())
+            return .action(title:item.title,image:folderStacks.artwork(item,in:pin) ?? FileIconCache.shared.icon(forPath:item.url.path,pointSize:28),trailingHint:hint) {
                 SpatialDockFolderActions.open(item.url)
             }
         }
         rows += [.separator(),.action(title:L("打开文件夹","Open Folder"),symbol:"folder") {
-            SpatialDockFolderActions.open(pin.url)
+SpatialDockFolderActions.open(pin.url)
         }]
         let screenRect=panel.panel.convertToScreen(panel.bar.convert(rect,to:nil))
         folderMenu=GlassMorphMenu.present(items:rows,anchorScreenRect:screenRect,preferredWidth:300,alignment:.trailing,onDismiss:close)
@@ -2763,7 +2770,7 @@ final class SpatialDockController {
                         rows.append(RailMenuEntry(title: L("前往已有窗口（可能切换桌面）", "Go to Existing Window (May Switch Desktop)")) { [weak self] in self?.open(entry) })
                     }
                     rows.append(.divider)
-                    rows += self.appMenu(entry, open: openHandler, quickActions: pinned ? payload.quickActions.filter { $0.priority != 0 } : payload.quickActions, hasWindows: !windowRows.isEmpty)
+                    rows += self.appMenu(entry, open: openHandler, quickActions: payload.quickActions, hasWindows: !windowRows.isEmpty)
                     self.showMenu(entry.title, entries: rows, in: panel, anchor: anchor, anchorID: entry.id)
                 }
 
