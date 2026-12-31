@@ -21,6 +21,8 @@ struct GlassMorphMenuItem {
     let kind: Kind
     /// 行尾结果提示，与标题下方的 subtitle 相互独立。
     var trailingHint: String? = nil
+    /// Keep hint columns aligned across selected and unselected rows.
+    var reservesCheckmarkSpace: Bool = false
 
     static func action(
         title: String,
@@ -366,7 +368,8 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                     tint: tint,
                     isSelected: isSelected,
                     isEnabled: isEnabled,
-                    trailingHint: item.trailingHint
+                    trailingHint: item.trailingHint,
+                    reservesCheckmarkSpace: item.reservesCheckmarkSpace
                 )
                 row.onHoverChanged = { [weak self] hovering in
                     guard let self else { return }
@@ -732,7 +735,8 @@ final class GlassMorphMenuRowView: NSView {
         tint: NSColor?,
         isSelected: Bool,
         isEnabled: Bool,
-        trailingHint: String? = nil
+        trailingHint: String? = nil,
+        reservesCheckmarkSpace: Bool = false
     ) {
         self.isEnabled = isEnabled
         super.init(frame: .zero)
@@ -761,6 +765,12 @@ final class GlassMorphMenuRowView: NSView {
             iv.image = image
             iv.imageScaling = .scaleProportionallyDown
             iv.alphaValue = isEnabled ? 1.0 : 0.45
+            if image.isTemplate {
+                iv.contentTintColor = isEnabled
+                    ? (tint ?? (isSelected ? .controlAccentColor : .secondaryLabelColor))
+                    : .tertiaryLabelColor
+                iv.alphaValue = 1.0
+            }
             iv.translatesAutoresizingMaskIntoConstraints = false
             addSubview(iv)
             NSLayoutConstraint.activate([
@@ -824,6 +834,10 @@ final class GlassMorphMenuRowView: NSView {
 
         baseTrailingAnchor = trailingLimitAnchor
         baseTrailingPadding = trailingPadding
+        if reservesCheckmarkSpace && checkView == nil {
+            // Equivalent to the 14pt checkmark, 10pt edge inset and 6pt gap.
+            baseTrailingPadding = -30
+        }
 
         if let subtitle, !subtitle.isEmpty {
             let sub = NSTextField(labelWithString: subtitle)

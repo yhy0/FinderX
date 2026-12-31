@@ -397,5 +397,84 @@ final class GlassMorphMenuEnhancementsTests: XCTestCase {
             XCTAssertTrue(combined.title.contains("PDF"))
         }
     }
+    @MainActor
+    func testWorkspaceLayoutIconsAndOrientationHintsInBothLanguagesAndAppearances() throws {
+        _ = NSApplication.shared
+        let symbols: [WorkspaceLayout: String] = [
+            .one: "rectangle", .two: "rectangle.split.2x1",
+            .twoVertical: "rectangle.split.1x2", .four: "square.grid.2x2"
+        ]
+        for english in [false, true] {
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                for selected in WorkspaceLayout.allCases {
+                    let items: [GlassMorphMenuItem] = WorkspaceLayout.allCases.map { layout in
+                        let title: String
+                        var hint: String?
+                        switch layout {
+                        case .one: title = english ? "One Pane" : "一分区"
+                        case .two:
+                            title = english ? "Two Panes" : "二分区"
+                            hint = english ? "Side by Side" : "左右"
+                        case .twoVertical:
+                            title = english ? "Two Panes" : "二分区"
+                            hint = english ? "Top & Bottom" : "上下"
+                        case .three: title = english ? "Three Panes" : "三分区"
+                        case .four: title = english ? "Four Panes" : "四分区"
+                        }
+                        var item = GlassMorphMenuItem.action(
+                            title: title, symbol: symbols[layout],
+                            image: layout == .three ? layout.image() : nil,
+                            isSelected: layout == selected, trailingHint: hint, handler: {})
+                        item.reservesCheckmarkSpace = hint != nil
+                        return item
+                    }
+                    let menu = GlassMorphMenu.accessibilityFixture(items: items, width: english ? 248 : 220)
+                    defer { menu.dismiss(animated: false) }
+                    let root = try layout(menu, appearance: appearance)
+                    let rows = menu.accessibilityFixtureRows
+                    XCTAssertEqual(rows.count, 5)
+                    let firstTitle = try XCTUnwrap(fields(rows[0]).first)
+                    var hintPositions: [CGFloat] = []
+                    for (index, row) in rows.enumerated() {
+                        let current = WorkspaceLayout.allCases[index]
+                        let context = "english=\(english), \(appearance.rawValue), selected=\(selected), row=\(current)"
+                        let title = try XCTUnwrap(fields(row).first)
+                        let icon = try XCTUnwrap(row.subviews.compactMap { $0 as? NSImageView }.first)
+                        XCTAssertEqual(title.frame.minX, firstTitle.frame.minX, accuracy: 0.5, context)
+                        XCTAssertGreaterThanOrEqual(title.frame.width + 1, title.intrinsicContentSize.width, context)
+                        XCTAssertEqual(icon.alignmentRect(forFrame: icon.frame).size, NSSize(width: 16, height: 16), context)
+                        XCTAssertEqual(icon.contentTintColor, current == selected ? .controlAccentColor : .secondaryLabelColor, context)
+                        if current == .three {
+                            XCTAssertEqual(icon.image?.isTemplate, true, context)
+                            XCTAssertEqual(icon.image?.size, NSSize(width: 18, height: 14), context)
+                        }
+                        if let hint = row.trailingHintLabel {
+                            hintPositions.append(hint.frame.maxX)
+                            XCTAssertGreaterThanOrEqual(hint.frame.width + 1, hint.intrinsicContentSize.width, context)
+                            XCTAssertLessThanOrEqual(title.frame.maxX, hint.frame.minX, context)
+                            let images = row.subviews.compactMap { $0 as? NSImageView }
+                            if current == selected {
+                                XCTAssertEqual(images.count, 2, context)
+                                let check = try XCTUnwrap(images.last)
+                                XCTAssertLessThanOrEqual(hint.frame.maxX, check.frame.minX, context)
+                            }
+                        }
+                    }
+                    XCTAssertEqual(hintPositions.count, 2)
+                    if hintPositions.count == 2 {
+                        XCTAssertEqual(hintPositions[0], hintPositions[1], accuracy: 0.5)
+                    }
+
+                    if let directory = ProcessInfo.processInfo.environment["FINDERX_LAYOUT_MENU_RENDER_DIR"], !english {
+                        let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+                        root.cacheDisplay(in: root.bounds, to: rep)
+                        let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                        let name = "menu-\(selected.rawValue)-\(appearance == .darkAqua ? "dark" : "light").png"
+                        try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
+                    }
+                }
+            }
+        }
+    }
 }
 #endif

@@ -25,6 +25,7 @@ final class ShortcutsSettingsView: NSObject {
 
     // MARK: - 3. 窗口管理（分屏与排布）
     private let windowMgmtSwitch = NSSwitch()
+    private let linkedDividerSwitch = NSSwitch()
     private let windowMgmtStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let windowMgmtPermissionBtn = NSButton()
     private var windowShortcutRecorders: [WindowSnapAction: ClipboardShortcutRecorderButton] = [:]
@@ -214,7 +215,15 @@ final class ShortcutsSettingsView: NSObject {
         enabledRow.widthAnchor.constraint(equalTo: enabledGroup.widthAnchor).isActive = true
         windowMgmtStatusLabel.widthAnchor.constraint(lessThanOrEqualTo: enabledGroup.widthAnchor).isActive = true
 
-        let masterCard = SettingsUI.makeCard(rows: [enabledGroup])
+        linkedDividerSwitch.target = self
+        linkedDividerSwitch.action = #selector(linkedDividerEnabledChanged)
+        let linkedDividerRow = SettingsUI.makeRow(
+            title: L("液态玻璃联动分割桥", "Liquid Glass Split Divider Bridge"),
+            subtitle: L("在相邻分屏窗口之间显示液态玻璃连接桥，拖动可双向联动缩放，支持 50/50 吸附与双击等分", "Show a Liquid Glass bridge between adjacent tiled windows for bidirectional linked resize, 50/50 snap, and double-click equalize"),
+            control: linkedDividerSwitch
+        )
+
+        let masterCard = SettingsUI.makeCard(rows: [enabledGroup, linkedDividerRow])
         stack.addArrangedSubview(masterCard)
         masterCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         var rows: [NSView] = []
@@ -296,6 +305,8 @@ final class ShortcutsSettingsView: NSObject {
         }
 
         windowMgmtSwitch.state = s.windowManagementEnabled ? .on : .off
+        linkedDividerSwitch.state = s.linkedWindowDividerEnabled ? .on : .off
+        linkedDividerSwitch.isEnabled = s.windowManagementEnabled
         resetWindowShortcutsBtn.isEnabled = s.windowManagementEnabled
         for action in WindowSnapAction.allCases {
             if let recorder = windowShortcutRecorders[action] {
@@ -380,6 +391,7 @@ final class ShortcutsSettingsView: NSObject {
     @objc private func windowMgmtEnabledChanged() {
         let enabled = (windowMgmtSwitch.state == .on)
         AppSettings.shared.windowManagementEnabled = enabled
+        linkedDividerSwitch.isEnabled = enabled
         resetWindowShortcutsBtn.isEnabled = enabled
         for recorder in windowShortcutRecorders.values {
             recorder.isEnabled = enabled
@@ -389,6 +401,11 @@ final class ShortcutsSettingsView: NSObject {
         }
         WindowManagementService.shared.syncRunningState()
         updateWindowMgmtStatus()
+    }
+
+    @objc private func linkedDividerEnabledChanged() {
+        AppSettings.shared.linkedWindowDividerEnabled = (linkedDividerSwitch.state == .on)
+        WindowManagementService.shared.syncRunningState()
     }
 
     @objc private func resetWindowShortcutsClicked() {

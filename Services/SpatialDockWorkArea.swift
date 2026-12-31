@@ -115,6 +115,7 @@ final class SpatialDockWorkArea {
     private var attempted: Set<Key> = []
     private let generation = Epoch()
     private let queue = DispatchQueue(label:"com.local.FinderX.dock.workArea",qos:.utility)
+    nonisolated static let didChangeNotification = Notification.Name("SpatialDockWorkAreaDidChange")
     var onGeometryChange: (() -> Void)?
 
     private struct Key:Hashable,Sendable {
@@ -170,7 +171,7 @@ final class SpatialDockWorkArea {
         // area's actual bounds/Space invalidate queued window adjustments.
         let changed = activeIDs != snapshot.activeSpaceIDs ||
             geometry.mapValues(\.usableFrame) != next.mapValues(\.usableFrame)
-        if changed { generation.advance() }
+        if changed { generation.advance(); NotificationCenter.default.post(name: Self.didChangeNotification, object: nil) }
         activeIDs = snapshot.activeSpaceIDs
         geometry = next
         let token = generation.read()

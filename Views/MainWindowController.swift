@@ -493,21 +493,42 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             .sectionHeader(L("工作区布局", "Workspace Layout"))
         ]
         for layout in WorkspaceLayout.allCases {
-            let symbol: String
+            let symbol: String?
+            let title: String
+            var trailingHint: String? = nil
             switch layout {
-            case .one: symbol = "rectangle"
-            case .two: symbol = "rectangle.split.2x1"
-            case .twoVertical: symbol = "rectangle.split.1x2"
-            case .three: symbol = "rectangle.split.2x2"
-            case .four: symbol = "square.grid.2x2"
+            case .one:
+                symbol = "rectangle"
+                title = L("一分区", "One Pane")
+            case .two:
+                symbol = "rectangle.split.2x1"
+                title = L("二分区", "Two Panes")
+                trailingHint = L("左右", "Side by Side")
+            case .twoVertical:
+                symbol = "rectangle.split.1x2"
+                title = L("二分区", "Two Panes")
+                trailingHint = L("上下", "Top & Bottom")
+            case .three:
+                symbol = nil
+                title = L("三分区", "Three Panes")
+            case .four:
+                symbol = "square.grid.2x2"
+                title = L("四分区", "Four Panes")
             }
-            items.append(.action(
-                title: layout.title,
+            let image = layout == .three ? layout.image() : nil
+            image?.isTemplate = true
+            var item = GlassMorphMenuItem.action(
+                title: title,
                 symbol: symbol,
-                isSelected: layout == current
+                image: image,
+                isSelected: layout == current,
+                trailingHint: trailingHint
             ) { [weak self] in
                 self?.quadGridVC.setLayout(layout)
-            })
+            }
+            // Keep both orientation hints in the same column, before the checkmark.
+            item.reservesCheckmarkSpace = trailingHint != nil
+            items.append(item)
         }
         items.append(.separator())
         items.append(.action(
@@ -525,7 +546,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         })
 
         let anchor = WindowChromeHelper.toolbarAnchorScreenRect(from: sender, in: window)
-        GlassMorphMenu.present(items: items, anchorScreenRect: anchor, preferredWidth: 220, alignment: .trailing)
+        let width: CGFloat = AppSettings.shared.language == .en ? 248 : 220
+        GlassMorphMenu.present(items: items, anchorScreenRect: anchor, preferredWidth: width, alignment: .trailing)
     }
 
     func makeWorkspaceLayoutMenu() -> NSMenu {

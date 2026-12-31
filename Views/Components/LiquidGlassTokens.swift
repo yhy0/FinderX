@@ -293,10 +293,10 @@ enum LiquidGlassTokens {
             if reduceTransparency() { return .clear }
             return NSColor.black.withAlphaComponent(isDark(appearance) ? 0.18 : 0.045)
         }
-        /// Translucent card surface (no nested live blur).
+        /// Airy translucent card veil (no nested live blur) so the window Liquid Glass stays visible.
         static let cardFill = NSColor(name: nil) { appearance in
             if reduceTransparency() { return .controlBackgroundColor }
-            return NSColor.white.withAlphaComponent(isDark(appearance) ? 0.07 : 0.70)
+            return NSColor.white.withAlphaComponent(isDark(appearance) ? 0.06 : 0.26)
         }
         /// One physical pixel top specular highlight.
         static let cardTopSpecular = NSColor(name: nil) { appearance in

@@ -152,6 +152,7 @@ final class WindowManagementService {
         let enabled = AppSettings.shared.windowManagementEnabled
         if enabled {
             reloadHotKeys()
+            linkedResize.syncEnabledState()
         } else {
             stop()
         }
@@ -279,6 +280,7 @@ final class WindowManagementService {
         let mouse = NSEvent.mouseLocation
         let mouseIndex = screens.firstIndex(where: { $0.frame.contains(mouse) }) ?? 0
         let primaryTop = screens.first(where: { $0.frame.origin == .zero })?.frame.maxY ?? screens[0].frame.maxY
+        let splitGap: CGFloat = AppSettings.shared.linkedWindowDividerEnabled ? LinkedWindowTiling.defaultSplitGap : 0
         let isOwn = app?.processIdentifier == getpid()
         if action != .sideBySideWithFinderX, isOwn, let window = activeFinderXWindow() {
             return applyActionToNSWindow(action, window: window)
@@ -316,7 +318,7 @@ final class WindowManagementService {
                         continuation.resume(returning: (false, mouseIndex, nil, nil)); return
                     }
                     let index = Self.screenIndex(containing: current, in: screens) ?? mouseIndex
-                    let target = Self.computeTargetCocoaFrame(action: action, currentFrame: current, currentScreenIndex: index, screens: screens)
+                    let target = Self.computeTargetCocoaFrame(action: action, currentFrame: current, currentScreenIndex: index, screens: screens, gap: splitGap)
                     let id = SpatialDockAXWindowID.read(window)
                     guard !cancellation.isCancelled, !app.isTerminated,
                           capturedExternal.map({ SpatialDockProcessIdentity.read(app) == $0.identity && id == $0.windowID }) ?? true
@@ -358,9 +360,10 @@ final class WindowManagementService {
         // No cross-process AX is needed on the main thread. The native Finder X
         // window only moves after the other application's read-back is complete.
         let visible = screens[screenIndex].visibleFrame
-        let halfW = floor(visible.width / 2)
+        let effectiveGap: CGFloat = AppSettings.shared.linkedWindowDividerEnabled ? LinkedWindowTiling.clampedSplitGap(forSpan: visible.width) : 0
+        let halfW = floor((visible.width - effectiveGap) / 2)
         let left = NSRect(x: visible.minX, y: visible.minY, width: halfW, height: visible.height)
-        let right = NSRect(x: visible.minX + halfW, y: visible.minY, width: visible.width - halfW, height: visible.height)
+        let right = NSRect(x: visible.minX + halfW + effectiveGap, y: visible.minY, width: visible.width - halfW - effectiveGap, height: visible.height)
         if let fxWindow = onBringFinderXWindow?() ?? activeFinderXWindow() {
             fxWindow.setFrame(movedOther ? right : left, display: true, animate: true)
             fxWindow.makeKeyAndOrderFront(nil)
@@ -389,7 +392,8 @@ final class WindowManagementService {
                            displayID:SpatialDockController.displayID(screen))
         }
         let displays=screens.compactMap{screen in SpatialDockController.displayID(screen).map{SpatialDockDisplay(id:$0,bounds:CGDisplayBounds($0))}}
-        let targetFrame = Self.computeTargetCocoaFrame(action: action, currentFrame: window.frame, currentScreenIndex: index, screens: geometries)
+        let splitGap: CGFloat = AppSettings.shared.linkedWindowDividerEnabled ? LinkedWindowTiling.defaultSplitGap : 0
+        let targetFrame = Self.computeTargetCocoaFrame(action: action, currentFrame: window.frame, currentScreenIndex: index, screens: geometries, gap: splitGap)
         window.setFrame(targetFrame, display: true, animate: true)
         if action.participatesInLinkedResize {registerNativeTile(window,screen:geometries[index],displays:displays)}
         else if let id=SpatialDockPolicy.windowID(for:window.windowNumber){linkedResize.forget(id)}
@@ -403,7 +407,7 @@ final class WindowManagementService {
               let display=screen.displayID,
               let record=LinkedTileRecord.make(id:id,app:NSRunningApplication.current,display:display,displays:displays,
                                                workArea:screen.visibleFrame,frame:window.frame,
-                                               minimum:window.minSize,handle:nil,
+                                               minimum:LinkedWindowTiling.nativeMinimumSize(for: window),handle:nil,
                                                nativeIdentity:LinkedNativeTileIdentity(window)) else{linkedResize.forget(id);return}
         linkedResize.record(record)
     }
@@ -444,9 +448,9 @@ final class WindowManagementService {
     #if DEBUG
     /// Native fixture uses an unshown owned window and synthetic work area.
     /// No AX request, real screen work-area lease, registration, or activation.
-    static func snapFixture(_ window: NSWindow, action: WindowSnapAction, workArea: CGRect) {
+    static func snapFixture(_ window: NSWindow, action: WindowSnapAction, workArea: CGRect, gap: CGFloat = 0) {
         let target = computeTargetCocoaFrame(action: action, currentFrame: window.frame,
-            currentScreenIndex: 0, screens: [.init(frame: workArea, visibleFrame: workArea, displayID: nil)])
+            currentScreenIndex: 0, screens: [.init(frame: workArea, visibleFrame: workArea, displayID: nil)], gap: gap)
         window.setFrame(target, display: false, animate: false)
     }
     #endif
@@ -511,28 +515,30 @@ final class WindowManagementService {
         }
     }
 
-    nonisolated private static func computeTargetCocoaFrame(action: WindowSnapAction, currentFrame: NSRect, currentScreenIndex: Int, screens: [ScreenGeometry]) -> NSRect {
+    nonisolated private static func computeTargetCocoaFrame(action: WindowSnapAction, currentFrame: NSRect, currentScreenIndex: Int, screens: [ScreenGeometry], gap: CGFloat = 0) -> NSRect {
         let v = screens[currentScreenIndex].visibleFrame
-        let halfW = floor(v.width / 2.0)
-        let halfH = floor(v.height / 2.0)
+        let gx = gap > 0 ? LinkedWindowTiling.clampedSplitGap(forSpan: v.width, desired: gap) : 0
+        let gy = gap > 0 ? LinkedWindowTiling.clampedSplitGap(forSpan: v.height, desired: gap) : 0
+        let halfW = floor((v.width - gx) / 2.0)
+        let halfH = floor((v.height - gy) / 2.0)
 
         switch action {
         case .leftHalf:
             return NSRect(x: v.minX, y: v.minY, width: halfW, height: v.height)
         case .rightHalf:
-            return NSRect(x: v.minX + halfW, y: v.minY, width: v.width - halfW, height: v.height)
+            return NSRect(x: v.minX + halfW + gx, y: v.minY, width: v.width - halfW - gx, height: v.height)
         case .topHalf:
-            return NSRect(x: v.minX, y: v.minY + halfH, width: v.width, height: v.height - halfH)
+            return NSRect(x: v.minX, y: v.minY + halfH + gy, width: v.width, height: v.height - halfH - gy)
         case .bottomHalf:
             return NSRect(x: v.minX, y: v.minY, width: v.width, height: halfH)
         case .topLeftQuarter:
-            return NSRect(x: v.minX, y: v.minY + halfH, width: halfW, height: v.height - halfH)
+            return NSRect(x: v.minX, y: v.minY + halfH + gy, width: halfW, height: v.height - halfH - gy)
         case .topRightQuarter:
-            return NSRect(x: v.minX + halfW, y: v.minY + halfH, width: v.width - halfW, height: v.height - halfH)
+            return NSRect(x: v.minX + halfW + gx, y: v.minY + halfH + gy, width: v.width - halfW - gx, height: v.height - halfH - gy)
         case .bottomLeftQuarter:
             return NSRect(x: v.minX, y: v.minY, width: halfW, height: halfH)
         case .bottomRightQuarter:
-            return NSRect(x: v.minX + halfW, y: v.minY, width: v.width - halfW, height: halfH)
+            return NSRect(x: v.minX + halfW + gx, y: v.minY, width: v.width - halfW - gx, height: halfH)
         case .center:
             let w = min(currentFrame.width, v.width)
             let h = min(currentFrame.height, v.height)

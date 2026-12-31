@@ -14,10 +14,7 @@ final class BorderFlowLightView: NSView {
     private var cornerRadius: CGFloat
     private let restingLineWidth: CGFloat
     private var tintColorOverride: NSColor?
-    /// Quiet mode: no comet sweep, a crisp 1pt rim tinted with the accent.
-    private let quietRim: Bool
-    private var windowIsKey = true
-    private var dropTarget = false
+    private let continuousCorners: Bool
 
     private var isActive = false
     private var hasAppliedState = false
@@ -27,9 +24,9 @@ final class BorderFlowLightView: NSView {
         cornerRadius: CGFloat = 9.0,
         restingLineWidth: CGFloat = 1.5,
         tintColor: NSColor? = nil,
-        quietRim: Bool = false
+        continuousCorners: Bool = false
     ) {
-        self.quietRim = quietRim
+        self.continuousCorners = continuousCorners
         self.cornerRadius = cornerRadius
         self.restingLineWidth = restingLineWidth
         self.tintColorOverride = tintColor
@@ -38,9 +35,9 @@ final class BorderFlowLightView: NSView {
     }
 
     required init?(coder: NSCoder) {
+        self.continuousCorners = false
         self.cornerRadius = 9.0
         self.restingLineWidth = 1.5
-        self.quietRim = false
         self.tintColorOverride = nil
         super.init(coder: coder)
         setupLayers()
@@ -99,43 +96,56 @@ final class BorderFlowLightView: NSView {
         updateColors()
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = frame.size != newSize
+        super.setFrameSize(newSize)
+        if continuousCorners && changed { updateGeometry() }
+    }
+
+    /// Temporarily gives a dedicated drag-and-drop outline priority without
+    /// changing the underlying focus state or restarting its animation.
+    func setDropTarget(_ active: Bool) {
+        alphaValue = active ? 0 : 1
+    }
+
+    /// Core Graphics equivalent of CALayer's continuous corner curve.
+    static func continuousPerimeter(in rect: CGRect, cornerRadius: CGFloat) -> CGPath {
+        let limit = max(0, min(rect.width, rect.height) * 0.5)
+        let r = max(0, min(cornerRadius, limit))
+        let extent: CGFloat = 1.528665
+        guard r > 0, r * extent <= limit else {
+            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        }
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: rect.maxX, y: rect.midY))
+        // Each corner, the direction back along its incoming edge, and the direction
+        // along its outgoing edge. Matches CGPath's starting point and direction.
+        let corners: [(CGPoint, CGVector, CGVector)] = [
+            (CGPoint(x: rect.maxX, y: rect.maxY), CGVector(dx: 0, dy: -1), CGVector(dx: -1, dy: 0)),
+            (CGPoint(x: rect.minX, y: rect.maxY), CGVector(dx: 1, dy: 0), CGVector(dx: 0, dy: -1)),
+            (CGPoint(x: rect.minX, y: rect.minY), CGVector(dx: 0, dy: 1), CGVector(dx: 1, dy: 0)),
+            (CGPoint(x: rect.maxX, y: rect.minY), CGVector(dx: -1, dy: 0), CGVector(dx: 0, dy: 1))
+        ]
+        for (corner, incoming, outgoing) in corners {
+            func point(_ out: CGFloat, _ back: CGFloat) -> CGPoint {
+                CGPoint(
+                    x: corner.x + (outgoing.dx * out + incoming.dx * back) * r,
+                    y: corner.y + (outgoing.dy * out + incoming.dy * back) * r
+                )
+            }
+            path.addLine(to: point(0, extent))
+            path.addCurve(to: point(0.074911, 0.631494), control1: point(0, 1.088490), control2: point(0, 0.868407))
+            path.addCurve(to: point(0.631494, 0.074911), control1: point(0.169060, 0.372824), control2: point(0.372824, 0.169060))
+            path.addCurve(to: point(extent, 0), control1: point(0.868407, 0), control2: point(1.088490, 0))
+        }
+        path.closeSubpath()
+        return path
+    }
+
     func setCornerRadius(_ radius: CGFloat) {
         guard cornerRadius != radius else { return }
         cornerRadius = radius
         updateGeometry()
-    }
-
-    func setWindowKey(_ key: Bool) {
-        guard windowIsKey != key else { return }
-        windowIsKey = key
-        updateColors()
-    }
-
-    func setDropTarget(_ active: Bool) {
-        guard dropTarget != active else { return }
-        dropTarget = active
-        refreshQuietVisibility()
-    }
-
-    private func refreshQuietVisibility() {
-        guard quietRim else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        trailLayer.opacity = 0
-        sweepLayer.opacity = 0
-        if dropTarget {
-            isHidden = true
-            borderLayer.opacity = 0
-        } else if isActive {
-            isHidden = false
-            borderLayer.opacity = 1
-            borderLayer.lineWidth = restingLineWidth
-        } else {
-            borderLayer.opacity = 0
-            isHidden = true
-        }
-        CATransaction.commit()
-        updateColors()
     }
 
     /// Activates or deactivates the persistent focus/selection border.
@@ -145,10 +155,6 @@ final class BorderFlowLightView: NSView {
         let wasActive = isActive
         isActive = active
         hasAppliedState = true
-        if quietRim {
-            refreshQuietVisibility()
-            return
-        }
         guard changed else { return }
 
         updateColors()
@@ -320,7 +326,9 @@ final class BorderFlowLightView: NSView {
         let inset = restingLineWidth * 0.5 + 0.5
         let rect = bounds.insetBy(dx: inset, dy: inset)
         let r = min(cornerRadius, min(rect.width, rect.height) * 0.5)
-        let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        let path = continuousCorners
+            ? Self.continuousPerimeter(in: rect, cornerRadius: r)
+            : CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -340,21 +348,6 @@ final class BorderFlowLightView: NSView {
             let isDark = isDarkAppearance
             let accent = tintColorOverride ?? NSColor.controlAccentColor
             let specular = accent.blended(withFraction: isDark ? 0.62 : 0.50, of: .white) ?? .white
-            if quietRim {
-                let rim: NSColor
-                if !windowIsKey {
-                    rim = isDark ? NSColor.white.withAlphaComponent(0.28) : NSColor.black.withAlphaComponent(0.22)
-                } else if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
-                    rim = accent
-                } else {
-                    rim = LiquidGlassTokens.SplitPane.activeRim(isDark: isDark, accent: accent)
-                }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                borderLayer.strokeColor = rim.cgColor
-                CATransaction.commit()
-                return
-            }
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)

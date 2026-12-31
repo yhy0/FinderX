@@ -48,14 +48,24 @@ enum WorkspaceLayout: Int, CaseIterable {
         case .twoVertical:
             return NSImage(systemSymbolName: "rectangle.split.1x2", accessibilityDescription: title)
         case .three:
-            let image = NSImage(size: NSSize(width: 17, height: 15), flipped: false) { rect in
-                let border = rect.insetBy(dx: 1.2, dy: 1.8)
-                let lines = NSBezierPath(roundedRect: border, xRadius: 2, yRadius: 2)
+            // Match the canvas and optical proportions of the SF Symbol layout icons.
+            let stroke: CGFloat = 1.2
+            let image = NSImage(size: NSSize(width: 18, height: 14), flipped: false) { rect in
+                let outerWidth: CGFloat = 14.45
+                let outerHeight: CGFloat = 11.4
+                let border = NSRect(
+                    x: rect.midX - (outerWidth - stroke) / 2,
+                    y: rect.midY - (outerHeight - stroke) / 2,
+                    width: outerWidth - stroke,
+                    height: outerHeight - stroke
+                )
+                let lines = NSBezierPath(roundedRect: border, xRadius: 1.6, yRadius: 1.6)
                 lines.move(to: NSPoint(x: border.minX, y: border.midY))
                 lines.line(to: NSPoint(x: border.maxX, y: border.midY))
                 lines.move(to: NSPoint(x: border.midX, y: border.midY))
                 lines.line(to: NSPoint(x: border.midX, y: border.maxY))
-                lines.lineWidth = 1.3
+                lines.lineWidth = stroke
+                lines.lineJoinStyle = .round
                 NSColor.black.setStroke()
                 lines.stroke()
                 return true
@@ -173,7 +183,7 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         private var trackingAreaRef: NSTrackingArea?
         private var hoveredDivider: Int?
         private var draggingDivider: Int?
-        private var handleLayers: [CAShapeLayer] = []
+        private var handlesHidden = false
         var onResetDivider: ((NSSplitView) -> Void)?
 
         override init(frame frameRect: NSRect) {
@@ -182,8 +192,31 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+        /// Draw the grab pill from the live divider rect AppKit passes in.
+        /// NSSplitView calls this synchronously for every drag position, so the
+        /// pill stays pixel-locked to the channel. A cached CALayer does not:
+        /// live divider drags resize arranged subviews without laying out the
+        /// split view, so a layer placed in layout() stays at the old position.
         override func drawDivider(in rect: NSRect) {
-            // Intentionally empty: the channel shows the shared glass bed.
+            // The channel itself stays clean shared glass; only the pill is drawn.
+            guard !handlesHidden, rect.width > 0.5, rect.height > 0.5 else { return }
+            let index = dividerIndex(matching: rect)
+            let dragging = draggingDivider != nil && index == draggingDivider
+            let hovered = !dragging && index != nil && hoveredDivider == index
+            let thickness = LiquidGlassTokens.SplitPane.handleThickness
+            let length = dragging ? LiquidGlassTokens.SplitPane.handleDragLength : LiquidGlassTokens.SplitPane.handleLength
+            let pill: NSRect
+            if isVertical {
+                pill = NSRect(x: rect.midX - thickness / 2, y: rect.midY - length / 2, width: thickness, height: length)
+            } else {
+                pill = NSRect(x: rect.midX - length / 2, y: rect.midY - thickness / 2, width: length, height: thickness)
+            }
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let color: NSColor = dragging ? .controlAccentColor
+                    : (hovered ? LiquidGlassTokens.SplitPane.handleHover : LiquidGlassTokens.SplitPane.handleResting)
+                color.setFill()
+                NSBezierPath(roundedRect: pill, xRadius: thickness / 2, yRadius: thickness / 2).fill()
+            }
         }
 
         private func dividerRects() -> [NSRect] {
@@ -204,52 +237,31 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
             return rects
         }
 
-        override func layout() {
-            super.layout()
-            syncHandles(animated: false)
+        private func dividerIndex(matching rect: NSRect) -> Int? {
+            let rects = dividerRects()
+            if let exact = rects.firstIndex(where: { $0.intersects(rect) || $0.insetBy(dx: -1, dy: -1).contains(NSPoint(x: rect.midX, y: rect.midY)) }) {
+                return exact
+            }
+            return rects.indices.min { a, b in
+                let da = isVertical ? abs(rects[a].midX - rect.midX) : abs(rects[a].midY - rect.midY)
+                let db = isVertical ? abs(rects[b].midX - rect.midX) : abs(rects[b].midY - rect.midY)
+                return da < db
+            }
         }
 
         override func viewDidChangeEffectiveAppearance() {
             super.viewDidChangeEffectiveAppearance()
-            syncHandles(animated: false)
+            needsDisplay = true
         }
 
         func setHandlesHidden(_ hidden: Bool) {
-            for h in handleLayers { h.isHidden = hidden }
+            guard handlesHidden != hidden else { return }
+            handlesHidden = hidden
+            needsDisplay = true
         }
 
-        private func syncHandles(animated: Bool) {
-            let rects = dividerRects()
-            while handleLayers.count < rects.count {
-                let h = CAShapeLayer()
-                h.actions = ["path": NSNull(), "position": NSNull(), "bounds": NSNull()]
-                layer?.addSublayer(h)
-                handleLayers.append(h)
-            }
-            while handleLayers.count > rects.count {
-                handleLayers.removeLast().removeFromSuperlayer()
-            }
-            let thickness = LiquidGlassTokens.SplitPane.handleThickness
-            effectiveAppearance.performAsCurrentDrawingAppearance {
-                for (i, rect) in rects.enumerated() {
-                    let h = handleLayers[i]
-                    let dragging = draggingDivider == i
-                    let hovered = hoveredDivider == i
-                    let length = dragging ? LiquidGlassTokens.SplitPane.handleDragLength : LiquidGlassTokens.SplitPane.handleLength
-                    let size = isVertical ? CGSize(width: thickness, height: length) : CGSize(width: length, height: thickness)
-                    let frame = CGRect(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2, width: size.width, height: size.height)
-                    let color: NSColor = dragging ? .controlAccentColor
-                        : (hovered ? LiquidGlassTokens.SplitPane.handleHover : LiquidGlassTokens.SplitPane.handleResting)
-                    let duration: CFTimeInterval = (animated && !FinderMotion.shouldReduceMotion) ? 0.12 : 0
-                    CATransaction.begin()
-                    CATransaction.setAnimationDuration(duration)
-                    CATransaction.setDisableActions(duration == 0)
-                    h.frame = frame
-                    h.path = CGPath(roundedRect: CGRect(origin: .zero, size: size), cornerWidth: thickness / 2, cornerHeight: thickness / 2, transform: nil)
-                    h.fillColor = color.cgColor
-                    CATransaction.commit()
-                }
-            }
+        private func refreshHandles() {
+            needsDisplay = true
         }
 
         override func updateTrackingAreas() {
@@ -263,12 +275,12 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
 
         override func mouseMoved(with event: NSEvent) {
             let idx = dividerIndex(at: convert(event.locationInWindow, from: nil))
-            if idx != hoveredDivider { hoveredDivider = idx; syncHandles(animated: true) }
+            if idx != hoveredDivider { hoveredDivider = idx; refreshHandles() }
             super.mouseMoved(with: event)
         }
 
         override func mouseExited(with event: NSEvent) {
-            if hoveredDivider != nil { hoveredDivider = nil; syncHandles(animated: true) }
+            if hoveredDivider != nil { hoveredDivider = nil; refreshHandles() }
             super.mouseExited(with: event)
         }
 
@@ -280,11 +292,11 @@ final class QuadGridViewController: NSViewController, NSSplitViewDelegate {
                 return
             }
             draggingDivider = idx
-            syncHandles(animated: true)
+            refreshHandles()
             super.mouseDown(with: event) // native tracking loop owns the drag
             draggingDivider = nil
             hoveredDivider = dividerIndex(at: convert(window?.mouseLocationOutsideOfEventStream ?? point, from: nil))
-            syncHandles(animated: true)
+            refreshHandles()
         }
     }
 

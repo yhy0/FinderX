@@ -271,24 +271,6 @@ private final class TranslucentTableHeaderView: NSTableHeaderView {
 
 
 
-/// Lightweight in-card header/status row replacing the floating glass capsules.
-final class PaneChromeRowView: NSView {
-    let contentContainer = NSView()
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        contentContainer.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(contentContainer)
-        NSLayoutConstraint.activate([
-            contentContainer.topAnchor.constraint(equalTo: topAnchor),
-            contentContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
-            contentContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
-            contentContainer.trailingAnchor.constraint(equalTo: trailingAnchor)
-        ])
-    }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    func setSoftAccentTint(_ active: Bool, animated: Bool = true) {}
-}
-
 /// Borderless icon button that stays light at rest and shows a soft rounded pill on hover.
 final class PaneHeaderIconButton: NSButton {
     private var trackingAreaRef: NSTrackingArea?
@@ -487,11 +469,11 @@ final class FilePaneViewController: NSViewController,
     }
 
     // UI Components
-    private static let floatingTopInset: CGFloat = 36
-    private static let floatingBottomInset: CGFloat = 24
+    private static let floatingTopInset: CGFloat = 42
+    private static let floatingBottomInset: CGFloat = 38
 
-    private let navPill = PaneChromeRowView()
-    private let focusBorder = BorderFlowLightView(cornerRadius: LiquidGlassTokens.SplitPane.cornerRadius, restingLineWidth: 1.0, quietRim: true)
+    private let navPill = FloatingGlassPillView(cornerRadius: 15, enablesRimGlint: true)
+    private let focusBorder = BorderFlowLightView(cornerRadius: LiquidGlassTokens.SplitPane.cornerRadius, restingLineWidth: 1.5, continuousCorners: true)
     private let backButton = PaneHeaderIconButton()
     private let forwardButton = PaneHeaderIconButton()
     private let breadcrumbBar = BreadcrumbBarView()
@@ -510,7 +492,7 @@ final class FilePaneViewController: NSViewController,
     private var pendingDirectoryMotion: (url: URL, context: PaneFluidMotion.Context, direction: PaneFluidMotion.Direction)?
     private var isRestoringOutlineExpansion = false
 
-    private let statusPill = PaneChromeRowView()
+    private let statusPill = FloatingGlassPillView(cornerRadius: 13, enablesRimGlint: false)
     private let hiddenToggleButton = PaneHeaderIconButton()
     private let statusLabel = NSTextField(labelWithString: "")
     private let chooseFolderButton = NSButton()
@@ -739,10 +721,10 @@ final class FilePaneViewController: NSViewController,
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            navPill.topAnchor.constraint(equalTo: view.topAnchor),
-            navPill.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            navPill.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            navPill.heightAnchor.constraint(equalToConstant: 36),
+            navPill.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+            navPill.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            navPill.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            navPill.heightAnchor.constraint(equalToConstant: 30),
 
             focusBorder.topAnchor.constraint(equalTo: view.topAnchor),
             focusBorder.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -781,10 +763,10 @@ final class FilePaneViewController: NSViewController,
             breadcrumbBar.topAnchor.constraint(equalTo: navContent.topAnchor, constant: 2),
             breadcrumbBar.bottomAnchor.constraint(equalTo: navContent.bottomAnchor, constant: -2),
 
-            statusPill.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            statusPill.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            statusPill.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            statusPill.heightAnchor.constraint(equalToConstant: 24),
+            statusPill.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            statusPill.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            statusPill.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
+            statusPill.heightAnchor.constraint(equalToConstant: 26),
 
             hiddenToggleButton.leadingAnchor.constraint(equalTo: statusContainer.leadingAnchor, constant: 12),
             hiddenToggleButton.centerYAnchor.constraint(equalTo: statusContainer.centerYAnchor),
@@ -993,7 +975,7 @@ final class FilePaneViewController: NSViewController,
         }
         let insetRect = view.bounds.insetBy(dx: 0.75, dy: 0.75)
         let radius = LiquidGlassTokens.SplitPane.cornerRadius
-        let path = CGPath(roundedRect: insetRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        let path = BorderFlowLightView.continuousPerimeter(in: insetRect, cornerRadius: radius)
         CATransaction.begin()
         CATransaction.setAnimationDuration(FinderMotion.shouldReduceMotion ? 0 : 0.14)
         dropZoneOverlayLayer.frame = view.bounds
@@ -1215,12 +1197,6 @@ final class FilePaneViewController: NSViewController,
             self, selector: #selector(filterWindowDidResignKey(_:)), name: NSWindow.didResignKeyNotification, object: nil
         )
         NotificationCenter.default.addObserver(
-            self, selector: #selector(paneWindowKeyChanged(_:)), name: NSWindow.didBecomeKeyNotification, object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(paneWindowKeyChanged(_:)), name: NSWindow.didResignKeyNotification, object: nil
-        )
-        NotificationCenter.default.addObserver(
             self, selector: #selector(spaceContentsChanged(_:)), name: .directoryContentsDidChange, object: nil
         )
         NotificationCenter.default.addObserver(
@@ -1431,11 +1407,6 @@ final class FilePaneViewController: NSViewController,
         }
     }
 
-    @objc private func paneWindowKeyChanged(_ note: Notification) {
-        guard let window = note.object as? NSWindow, window === view.window else { return }
-        updateActiveAppearance()
-    }
-
     private func updateActiveAppearance() {
         let isMultiPane = showsFocusBorder
         let activeMulti = isActivePane && isMultiPane
@@ -1451,7 +1422,6 @@ final class FilePaneViewController: NSViewController,
         let contentAlpha: CGFloat = 1.0
         let navAlpha: CGFloat = 1.0
         let statusAlpha: CGFloat = 1.0
-        focusBorder.setWindowKey(view.window?.isKeyWindow ?? true)
 
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in

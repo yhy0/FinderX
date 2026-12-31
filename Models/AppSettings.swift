@@ -220,6 +220,7 @@ enum AppSettingsKey: String, CaseIterable {
     case spotlightGitHubSearchAlias
     case spotlightGoogleSearchAlias
     case windowManagementEnabled
+    case linkedWindowDividerEnabled
     case windowManagementShortcuts
     case fileShelfTTLSeconds
     case fileShelfAutoCaptureScreenshots
@@ -255,7 +256,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .fileDialogCompanionEnabled: return .fileDialog
         case .debugLoggingEnabled: return .debug
         case .developerIndexGuardEnabled, .developerIndexGuardNotificationsEnabled, .developerIndexGuardReminderHistory, .developerIndexGuardRoots, .developerIndexGuardCustomDirectories: return .indexGuard
-        case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .spotlightGitHubSearchAlias, .spotlightGoogleSearchAlias, .windowManagementEnabled, .windowManagementShortcuts: return .spotlight
+        case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .spotlightGitHubSearchAlias, .spotlightGoogleSearchAlias, .windowManagementEnabled, .linkedWindowDividerEnabled, .windowManagementShortcuts: return .spotlight
         case .dynamicIslandHUDEnabled, .notchControlCenterHoverEnabled, .notchDropZoneEnabled, .islandInputSourceHUDEnabled, .islandScreenshotPreviewEnabled, .islandScrollVolumeEnabled, .externalDisplayDeepDimmingEnabled, .systemMediaVolumeHUDEnabled: return .hud
         case .desktopWidgetsEnabled, .desktopWidgetsLocked, .desktopBoxWidgetOrigin, .desktopBoxDirectoryPath, .showSystemMonitorWidget, .showDesktopBoxWidget, .showProductivityWidget, .systemMonitorWidgetOrigin, .productivityWidgetOrigin, .hideNativeDesktopIcons, .showPixelPet, .pixelPetOrigin, .pixelPetTheme, .pixelPetScale, .pixelPetAutoRoam, .pixelPetAvoidCursor, .pixelPetAudioRhythm, .pixelPetZodiacShichenAutoSwitch, .pixelPetVisualStyle, .dragonExpressionMode: return .desktop
         case .clipboardEnabled, .clipboardDirectPaste, .clipboardPasteAsPlainText, .clipboardRemoveTrailingNewline, .clipboardRetentionDays, .clipboardIgnoreSensitive, .clipboardIgnoreEphemeral, .clipboardShowDuringScreenShare, .clipboardSoundEnabled, .clipboardQuickPasteModifier, .clipboardHotKey, .clipboardIgnoredApps: return .clipboard
@@ -441,6 +442,7 @@ final class AppSettings {
             Keys.spotlightGitHubSearchAlias.storageKey: "gh",
             Keys.spotlightGoogleSearchAlias.storageKey: "g",
             Keys.windowManagementEnabled.storageKey: true,
+            Keys.linkedWindowDividerEnabled.storageKey: true,
             Keys.fileShelfTTLSeconds.storageKey: 300,
             Keys.fileShelfAutoCaptureScreenshots.storageKey: true,
             Keys.fileShelfAutoCaptureCopiedFiles.storageKey: true,
@@ -1316,6 +1318,13 @@ final class AppSettings {
         get { defaults.bool(forKey: Keys.windowManagementEnabled.storageKey) }
         set {
             setAndNotify(newValue, key: .windowManagementEnabled)
+        }
+    }
+
+    var linkedWindowDividerEnabled: Bool {
+        get { defaults.bool(forKey: Keys.linkedWindowDividerEnabled.storageKey) }
+        set {
+            setAndNotify(newValue, key: .linkedWindowDividerEnabled)
         }
     }
 
