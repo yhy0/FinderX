@@ -38,6 +38,24 @@ struct VolumeCapacityInfo: Equatable, Sendable {
         return [headline, immediateFreeText].compactMap { $0 }.joined(separator: "\n")
     }
 
+    static func resolve(totalBytes: Int64, importantAvailable: Int64?, basicAvailable: Int64?) -> VolumeCapacityInfo? {
+        guard totalBytes > 0 else { return nil }
+        let immediate = basicAvailable.flatMap { $0 >= 0 ? min(totalBytes, $0) : nil }
+        let available: Int64
+        if let important = importantAvailable, important > 0 {
+            available = max(min(totalBytes, important), immediate ?? 0)
+        } else if let immediate {
+            // SMB/NAS/ExFAT volumes often report 0 for volumeAvailableCapacityForImportantUsage
+            // while returning the real free space in volumeAvailableCapacity.
+            available = immediate
+        } else if let important = importantAvailable, important == 0 {
+            available = 0
+        } else {
+            return nil
+        }
+        return VolumeCapacityInfo(totalBytes: totalBytes, availableBytes: available, immediatelyAvailableBytes: immediate)
+    }
+
     static func read(for url: URL) -> VolumeCapacityInfo? {
         let keys: Set<URLResourceKey> = [
             .volumeTotalCapacityKey,
@@ -48,17 +66,11 @@ struct VolumeCapacityInfo: Equatable, Sendable {
               let total = values.volumeTotalCapacity, total > 0 else {
             return nil
         }
-        let available: Int64
-        if let important = values.volumeAvailableCapacityForImportantUsage, important >= 0 {
-            available = important
-        } else if let basic = values.volumeAvailableCapacity, basic >= 0 {
-            available = Int64(basic)
-        } else {
-            return nil
-        }
-        let immediate = values.volumeAvailableCapacity.flatMap { $0 >= 0 ? min(Int64(total), Int64($0)) : nil }
-        return VolumeCapacityInfo(totalBytes: Int64(total), availableBytes: min(Int64(total), available),
-                                  immediatelyAvailableBytes: immediate)
+        return resolve(
+            totalBytes: Int64(total),
+            importantAvailable: values.volumeAvailableCapacityForImportantUsage,
+            basicAvailable: values.volumeAvailableCapacity.map(Int64.init)
+        )
     }
 }
 

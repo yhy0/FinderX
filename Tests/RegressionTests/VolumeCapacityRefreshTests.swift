@@ -67,6 +67,31 @@ final class VolumeCapacityRefreshTests: XCTestCase {
         XCTAssertFalse(capacity.immediateFreeText?.contains(FileItem.formattedSize(145_000_000_000)) ?? true)
     }
 
+    func testVolumeCapacityFallsBackToBasicAvailableWhenImportantIsZeroOnSMB() throws {
+        let smb = try XCTUnwrap(VolumeCapacityInfo.resolve(
+            totalBytes: 14_000_000_000_000,
+            importantAvailable: 0,
+            basicAvailable: 867_720_000_000
+        ))
+        XCTAssertEqual(smb.availableBytes, 867_720_000_000)
+        XCTAssertEqual(smb.immediatelyAvailableBytes, 867_720_000_000)
+
+        let genuinelyFull = try XCTUnwrap(VolumeCapacityInfo.resolve(
+            totalBytes: 1_000_000_000,
+            importantAvailable: 0,
+            basicAvailable: 0
+        ))
+        XCTAssertEqual(genuinelyFull.availableBytes, 0)
+
+        let apfs = try XCTUnwrap(VolumeCapacityInfo.resolve(
+            totalBytes: 1_000_000_000_000,
+            importantAvailable: 145_000_000_000,
+            basicAvailable: 15_000_000_000
+        ))
+        XCTAssertEqual(apfs.availableBytes, 145_000_000_000)
+        XCTAssertEqual(apfs.immediatelyAvailableBytes, 15_000_000_000)
+    }
+
     #if DEBUG
     @MainActor
     func testMaintenanceJunkHeaderAndCardShareOneHomeVolumeEstimate() throws {
