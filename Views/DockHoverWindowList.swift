@@ -1859,12 +1859,14 @@ final class DockHoverWindowListService {
         }
         guard globalMonitor != nil else { return }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            if let self {
-                let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
-                self.handle(type: event.type, point: point, panelEvent: self.panel != nil && event.window === self.panel)
-            }
+            self?.handleLocalMonitorEvent(event)
             return event
         }
+    }
+
+    private func handleLocalMonitorEvent(_ event: NSEvent) {
+        let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+        handle(type: event.type, point: point, panelEvent: panel != nil && event.window === panel)
     }
     private func removeMonitors() {
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor); self.globalMonitor = nil }
@@ -2271,6 +2273,12 @@ final class DockHoverWindowListService {
             handleFileDrag(point: point); return
         }
         if type != .mouseMoved {
+            if type == .leftMouseUp, !fileDragSession {
+                // The monitors run before the window receives mouse-up. Close
+                // controls perform their action on release, so keep the preview
+                // alive. Presses outside the panel already dismissed it on down.
+                return
+            }
             if choosing {
                 if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown { dismiss(); suppressUntilMotion = point }
                 return
@@ -2740,6 +2748,16 @@ final class DockHoverWindowListService {
     func thumbnailFixtureDrop(_ id: UUID, urls: [URL]) -> Bool { performFileDrop(id: id, urls: urls) }
     func thumbnailFixtureBeginFileDrag() { dismiss(); fileDragSession = true }
     var thumbnailFixturePanelVisible: Bool { panel?.isVisible == true }
+
+    func deliverMonitorFixtureEvent(_ event: NSEvent, global: Bool = false) {
+        precondition(!installEventMonitors)
+        enabled = true
+        if global {
+            handle(type: event.type, point: .zero)
+        } else {
+            handleLocalMonitorEvent(event)
+        }
+    }
 
     var spatialHoverPanelForTesting: NSPanel? { spatial == nil ? nil : panel }
     var cancellationFixtureToken: UInt64 { token }

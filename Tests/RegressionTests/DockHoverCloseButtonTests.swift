@@ -307,6 +307,91 @@ final class DockHoverCloseButtonTests: XCTestCase {
         wait(for: [finished], timeout: 5)
     }
 
+func testMonitoredMouseReleaseClosesExternalWindowsAndDismissesAfterLastCard() throws {
+        let screen = try screen()
+        let hoverService = service()
+        defer { hoverService.stop() }
+        var requested: [CGWindowID?] = []
+        var activations = 0
+        hoverService.closeExecutorForTesting = { _, id, completion in
+            requested.append(id)
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(.closed) } }
+        }
+        let panel = try XCTUnwrap(hoverService.renderCloseFixture(anchor: anchor(screen), screen: screen,
+            windowIDs: [9301, 9302], pid: getppid(), onChoose: { activations += 1 }))
+        let ids = hoverService.thumbnailFixtureRowIDs
+
+        for index in 0..<2 {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            let card = try XCTUnwrap(hoverService.thumbnailFixtureCards.first)
+            try hover(card, true)
+            let button = try closeButton(card)
+            try hover(button, true)
+            let root = try XCTUnwrap(panel.contentView)
+            let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: root.superview)
+            let hit = try XCTUnwrap(root.hitTest(point))
+            XCTAssertTrue(hit === button)
+            let down = try mouse(.leftMouseDown, in: button)
+            let up = try mouse(.leftMouseUp, in: button)
+            XCTAssertTrue(button.acceptsFirstMouse(for: down))
+
+            hoverService.deliverMonitorFixtureEvent(down)
+            panel.sendEvent(down)
+            XCTAssertTrue(hoverService.thumbnailFixturePanelVisible)
+            XCTAssertEqual(requested.count, index)
+
+            // The local monitor runs before AppKit delivers mouse-up to the button.
+            hoverService.deliverMonitorFixtureEvent(up)
+            XCTAssertTrue(hoverService.thumbnailFixturePanelVisible, "Mouse-up must not dismiss the preview before closing")
+            panel.sendEvent(up)
+            waitUntil { requested.count == index + 1 && hoverService.thumbnailFixtureRowIDs.count == 1 - index }
+            XCTAssertEqual(requested, Array([CGWindowID(9301), CGWindowID(9302)].prefix(index + 1)))
+            XCTAssertEqual(activations, 0)
+            if index == 0 {
+                XCTAssertEqual(hoverService.thumbnailFixtureRowIDs, [ids[1]])
+                XCTAssertTrue(hoverService.thumbnailFixturePanelVisible)
+            } else {
+                XCTAssertFalse(hoverService.thumbnailFixturePanelVisible)
+            }
+        }
+    }
+
+    func testMonitoredMouseReleasePreservesOutsideClickAndFileDragDismissal() throws {
+        let screen = try screen()
+        let hoverService = service()
+        defer { hoverService.stop() }
+        var requested = 0
+        hoverService.closeExecutorForTesting = { _, _, completion in
+            requested += 1
+            completion(.closed)
+        }
+        _ = try XCTUnwrap(hoverService.renderCloseFixture(anchor: anchor(screen), screen: screen,
+            windowIDs: [9401], pid: getppid()))
+        let card = try XCTUnwrap(hoverService.thumbnailFixtureCards.first)
+        try hover(card, true)
+        let button = try closeButton(card)
+        let down = try mouse(.leftMouseDown, in: button)
+        let cancelledUp = try mouse(.leftMouseUp, in: button, outside: true)
+        hoverService.deliverMonitorFixtureEvent(down)
+        button.mouseDown(with: down)
+        hoverService.deliverMonitorFixtureEvent(cancelledUp)
+        button.mouseUp(with: cancelledUp)
+        XCTAssertEqual(requested, 0)
+        XCTAssertTrue(hoverService.thumbnailFixturePanelVisible)
+
+        hoverService.deliverMonitorFixtureEvent(down, global: true)
+        XCTAssertFalse(hoverService.thumbnailFixturePanelVisible, "A click outside the preview still dismisses it")
+
+        _ = try XCTUnwrap(hoverService.renderThumbnailFixture(anchor: anchor(screen), screen: screen, count: 1,
+            permissionGranted: false, fileDrag: true))
+        let dragCard = try XCTUnwrap(hoverService.thumbnailFixtureCards.first)
+        hoverService.deliverMonitorFixtureEvent(try mouse(.leftMouseUp, in: dragCard))
+        XCTAssertTrue(hoverService.fileDragSessionActive, "File drops get time to finish")
+        waitUntil { !hoverService.fileDragSessionActive }
+        XCTAssertFalse(hoverService.fileDragSessionActive)
+        XCTAssertFalse(hoverService.thumbnailFixturePanelVisible)
+    }
+
     func testRenderCloseButtonVisualSnapshots() throws {
         guard let directory = ProcessInfo.processInfo.environment["FINDERX_DOCK_THUMB_OUTPUT"] else {
             throw XCTSkip("Visual snapshots are opt-in")

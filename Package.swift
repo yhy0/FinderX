@@ -19,6 +19,7 @@ let package = Package(
             path: ".",
             exclude: [
                 "build_app.sh",
+                "Finder X.app",
                 "DEVELOPMENT.md",
                 "README.md",
                 "README_CN.md",
