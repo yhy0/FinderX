@@ -1,6 +1,6 @@
 cask "finder-x" do
-  version "0.7.3"
-  sha256 "d4d5adf05f819132b975844fe7a0e603e0d560023d7b1c88711cdb43b7fe36c1"
+  version "0.7.4"
+  sha256 "33062b248e26f2351fdcbbda2cfc43ec3943148b75ee311cbf4d8adb54195ee0"
 
   url "https://finderx.fireline.fun/dl/brew/v#{version}/Finder-X-v#{version}-macOS-universal.dmg"
   name "Finder X"
