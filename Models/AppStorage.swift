@@ -7,6 +7,7 @@ enum AppStorageKeys {
     static let customSidebarBookmarks = "FinderX.CustomSidebarBookmarks"
     static let sidebarFavoriteOrder = "FinderX.SidebarFavoriteOrder"
     static let hiddenFinderFavorites = "FinderX.HiddenFinderFavorites"
+    static let hiddenSidebarLocations = "FinderX.HiddenSidebarLocations"
     static let collapsedSidebarSections = "FinderX.CollapsedSidebarSections"
 
     // Multi-pane Workspace & Tab Session
