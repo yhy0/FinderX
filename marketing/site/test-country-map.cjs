@@ -61,13 +61,79 @@ const server = http.createServer((req, res) => {
     assert.equal(await markers.count(), known.length)
     assert.equal(await list.count(), 9)
     assert.equal(await detail.innerText(), '9')
-    assert.deepEqual(await list.locator('.fx-country-code').allTextContents(), [...known, 'IS'])
-    assert.match(await list.nth(8).innerText(), /IS\s+(冰岛|Iceland)\s+4/)
+    async function assertFlag(img, code) {
+      assert.equal(await img.count(), 1, 'Missing SVG flag for ' + code)
+      assert.equal(await img.getAttribute('data-country'), code)
+      assert.equal(await img.getAttribute('aria-hidden'), 'true')
+      assert.equal(await img.getAttribute('alt'), '')
+      await img.evaluate(node => node.decode())
+      const rendered = await img.evaluate(node => {
+        const style = getComputedStyle(node)
+        const rect = node.getBoundingClientRect()
+        const label = node.nextElementSibling.getBoundingClientRect()
+        return {
+          src: node.currentSrc, loaded: node.complete && node.naturalWidth > 0,
+          // Use computed dimensions to avoid measuring entrance-animation transforms.
+          width: parseFloat(style.width), height: parseFloat(style.height), radius: style.borderRadius,
+          shadow: style.boxShadow,
+          alignment: Math.abs((rect.top + rect.bottom) / 2 - (label.top + label.bottom) / 2),
+        }
+      })
+      assert.ok(rendered.loaded, 'SVG flag did not load for ' + code)
+      const src = new URL(rendered.src)
+      assert.equal(src.origin, url, 'Flags must be self-hosted')
+      assert.match(src.pathname, new RegExp('/assets/' + code.toLowerCase() + '-[^/]+\\.svg$'))
+      const response = await page.request.get(src.href)
+      assert.equal(response.status(), 200)
+      assert.match(response.headers()['content-type'], /image\/svg\+xml/)
+      const source = fs.readFileSync(path.join(__dirname, 'node_modules/flag-icons/flags/4x3', code.toLowerCase() + '.svg'))
+      assert.deepEqual(await response.body(), source)
+      assert.equal(rendered.width, 20)
+      assert.equal(rendered.height, 15)
+      assert.equal(rendered.radius, '3px')
+      assert.notEqual(rendered.shadow, 'none')
+      assert.ok(rendered.alignment <= 1, 'Flag is not vertically aligned with its label for ' + code)
+    }
+
+    assert.deepEqual(await list.locator('img.fx-country-flag').evaluateAll(nodes => nodes.map(n => n.dataset.country)), [...known, 'IS'])
+    assert.equal(await list.locator('.fx-country-code').count(), 0)
+    for (let i = 0; i < known.length; i++) await assertFlag(list.nth(i).locator('img.fx-country-flag'), known[i])
+    await assertFlag(list.nth(8).locator('img.fx-country-flag'), 'IS')
+    assert.match(await list.nth(8).innerText(), /(冰岛|Iceland)\s+4/)
     assert.doesNotMatch(await map.innerText(), /[\u{1F1E6}-\u{1F1FF}]|\uD83C\uDFF3/u)
     for (let i = 0; i < known.length; i++) {
       await markers.nth(i).focus()
-      assert.equal(await map.locator('.fx-map-tip .fx-country-code').innerText(), known[i])
+      await assertFlag(map.locator('.fx-map-tip img.fx-country-flag'), known[i])
     }
+
+    await page.locator('.header-lang-btn').first().click()
+    const englishRegions = { HK: 'China Hong Kong', TW: 'China Taiwan', MO: 'China Macao' }
+    for (const [code, name] of Object.entries(englishRegions)) {
+      const i = known.indexOf(code)
+      await list.nth(i).locator('.fx-country-label').filter({ hasText: name }).waitFor()
+      assert.equal(await list.nth(i).locator('.fx-country-label').innerText(), name)
+      assert.equal(await list.nth(i).locator('.fx-country-name').getAttribute('title'), name)
+      assert.equal(await markers.nth(i).getAttribute('aria-label'), name + ' ' + (20 - i))
+      await markers.nth(i).focus()
+      await assertFlag(map.locator('.fx-map-tip img.fx-country-flag'), code)
+      assert.equal(await map.locator('.fx-map-tip strong > span').innerText(), name)
+    }
+
+    for (const width of [390, 768, 861, 1024, 1180, 1366]) {
+      await page.setViewportSize({ width, height: 900 })
+      const clipped = await list.locator('.fx-country-label').evaluateAll(nodes => nodes
+        .filter(n => n.scrollWidth > n.clientWidth + 1 || getComputedStyle(n).textOverflow === 'ellipsis')
+        .map(n => n.textContent))
+      assert.deepEqual(clipped, [], 'Country names clipped at width ' + width)
+      await assertFlag(list.first().locator('img.fx-country-flag'), 'CN')
+    }
+    await page.setViewportSize({ width: 1366, height: 900 })
+    const darkShadow = await list.first().locator('img.fx-country-flag').evaluate(n => getComputedStyle(n).boxShadow)
+    await page.locator('button[aria-label="切换官网深浅外观"], button[aria-label="Toggle page appearance"]').first().click()
+    const lightShadow = await list.first().locator('img.fx-country-flag').evaluate(n => getComputedStyle(n).boxShadow)
+    assert.notEqual(lightShadow, darkShadow)
+    assert.notEqual(lightShadow, 'none')
+    await page.locator('.header-lang-btn').first().click()
     await markers.last().blur()
     // Country point must match the static CN centroid, not request coordinates.
     const { NATURAL_EARTH: m } = await import('./src/naturalEarthDots.js')
@@ -88,12 +154,29 @@ const server = http.createServer((req, res) => {
     await page.reload()
     await list.first().waitFor()
     assert.equal(await markers.count(), 0)
-    assert.equal(await list.first().locator('.fx-country-code').innerText(), 'IS')
-    assert.match(await list.first().innerText(), /IS\s+(冰岛|Iceland)\s+4/)
+    await assertFlag(list.first().locator('img.fx-country-flag'), 'IS')
+    assert.match(await list.first().innerText(), /(冰岛|Iceland)\s+4/)
     assert.equal(await detail.innerText(), '1')
     assert.match(await map.locator('.fx-map-empty').innerText(), /暂无预设|No preset/)
+    // Unknown codes and failed image loads keep a clean local fallback badge.
+    rows = [
+      { country: 'ZZ', views: 3 },
+      { country: 'XX', views: 2 },
+      { country: '', views: 1 },
+      { country: 'CN', views: 1 },
+    ]
+    await page.route('**/assets/cn-*.svg', route => route.abort())
+    await page.reload()
+    await list.nth(3).waitFor()
+    await list.nth(3).locator('.fx-country-code').waitFor()
+    assert.deepEqual(await list.locator('.fx-country-code').allTextContents(), ['ZZ', 'XX', '—', 'CN'])
+    await markers.first().focus()
+    await map.locator('.fx-map-tip .fx-country-code').waitFor()
+    assert.equal(await map.locator('.fx-map-tip .fx-country-code').innerText(), 'CN')
+    assert.equal(await map.locator('img.fx-country-flag').count(), 0)
+
     assert.equal(errors.length, 0, errors.join('\n'))
-    console.log('PASS country map: fixed centres, ignores legacy coordinates, unknown country count/list-only, no browser errors')
+    console.log('PASS country map: SVG flags, English region names, fallbacks, fixed centres, ignores legacy coordinates, unknown country count/list-only, no browser errors')
   } catch (error) {
     console.error(error)
     process.exitCode = 1

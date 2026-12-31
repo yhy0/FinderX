@@ -36,3 +36,5 @@ WHERE lat IS NOT NULL OR lon IS NOT NULL;
 ## 视觉实现
 
 原生 Finder X 的真实 AppKit 截图与源码作为界面基准（不是复刻其他产品的 UI）。工具栏、路径栏、Dock、浮层及确认框复用 [Liquid Glass UI](https://liquidglass.onemorethink.dev/docs) 的 WebGL2 组件与 MIT 源码；没有 WebGL2 时使用组件的透明材质回退。浏览器演示不是 macOS 原生 NSGlassEffectView。上游许可见 `public/licenses/liquid-glass-ui.txt`。
+
+访问地图和国家列表中的旗帜使用本地打包的 [flag-icons](https://github.com/lipis/flag-icons)（MIT），许可见 public/licenses/flag-icons.txt。

@@ -47,9 +47,9 @@ const COUNTRY_META = {
   CN: { zh: '中国', en: 'China', lat: 35.0, lon: 104.2 },
   US: { zh: '美国', en: 'United States', lat: 39.8, lon: -98.6 },
   JP: { zh: '日本', en: 'Japan', lat: 36.2, lon: 138.3 },
-  HK: { zh: '中国香港', en: 'Hong Kong', lat: 22.3, lon: 114.2 },
-  TW: { zh: '中国台湾', en: 'Taiwan', lat: 23.7, lon: 121.0 },
-  MO: { zh: '中国澳门', en: 'Macao', lat: 22.2, lon: 113.5 },
+  HK: { zh: '中国香港', en: 'China Hong Kong', lat: 22.3, lon: 114.2 },
+  TW: { zh: '中国台湾', en: 'China Taiwan', lat: 23.7, lon: 121.0 },
+  MO: { zh: '中国澳门', en: 'China Macao', lat: 22.2, lon: 113.5 },
   SG: { zh: '新加坡', en: 'Singapore', lat: 1.35, lon: 103.8 },
   GB: { zh: '英国', en: 'United Kingdom', lat: 55.4, lon: -3.4 },
   DE: { zh: '德国', en: 'Germany', lat: 51.2, lon: 10.4 },
@@ -116,9 +116,39 @@ const WORLD_MAP_DOTS = (() => {
   return dots
 })()
 
-function CountryCode({ code }) {
+// Self-hosted 4:3 SVGs from flag-icons (MIT). The browser downloads only
+// the flags that are actually displayed.
+const COUNTRY_FLAGS = Object.fromEntries(
+  Object.entries(import.meta.glob('../node_modules/flag-icons/flags/4x3/??.svg', {
+    eager: true,
+    query: '?url&no-inline',
+    import: 'default',
+  }))
+    .map(([path, url]) => [path.slice(-6, -4).toUpperCase(), url])
+    .filter(([code]) => /^[A-Z]{2}$/.test(code) && code !== 'XX'),
+)
+
+function CountryFlag({ code }) {
   const upper = String(code || '').trim().toUpperCase()
   const normalized = /^[A-Z]{2}$/.test(upper) ? upper : '—'
+  const [failedSrc, setFailedSrc] = useState(null)
+  const src = Object.prototype.hasOwnProperty.call(COUNTRY_FLAGS, normalized) ? COUNTRY_FLAGS[normalized] : null
+  if (src && failedSrc !== src) {
+    return (
+      <img
+        className="fx-country-flag"
+        src={src}
+        alt=""
+        aria-hidden="true"
+        data-country={normalized}
+        width={20}
+        height={15}
+        decoding="async"
+        draggable={false}
+        onError={() => setFailedSrc(src)}
+      />
+    )
+  }
   return <span className="fx-country-code" aria-hidden="true">{normalized}</span>
 }
 
@@ -405,7 +435,7 @@ function WorldMap({ countries, countryCount, language, t, loading }) {
           </svg>
           {active && (
             <div className="fx-map-tip">
-              <strong><CountryCode code={active.code} /> <span>{countryLabel(active.code, language)}</span></strong>
+              <strong><CountryFlag code={active.code} /> <span>{countryLabel(active.code, language)}</span></strong>
               <span>{formatNumber(active.views)} {t('次访问', 'visits')}</span>
             </div>
           )}
@@ -424,7 +454,7 @@ function WorldMap({ countries, countryCount, language, t, loading }) {
               {totals.map(({ code, views }) => {
                 return (
                   <li key={code} onMouseEnter={() => setHover(code)} onMouseLeave={() => setHover(null)}>
-                    <span className="fx-country-name" title={countryLabel(code, language)}><CountryCode code={code} /> <span className="fx-country-label">{countryLabel(code, language)}</span></span>
+                    <span className="fx-country-name" title={countryLabel(code, language)}><CountryFlag code={code} /> <span className="fx-country-label">{countryLabel(code, language)}</span></span>
                     <span className="fx-country-bar" aria-hidden="true"><i style={{ width: Math.max(8, (views / topMax) * 100) + '%' }} /></span>
                     <b>{formatNumber(views)}</b>
                   </li>
