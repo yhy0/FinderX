@@ -71,16 +71,17 @@ enum WindowChromeHelper {
         }
 
         sidebarVC.onAirDropFiles = { [weak sidebarVC] urls in
-            guard let selection = AirDropSelection(urls) else { return }
+            // Route through the URL entry point so missing/broken files surface
+            // the coordinator's feedback instead of failing silently.
             let window = sidebarVC?.view.window ?? targetPane()?.view.window
-            AirDropCoordinator.shared.send(selection, from: window)
+            AirDropCoordinator.shared.send(urls, from: window)
         }
 
         sidebarVC.onOpenAirDrop = { [weak sidebarVC] in
             let selectedURLs = targetPane()?.selectedFileItems().map(\.url) ?? []
-            if !selectedURLs.isEmpty, let selection = AirDropSelection(selectedURLs) {
+            if !selectedURLs.isEmpty {
                 let window = sidebarVC?.view.window ?? targetPane()?.view.window
-                AirDropCoordinator.shared.send(selection, from: window)
+                AirDropCoordinator.shared.send(selectedURLs, from: window)
             } else {
                 openSystemAirDropWindow()
             }

@@ -374,7 +374,7 @@ private final class ThumbnailCell: NSCollectionViewItem {
     func display(_ item: FileItem) {
         cancel?()
         name.stringValue = item.name
-        if let statusTip = item.cloudSyncStatus.tooltipText {
+        if item.cloudSyncStatus.showsBadge, let statusTip = item.cloudSyncStatus.tooltipText {
             view.toolTip = "\(item.url.path) · \(statusTip)"
             cloudBadge.image = item.cloudSyncStatus.badgeImage(pointSize: 18, isDark: view.isDarkAppearance)
             cloudBadge.toolTip = statusTip

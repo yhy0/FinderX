@@ -376,6 +376,10 @@ final class FilePaneViewController: NSViewController,
     private var isLoadingDirectory = false
     private var isCurrentDirectoryRemote = false
     private var isCurrentDirectoryCloud = false
+    /// Set when navigation clears the list before the new directory's rows exist; the
+    /// scroll-to-top is repeated after layout so a synchronous cached snapshot cannot
+    /// leave the previous directory's scroll offset behind.
+    private var pendingNavigationScrollToTop = false
     private var cloudEnrichmentGeneration: UInt64 = 0
     private let directoryUsage: DirectoryUsageStore
     private var pendingUsageVisit: URL?
@@ -463,6 +467,7 @@ final class FilePaneViewController: NSViewController,
     private let hiddenToggleButton = NSButton()
     private let statusLabel = NSTextField(labelWithString: "")
     private let chooseFolderButton = NSButton()
+    private let openTrashInFinderButton = NSButton()
 
     // Floating multi-select Liquid Glass action island
     private let selectionActionPill = GlassSurfaceView(role: .floatingPill, cornerRadius: 16, enablesRimGlint: true, allowsNonKeyGlint: true)
@@ -645,6 +650,13 @@ final class FilePaneViewController: NSViewController,
         chooseFolderButton.target = self
         chooseFolderButton.action = #selector(chooseDirectory)
         chooseFolderButton.isHidden = true
+        openTrashInFinderButton.title = L("在访达中打开废纸篓", "Open Trash in Finder")
+        openTrashInFinderButton.bezelStyle = .rounded
+        openTrashInFinderButton.controlSize = .mini
+        openTrashInFinderButton.target = self
+        openTrashInFinderButton.action = #selector(openTrashInFinderClicked)
+        openTrashInFinderButton.toolTip = L("在访达中打开废纸篓，可查看外置磁盘等其他位置的废纸篓项目", "Open the Trash in Finder to also see items from external disks and other locations")
+        openTrashInFinderButton.isHidden = true
         spaceButton.title = L("空间", "Space")
         spaceButton.bezelStyle = .inline
         spaceButton.controlSize = .small
@@ -655,7 +667,7 @@ final class FilePaneViewController: NSViewController,
         spaceButton.target = self
         spaceButton.action = #selector(toggleSpaceView)
         spaceButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let statusContent = NSStackView(views: [statusLabel, chooseFolderButton, spaceButton])
+        let statusContent = NSStackView(views: [statusLabel, chooseFolderButton, openTrashInFinderButton, spaceButton])
         statusContent.alignment = .centerY
         statusContent.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1771,6 +1783,7 @@ final class FilePaneViewController: NSViewController,
     private func loadDirectory(_ url: URL, pushHistory: Bool, selecting selection: [URL] = [],
                                motion explicitDirection: PaneFluidMotion.Direction? = nil, recordUsage: Bool = false) {
         let target = url.standardizedFileURL
+        let isDirectoryChange = target != currentDirectory || paneMode != .directory(target)
         paneFluidMotion.cancel()
         let previous = (target != currentDirectory || paneMode != .directory(target)) ? captureBrowsingMotion() : nil
         let oldParts = currentDirectory.pathComponents
@@ -1809,9 +1822,14 @@ final class FilePaneViewController: NSViewController,
         }
         directoryError = nil
         let hasCached = DirectoryContents.shared.cachedItems(for: target) != nil
-        if !hasCached {
+        if !hasCached || isDirectoryChange {
+            // Entering another directory (even a cached one) is a real navigation:
+            // drop the previous directory's rows, selection and scroll position so the
+            // cached snapshot is applied as a fresh load (scroll to top), never as an
+            // in-place refresh that could leave stale UI (e.g. two empty folders).
             isLoadingDirectory = true
             allItems = []
+            pendingNavigationScrollToTop = selection.isEmpty
             applyFilterAndSort(preserveSelection: false, resetScrollToTop: true)
         } else {
             isLoadingDirectory = false
@@ -1922,6 +1940,7 @@ final class FilePaneViewController: NSViewController,
         directoryError = nil
         isLoadingDirectory = false
         chooseFolderButton.isHidden = true
+        openTrashInFinderButton.isHidden = true
         statusToastTimer?.invalidate()
         statusToastTimer = nil
     }
@@ -1978,6 +1997,7 @@ final class FilePaneViewController: NSViewController,
             allItems = []
         }
         chooseFolderButton.isHidden = directoryError == nil
+        updateTrashFallbackControls()
         let selection = pendingSelection
         let expansion = pendingExpansion
         pendingSelection = nil
@@ -1994,6 +2014,17 @@ final class FilePaneViewController: NSViewController,
             restoreScrollOrigin(state.listOrigin, in: scrollView)
             if let thumbnail = thumbnails, let origin = state.gridOrigin {
                 restoreScrollOrigin(origin, in: thumbnail)
+            }
+        }
+        if pendingNavigationScrollToTop {
+            pendingNavigationScrollToTop = false
+            if selection == nil, !hasSuspendedScroll, directoryError == nil {
+                view.layoutSubtreeIfNeeded()
+                scrollListToTop()
+                if browsingMode == .thumbnails, let thumbnail = thumbnails {
+                    let clip = thumbnail.contentView
+                    restoreScrollOrigin(NSPoint(x: -clip.contentInsets.left, y: -clip.contentInsets.top), in: thumbnail)
+                }
             }
         }
         if let pending = pendingDirectoryMotion, pending.url == currentDirectory {
@@ -2117,6 +2148,32 @@ final class FilePaneViewController: NSViewController,
         if flashed { FinderHaptics.alignment() }
     }
 
+    /// True when the pane is browsing the user's Trash (~/.Trash).
+    static func isTrashDirectory(_ url: URL) -> Bool {
+        let trash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        return path == trash || path.hasPrefix(trash + "/")
+    }
+
+    private var isBrowsingTrash: Bool {
+        guard case .directory(let url) = paneMode else { return false }
+        return Self.isTrashDirectory(url)
+    }
+
+    /// The Trash pane always offers a Finder fallback (external-volume Trash lives outside
+    /// ~/.Trash), and an unreadable Trash never dead-ends on "Choose Folder…".
+    private func updateTrashFallbackControls() {
+        let inTrash = isBrowsingTrash
+        openTrashInFinderButton.isHidden = !inTrash
+        if inTrash, directoryError != nil {
+            chooseFolderButton.isHidden = true
+        }
+    }
+
+    @objc private func openTrashInFinderClicked() {
+        FileActions.openFinderTrash()
+    }
+
     @objc private func chooseDirectory() {
         guard let window = view.window, window.attachedSheet == nil else { return }
         let picker = NSOpenPanel()
@@ -2146,8 +2203,10 @@ final class FilePaneViewController: NSViewController,
                                         "Can’t read this folder · \(directoryError.localizedDescription)")
             statusLabel.toolTip = directoryError.localizedDescription
             statusLabel.textColor = .systemRed
+            updateTrashFallbackControls()
             return
         }
+        updateTrashFallbackControls()
         statusLabel.toolTip = nil
         if case .directory = paneMode { spaceButton.isHidden = false }
         else { spaceButton.isHidden = true }
@@ -3453,7 +3512,8 @@ final class FilePaneViewController: NSViewController,
                         changed = true
                     }
                 }
-                if changed, self.browsingMode == .list, self.outlineView.row(forItem: parentNode) >= 0 {
+                if changed, self.browsingMode == .list, self.outlineView.row(forItem: parentNode) >= 0,
+                   self.renameEditor == nil, self.outlineView.currentEditor() == nil {
                     let nameCol = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.name.rawValue))
                     if nameCol >= 0 {
                         var rowsToReload = IndexSet()
@@ -3476,15 +3536,19 @@ final class FilePaneViewController: NSViewController,
                     updatedAll = true
                 }
             }
+            // Root-array indices are not row indices once folders are expanded, so
+            // resolve the real outline row for each node.
             var changedRows = IndexSet()
-            for (rowIdx, node) in self.rootNodes.enumerated() {
+            for node in self.rootNodes {
                 if let status = statuses[node.item.url], node.item.cloudSyncStatus != status {
                     node.item.cloudSyncStatus = status
-                    changedRows.insert(rowIdx)
+                    let row = self.outlineView.row(forItem: node)
+                    if row >= 0 { changedRows.insert(row) }
                 }
             }
             guard updatedAll || !changedRows.isEmpty else { return }
-            if self.browsingMode == .list, !changedRows.isEmpty {
+            if self.browsingMode == .list, !changedRows.isEmpty,
+               self.renameEditor == nil, self.outlineView.currentEditor() == nil {
                 let nameCol = self.outlineView.column(withIdentifier: NSUserInterfaceItemIdentifier(FileSortColumn.name.rawValue))
                 if nameCol >= 0 {
                     self.outlineView.reloadData(forRowIndexes: changedRows, columnIndexes: IndexSet(integer: nameCol))
@@ -3799,7 +3863,7 @@ final class FilePaneViewController: NSViewController,
             }
             if let badgeView = cell.subviews.first(where: { $0.identifier?.rawValue == "CloudSyncBadge" }) as? NSImageView {
                 let status = fileItem.cloudSyncStatus
-                if status == .none {
+                if !status.showsBadge {
                     badgeView.isHidden = true
                     badgeView.image = nil
                 } else {
@@ -3810,7 +3874,7 @@ final class FilePaneViewController: NSViewController,
             }
             cell.textField?.font = AppSettings.shared.listFont()
             cell.textField?.stringValue = fileItem.name
-            if let statusTip = fileItem.cloudSyncStatus.tooltipText {
+            if fileItem.cloudSyncStatus.showsBadge, let statusTip = fileItem.cloudSyncStatus.tooltipText {
                 cell.textField?.toolTip = "\(fileItem.name) · \(statusTip)"
             } else {
                 cell.textField?.toolTip = fileItem.name

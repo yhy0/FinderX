@@ -359,19 +359,15 @@ final class BreadcrumbBarView: NSView, NSTextFieldDelegate {
             button.cell?.lineBreakMode = .byTruncatingMiddle
 
             if idx == 0 || isLast {
+                // Path-specific icons keep 桌面 / 下载 / 文稿 / 个人 and volume glyphs.
+                // Loaded asynchronously so SMB/cloud paths never block the main thread.
                 let path = item.url.path
-                let isSpecialRoot = path == "/"
-                    || path == FileManager.default.homeDirectoryForCurrentUser.path
-                    || item.url.deletingLastPathComponent().path == "/Volumes"
-                    || NetworkServerService.isRemoteMountRoot(item.url)
-                if isSpecialRoot {
-                    let icon = FileIconCache.shared.asyncIcon(forPath: path, pointSize: 14) { [weak button] in
-                        button?.image = FileIconCache.shared.cachedIcon(forKey: path, pointSize: 14)
+                let icon = FileIconCache.shared.asyncIcon(forPath: path, pointSize: 14) { [weak button] in
+                    if let loaded = FileIconCache.shared.cachedIcon(forKey: path, pointSize: 14) {
+                        button?.image = loaded
                     }
-                    button.image = icon
-                } else {
-                    button.image = FileIconCache.shared.icon(for: .folder, pointSize: 14)
                 }
+                button.image = icon
                 button.imagePosition = .imageLeading
             }
             appendComponent(button)

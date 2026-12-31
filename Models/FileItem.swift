@@ -26,6 +26,15 @@ enum CloudSyncStatus: Equatable, Hashable {
     case excluded
     case error
 
+    /// Only meaningful non-local / in-flight / problem states get a badge. Items that are
+    /// already downloaded and synced stay clean, matching Finder's uncluttered look.
+    var showsBadge: Bool {
+        switch self {
+        case .cloudOnly, .syncing, .excluded, .error: return true
+        case .none, .synced: return false
+        }
+    }
+
     var tooltipText: String? {
         switch self {
         case .none: return nil
@@ -41,7 +50,7 @@ enum CloudSyncStatus: Equatable, Hashable {
     private static let badgeCacheLock = NSLock()
 
     func badgeImage(pointSize: CGFloat, isDark: Bool) -> NSImage? {
-        guard self != .none else { return nil }
+        guard showsBadge else { return nil }
         let key = "\(self)-\(Int(pointSize.rounded()))-\(isDark ? "d" : "l")"
         Self.badgeCacheLock.lock()
         if let cached = Self.badgeCache[key] {
@@ -53,20 +62,17 @@ enum CloudSyncStatus: Equatable, Hashable {
         let symbolName: String
         let tint: NSColor
         switch self {
-        case .none:
+        case .none, .synced:
             return nil
-        case .synced:
-            symbolName = "checkmark.circle.fill"
-            tint = .systemGreen
         case .cloudOnly:
-            symbolName = "icloud.and.arrow.down.fill"
-            tint = .systemBlue
+            symbolName = "icloud.and.arrow.down"
+            tint = .secondaryLabelColor
         case .syncing:
-            symbolName = "arrow.triangle.2.circlepath.circle.fill"
+            symbolName = "arrow.triangle.2.circlepath"
             tint = .controlAccentColor
         case .excluded:
             symbolName = "icloud.slash"
-            tint = .secondaryLabelColor
+            tint = .tertiaryLabelColor
         case .error:
             symbolName = "exclamationmark.circle.fill"
             tint = .systemOrange
@@ -74,15 +80,16 @@ enum CloudSyncStatus: Equatable, Hashable {
 
         let size = NSSize(width: pointSize, height: pointSize)
         let image = NSImage(size: size, flipped: false) { rect in
+            // Soft translucent backing keeps the glyph legible over thumbnails without a loud disc.
             let backingColor: NSColor = isDark
-                ? NSColor(white: 0.14, alpha: 0.96)
-                : NSColor(white: 1.0, alpha: 0.96)
+                ? NSColor(white: 0.12, alpha: 0.62)
+                : NSColor(white: 1.0, alpha: 0.66)
             let bgPath = NSBezierPath(ovalIn: rect.insetBy(dx: 0.4, dy: 0.4))
             backingColor.setFill()
             bgPath.fill()
 
-            let symSize = max(7, pointSize * 0.88)
-            let cfg = NSImage.SymbolConfiguration(pointSize: symSize, weight: .semibold)
+            let symSize = max(7, pointSize * 0.8)
+            let cfg = NSImage.SymbolConfiguration(pointSize: symSize, weight: .medium)
                 .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
             if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: self.tooltipText)?.withSymbolConfiguration(cfg) {
                 let drawRect = NSRect(
@@ -211,7 +218,8 @@ struct FileItem: Equatable, Hashable {
         .ubiquitousItemIsUploadedKey,
         .ubiquitousItemDownloadingErrorKey,
         .ubiquitousItemUploadingErrorKey,
-        .ubiquitousItemIsExcludedFromSyncKey
+        .ubiquitousItemIsExcludedFromSyncKey,
+        .ubiquitousItemHasUnresolvedConflictsKey
     ]
 
     static func resolveCloudSyncStatus(
@@ -296,7 +304,9 @@ struct FileItem: Equatable, Hashable {
     @inline(never)
     private static func computeInitialCloudStatus(values: URLResourceValues?, isNavFolder: Bool) -> CloudSyncStatus {
         guard let values else { return .none }
-        let hasCloudError = (values.ubiquitousItemDownloadingError != nil) || (values.ubiquitousItemUploadingError != nil)
+        let hasCloudError = (values.ubiquitousItemDownloadingError != nil)
+            || (values.ubiquitousItemUploadingError != nil)
+            || (values.ubiquitousItemHasUnresolvedConflicts ?? false)
         return resolveCloudSyncStatus(
             isUbiquitous: values.isUbiquitousItem ?? false,
             isExcluded: values.ubiquitousItemIsExcludedFromSync ?? false,

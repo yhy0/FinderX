@@ -54,6 +54,10 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private static let hiddenFavoritesKey = AppStorageKeys.hiddenFinderFavorites
     private static let hiddenLocationsKey = AppStorageKeys.hiddenSidebarLocations
     static let hiddenAirDropKey = "builtin:airDrop"
+    static var airDropTooltip: String {
+        L("隔空投送：点击直接发送当前选中的文件（未选中时打开隔空投送窗口）；也可把文件拖到这里发送",
+          "AirDrop: click to send the currently selected files (opens the AirDrop window when nothing is selected); you can also drop files here to send them")
+    }
     static let hiddenTrashKey = "builtin:trash"
     private static let collapsedSectionsKey = AppStorageKeys.collapsedSidebarSections
     private static let favoriteRowPasteboardType = NSPasteboard.PasteboardType("com.local.FinderX.sidebarFavoriteRow")
@@ -1223,6 +1227,10 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             cell.textField?.stringValue = L("隔空投送", "AirDrop")
             cell.imageView?.image = NSImage(systemSymbolName: "airplay.audio", accessibilityDescription: "AirDrop")
             cell.imageView?.contentTintColor = .controlAccentColor
+            let airDropTip = Self.airDropTooltip
+            cell.toolTip = airDropTip
+            cell.textField?.toolTip = airDropTip
+            cell.imageView?.toolTip = airDropTip
             return cell
 
         case .trash:

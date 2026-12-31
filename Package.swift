@@ -51,7 +51,6 @@ let package = Package(
                 .linkedFramework("CoreBluetooth"),
                 .linkedFramework("CoreServices"),
                 .linkedFramework("EventKit"),
-                .linkedFramework("FileProvider"),
                 .linkedFramework("FinderSync"),
                 .linkedFramework("IOBluetooth"),
                 .linkedFramework("IOKit"),

@@ -1,67 +1,27 @@
-import Darwin
 import Foundation
 
-/// Resolves cloud sync statuses off the main thread so directory clicks on CloudStorage /
-/// iCloud Drive never block on FileProvider RPCs.
+/// Resolves cloud sync statuses off the main thread using only public
+/// `URLResourceValues` ubiquitous-item keys (no private FileProvider classes),
+/// for every item in the directory, including folders.
 enum CloudSyncStatusResolver {
-    private static let loadOnce: Void = {
-        _ = dlopen("/System/Library/Frameworks/FileProvider.framework/FileProvider", RTLD_LAZY)
-    }()
     private static let queue = DispatchQueue(label: "FinderX.cloud.status", qos: .utility, attributes: .concurrent)
 
     static func resolveAsync(
         items: [FileItem],
-        maxItems: Int = 80,
-        timeout: TimeInterval = 1.2,
         completion: @escaping @MainActor ([URL: CloudSyncStatus]) -> Void
     ) {
-        let targets = Array(items.prefix(maxItems))
-        guard !targets.isEmpty else { return }
+        guard !items.isEmpty else { return }
+        let targets = items
 
         queue.async {
-            let lock = NSLock()
             var results: [URL: CloudSyncStatus] = [:]
-            var folderURLs: [URL] = []
-
             for item in targets {
-                if item.isNavigableFolder {
-                    folderURLs.append(item.url)
-                    continue
-                }
-                if let values = try? item.url.resourceValues(forKeys: FileItem.cloudResourceKeys) {
-                    let hasError = (values.ubiquitousItemDownloadingError != nil) || (values.ubiquitousItemUploadingError != nil)
-                    let status = FileItem.resolveCloudSyncStatus(
-                        isUbiquitous: values.isUbiquitousItem ?? false,
-                        isExcluded: values.ubiquitousItemIsExcludedFromSync ?? false,
-                        downloadingStatus: values.ubiquitousItemDownloadingStatus,
-                        isDownloading: values.ubiquitousItemIsDownloading ?? false,
-                        isUploading: values.ubiquitousItemIsUploading ?? false,
-                        isUploaded: values.ubiquitousItemIsUploaded,
-                        hasError: hasError,
-                        isDirectory: false,
-                        isRecursivelyDownloaded: nil
-                    )
-                    CloudSyncStatusCache.shared.store(status, for: item.url)
-                    lock.lock()
-                    results[item.url] = status
-                    lock.unlock()
-                }
+                guard let status = status(for: item.url, isDirectory: item.isNavigableFolder) else { continue }
+                CloudSyncStatusCache.shared.store(status, for: item.url)
+                results[item.url] = status
             }
-
-            if !folderURLs.isEmpty {
-                let folderStatuses = resolveFolderStatuses(for: folderURLs, timeout: timeout)
-                lock.lock()
-                for (url, status) in folderStatuses {
-                    CloudSyncStatusCache.shared.store(status, for: url)
-                    results[url] = status
-                }
-                lock.unlock()
-            }
-
-            lock.lock()
+            guard !results.isEmpty else { return }
             let snapshot = results
-            lock.unlock()
-            guard !snapshot.isEmpty else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     completion(snapshot)
@@ -70,74 +30,36 @@ enum CloudSyncStatusResolver {
         }
     }
 
-    static func resolveFolderStatuses(for urls: [URL], timeout: TimeInterval = 1.2) -> [URL: CloudSyncStatus] {
-        guard !urls.isEmpty else { return [:] }
-        _ = loadOnce
-        guard let cls = NSClassFromString("FPItemManager") as? NSObject.Type else { return [:] }
-        let defaultSel = NSSelectorFromString("defaultManager")
-        let fetchSel = NSSelectorFromString("fetchItemForURL:completionHandler:")
-        guard let mgr = cls.perform(defaultSel)?.takeUnretainedValue() as AnyObject?,
-              mgr.responds(to: fetchSel) else {
-            return [:]
-        }
-
-        typealias FetchIMP = @convention(c) (AnyObject, Selector, NSURL, @escaping (NSObject?, NSError?) -> Void) -> Void
-        let imp = unsafeBitCast(mgr.method(for: fetchSel), to: FetchIMP.self)
-
-        let lock = NSLock()
-        var results: [URL: CloudSyncStatus] = [:]
-        let group = DispatchGroup()
-
-        func boolValue(_ item: NSObject, key: String) -> Bool? {
-            guard item.responds(to: NSSelectorFromString(key)) else { return nil }
-            return item.value(forKey: key) as? Bool
-        }
-
-        for url in urls {
-            group.enter()
-            imp(mgr, fetchSel, url as NSURL) { item, _ in
-                defer { group.leave() }
-                guard let item else { return }
-                let excluded = boolValue(item, key: "isExcludedFromSync") ?? false
-                let downloading = boolValue(item, key: "isDownloading") ?? false
-                let uploading = boolValue(item, key: "isUploading") ?? false
-                let uploaded = boolValue(item, key: "isUploaded")
-                let recDownloaded = boolValue(item, key: "isRecursivelyDownloaded")
-                let status = FileItem.resolveCloudSyncStatus(
-                    isUbiquitous: true,
-                    isExcluded: excluded,
-                    downloadingStatus: .current,
-                    isDownloading: downloading,
-                    isUploading: uploading,
-                    isUploaded: uploaded,
-                    hasError: false,
-                    isDirectory: true,
-                    isRecursivelyDownloaded: recDownloaded
-                )
-                lock.lock()
-                results[url] = status
-                lock.unlock()
-            }
-        }
-
-        _ = group.wait(timeout: .now() + timeout)
-        lock.lock()
-        let snapshot = results
-        lock.unlock()
-        return snapshot
+    /// Public-API cloud status for one URL. Returns nil when the resource values cannot be read.
+    static func status(for url: URL, isDirectory: Bool) -> CloudSyncStatus? {
+        guard let values = try? url.resourceValues(forKeys: FileItem.cloudResourceKeys) else { return nil }
+        let hasError = (values.ubiquitousItemDownloadingError != nil)
+            || (values.ubiquitousItemUploadingError != nil)
+            || (values.ubiquitousItemHasUnresolvedConflicts ?? false)
+        return FileItem.resolveCloudSyncStatus(
+            isUbiquitous: values.isUbiquitousItem ?? false,
+            isExcluded: values.ubiquitousItemIsExcludedFromSync ?? false,
+            downloadingStatus: values.ubiquitousItemDownloadingStatus,
+            isDownloading: values.ubiquitousItemIsDownloading ?? false,
+            isUploading: values.ubiquitousItemIsUploading ?? false,
+            isUploaded: values.ubiquitousItemIsUploaded,
+            hasError: hasError,
+            isDirectory: isDirectory,
+            isRecursivelyDownloaded: nil
+        )
     }
 }
 
 enum DirectoryReader {
     static func items(at directory: URL) throws -> [FileItem] {
-        let isRemote = NetworkServerService.isRemoteVolume(directory)
         let isCloud = NetworkServerService.isCloudManagedPath(directory)
         let urls = try FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: Array(FileItem.resourceKeys)
         )
         return urls.compactMap { url in
             let cachedCloud: CloudSyncStatus? = isCloud ? CloudSyncStatusCache.shared.cachedStatus(for: url) : CloudSyncStatus.none
-            return FileItem(url: url, skipExtendedAttributes: isRemote, initialCloudStatus: cachedCloud)
+            // Finder tags are read on remote volumes too; skipping xattrs hid SMB tags.
+            return FileItem(url: url, skipExtendedAttributes: false, initialCloudStatus: cachedCloud)
         }
     }
 }
@@ -156,6 +78,7 @@ final class DirectoryContents {
         var snapshot: Snapshot?
         var pending: DispatchWorkItem?
         var settleWork: DispatchWorkItem?
+        var remotePoll: DispatchWorkItem?
         var revision = 0
         var reading = false
 
@@ -200,12 +123,6 @@ final class DirectoryContents {
         recentSnapshots[key] = CachedSnapshot(items: items, storedAt: now, lastAccessedAt: now)
     }
 
-    private func revalidateThreshold(for url: URL) -> TimeInterval {
-        if NetworkServerService.isRemoteVolume(url) { return 4.0 }
-        if NetworkServerService.isCloudManagedPath(url) { return 3.0 }
-        return 0.5
-    }
-
     init(read: @escaping (URL) throws -> [FileItem] = DirectoryReader.items,
          observeDisk: Bool = true, notifications: NotificationCenter = .default) {
         self.read = read
@@ -213,7 +130,7 @@ final class DirectoryContents {
         self.notifications = notifications
         notification = notifications.addObserver(forName: .directoryContentsDidChange, object: nil, queue: .main) { [weak self] note in
             guard let url = note.object as? URL else { return }
-            Task { @MainActor in self?.refreshIncludingObservedAncestors(url) }
+            MainActor.assumeIsolated { self?.refreshIncludingObservedAncestors(url) }
         }
     }
 
@@ -239,10 +156,9 @@ final class DirectoryContents {
             let snapshot: Snapshot = .success(cached)
             entry.snapshot = snapshot
             observer(snapshot)
-            let age = ProcessInfo.processInfo.systemUptime - (recentSnapshots[key]?.storedAt ?? 0)
-            if age > revalidateThreshold(for: entry.url) {
-                schedule(entry, delay: 0.05)
-            }
+            // Always revalidate in the background: the directory was unobserved, so
+            // changes made by other apps while it was closed are not reflected yet.
+            schedule(entry, delay: 0.05)
             return token
         }
 
@@ -257,6 +173,7 @@ final class DirectoryContents {
         if entry.observers.isEmpty {
             entry.pending?.cancel()
             entry.settleWork?.cancel()
+            entry.remotePoll?.cancel()
             entry.watcher?.stop()
             entries.removeValue(forKey: key)
         }
@@ -283,7 +200,21 @@ final class DirectoryContents {
         }
     }
 
+    /// Drops hot-cache snapshots for `url`, its ancestors and its descendants, including
+    /// directories that are cached but not currently open in any pane.
+    private func invalidateCachedSnapshots(relatedTo url: URL) {
+        guard !recentSnapshots.isEmpty else { return }
+        let path = url.standardizedFileURL.path
+        let slashPath = path.hasSuffix("/") ? path : path + "/"
+        recentSnapshots = recentSnapshots.filter { key, _ in
+            let keySlash = key.hasSuffix("/") ? key : key + "/"
+            let related = key == path || key.hasPrefix(slashPath) || path.hasPrefix(keySlash)
+            return !related
+        }
+    }
+
     private func refreshIncludingObservedAncestors(_ url: URL) {
+        invalidateCachedSnapshots(relatedTo: url)
         var cursor = url.standardizedFileURL
         var visited = Set<String>()
         while visited.insert(cursor.path).inserted {
@@ -299,7 +230,12 @@ final class DirectoryContents {
         guard observeDisk else { return }
         let url = entry.url
         // Skip synchronous open(O_EVTONLY) on SMB/network volumes to avoid main-thread stalls.
-        if NetworkServerService.isRemoteVolume(url) { return }
+        if NetworkServerService.isRemoteVolume(url) {
+            // FSEvents/dispatch sources are not reliable on SMB/NFS; keep a lightweight
+            // periodic refresh so remote directories never go stale without any updates.
+            scheduleRemotePoll(entry)
+            return
+        }
         let isCloud = NetworkServerService.isCloudManagedPath(url)
         let id = entry.id
         entry.watcher?.stop()
@@ -308,6 +244,21 @@ final class DirectoryContents {
             if !isCloud { FolderSizeCalculator.shared.invalidate(containing: url) }
             self.refresh(url)
         }
+    }
+
+    static let remotePollInterval: TimeInterval = 6
+
+    private func scheduleRemotePoll(_ entry: Entry) {
+        entry.remotePoll?.cancel()
+        let key = entry.url.path
+        let id = entry.id
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let current = self.entries[key], current.id == id, !current.observers.isEmpty else { return }
+            if !current.reading { self.refresh(current.url) }
+            self.scheduleRemotePoll(current)
+        }
+        entry.remotePoll = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.remotePollInterval, execute: work)
     }
 
     private func schedule(_ entry: Entry, delay: TimeInterval = 0.12) {

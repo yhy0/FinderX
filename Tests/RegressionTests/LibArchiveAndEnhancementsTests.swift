@@ -411,7 +411,9 @@ final class LibArchiveAndEnhancementsTests: XCTestCase {
             isUbiquitous: true, isExcluded: false, downloadingStatus: .current,
             isDownloading: false, isUploading: false, isUploaded: true, hasError: true
         ), .error)
-        XCTAssertNotNil(CloudSyncStatus.synced.badgeImage(pointSize: 11, isDark: false))
+        // Synced items intentionally carry no badge, keeping cloud folders uncluttered.
+        XCTAssertNil(CloudSyncStatus.synced.badgeImage(pointSize: 11, isDark: false))
+        XCTAssertFalse(CloudSyncStatus.synced.showsBadge)
         XCTAssertNotNil(CloudSyncStatus.cloudOnly.badgeImage(pointSize: 18, isDark: true))
     }
 

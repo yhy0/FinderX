@@ -120,19 +120,38 @@ final class NetworkServerService {
     /// Returns `true` when `url` resides inside a macOS FileProvider / CloudStorage / iCloud Drive directory.
     nonisolated static func isCloudManagedPath(_ url: URL) -> Bool {
         guard url.isFileURL else { return false }
-        let path = url.standardizedFileURL.path
         let cache = RemoteVolumeCache.shared
-        return path == cache.cloudStoragePrefix
-            || path.hasPrefix(cache.cloudStoragePrefix + "/")
-            || path == cache.mobileDocumentsPrefix
-            || path.hasPrefix(cache.mobileDocumentsPrefix + "/")
+        func matches(_ path: String) -> Bool {
+            path == cache.cloudStoragePrefix
+                || path.hasPrefix(cache.cloudStoragePrefix + "/")
+                || path == cache.mobileDocumentsPrefix
+                || path.hasPrefix(cache.mobileDocumentsPrefix + "/")
+        }
+        let standardized = url.standardizedFileURL
+        if matches(standardized.path) { return true }
+        // iCloud "Desktop & Documents" exposes ~/Desktop and ~/Documents as links into
+        // Mobile Documents; follow symlinks so those folders are treated as cloud paths.
+        let resolved = standardized.resolvingSymlinksInPath().standardizedFileURL.path
+        if resolved != standardized.path, matches(resolved) { return true }
+        if isRemoteVolume(standardized) { return false }
+        if let ubiquitous = try? standardized.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem,
+           ubiquitous {
+            return true
+        }
+        return false
     }
 
     /// Returns `true` when `url` resides on a mounted network volume (SMB, WebDAV, NFS, AFP, FTP, etc.),
     /// including custom mount points outside `/Volumes`.
     nonisolated static func isRemoteVolume(_ url: URL) -> Bool {
         guard url.isFileURL else { return false }
-        let path = url.standardizedFileURL.path
+        let standardized = url.standardizedFileURL
+        var path = standardized.path
+        if !RemoteVolumeCache.shared.currentRemoteMounts().contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
+            // A symlink (e.g. a shortcut into an SMB share) lives on the local disk but
+            // points at a remote volume; classify it by its resolved target.
+            path = standardized.resolvingSymlinksInPath().standardizedFileURL.path
+        }
         for mount in RemoteVolumeCache.shared.currentRemoteMounts() {
             if path == mount || path.hasPrefix(mount + "/") {
                 return true
