@@ -25,16 +25,17 @@ enum FileWindowSizing {
             columns = 1
             rows = 1
         case .workspace(let workspace):
-            columns = workspace == .one ? 1 : 2
-            rows = workspace.rawValue <= 2 ? 1 : 2
+            columns = (workspace == .one || workspace == .twoVertical) ? 1 : 2
+            rows = workspace.hasBottomRow ? 2 : 1
         }
-        let singlePane = columns == 1
+        let singleColumn = columns == 1
+        let singlePane = columns == 1 && rows == 1
         let usable = visible.insetBy(dx: min(24, visible.width * 0.04), dy: min(20, visible.height * 0.04))
         let preferredWidth = maximumSidebarWidth + columns * (FilePaneViewController.preferredListWidth + 1)
         // Allow ten rows per pane plus the window toolbar and the pane controls.
         let preferredHeight = 56 + rows * (80 + 10 * (rowHeight + 2))
-        let width = floor(min(usable.width, singlePane ? 1280 : 1680,
-                              max(preferredWidth, singlePane ? 880 : 0, usable.width * (singlePane ? 0.62 : 0.90))))
+        let width = floor(min(usable.width, singleColumn ? 1280 : 1680,
+                              max(preferredWidth, singleColumn ? 880 : 0, usable.width * (singleColumn ? 0.62 : 0.90))))
         let heightFraction = singlePane ? 0.70 : (rows == 1 ? 0.74 : 0.88)
         let maximumHeight: CGFloat = singlePane ? 880 : (rows == 1 ? 840 : 1040)
         let height = floor(min(usable.height, maximumHeight,

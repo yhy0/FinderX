@@ -56,15 +56,15 @@ final class MotionLabTests: XCTestCase {
         defer { grid.setTabActive(false) }
         for layout in WorkspaceLayout.allCases {
             grid.setLayout(layout)
-            XCTAssertEqual(hosts.filter { !$0.isHidden }.count, layout.rawValue)
+            XCTAssertEqual(hosts.filter { !$0.isHidden }.count, layout.paneCount)
             XCTAssertFalse(grid.view.subviews.contains { $0 is MotionTransitionShieldView })
-            if layout.rawValue > 1 {
-                let index = layout.rawValue - 1
+            if layout.paneCount > 1 {
+                let index = layout.paneCount - 1
                 grid.toggleFocusMaximize(paneIndex: index)
                 XCTAssertEqual(hosts.filter { !$0.isHidden }.count, 1)
                 XCTAssertFalse(hosts[index].isHidden)
                 grid.toggleFocusMaximize(paneIndex: index)
-                XCTAssertEqual(hosts.filter { !$0.isHidden }.count, layout.rawValue)
+                XCTAssertEqual(hosts.filter { !$0.isHidden }.count, layout.paneCount)
             }
             for (idx, pane) in grid.panes.enumerated() { XCTAssertTrue(pane.view.superview === hosts[idx]) }
         }
@@ -104,7 +104,7 @@ final class MotionLabTests: XCTestCase {
             if table.numberOfRows > 0 { table.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false) }
             XCTAssertEqual(pane.selectedFileItems().count,1)
         }
-        for layout in [WorkspaceLayout.two,.three,.four] {
+        for layout in [WorkspaceLayout.two, .twoVertical, .three, .four] {
             grid.setLayout(layout);settle()
             RunLoop.main.run(until:Date().addingTimeInterval(0.45));settle()
             for split in [top,outer,bottom] where !split.isHiddenOrHasHiddenAncestor && split.arrangedSubviews.filter({!$0.isHidden}).count == 2 {
@@ -158,6 +158,45 @@ final class MotionLabTests: XCTestCase {
         grid.setLayout(.one);settle()
         RunLoop.main.run(until:Date().addingTimeInterval(0.45))
         XCTAssertEqual(grid.visiblePanes.count,1)
+    }
+
+    @MainActor
+    func testTwoVerticalLayoutStacksPanesAndPreservesDirectories() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("FinderXTwoVertical-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir0 = root.appendingPathComponent("Top", isDirectory: true)
+        let dir1 = root.appendingPathComponent("Bottom", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir0, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir1, withIntermediateDirectories: true)
+        let grid = QuadGridViewController(initialLayout: .twoVertical, initialPanePaths: [dir0.path, dir1.path], syncToGlobalStorage: false)
+        grid.view.frame = CGRect(x: 0, y: 0, width: 900, height: 640)
+        grid.view.layoutSubtreeIfNeeded()
+        defer { grid.setTabActive(false) }
+
+        XCTAssertEqual(grid.panes.count, 2)
+        XCTAssertEqual(grid.visiblePanes.count, 2)
+        let f0 = grid.panes[0].view.convert(grid.panes[0].view.bounds, to: grid.view)
+        let f1 = grid.panes[1].view.convert(grid.panes[1].view.bounds, to: grid.view)
+        XCTAssertEqual(f0.width, f1.width, accuracy: 1)
+        XCTAssertTrue(f0.intersection(f1).isEmpty || f0.intersection(f1).height <= 1)
+        XCTAssertNotEqual(f0.midY, f1.midY)
+
+        grid.toggleFocusMaximize(paneIndex: 1)
+        XCTAssertEqual(grid.panes.compactMap { $0.view.superview }.filter { !$0.isHidden }.count, 1)
+        XCTAssertFalse(try XCTUnwrap(grid.panes[1].view.superview).isHidden)
+        grid.toggleFocusMaximize(paneIndex: 1)
+        XCTAssertEqual(grid.panes.compactMap { $0.view.superview }.filter { !$0.isHidden }.count, 2)
+
+        grid.setLayout(.two)
+        grid.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(grid.panes.count, 2)
+        XCTAssertEqual(grid.visiblePanes.map(\.currentDirectory.path), [dir0.path, dir1.path])
+        let h0 = grid.panes[0].view.convert(grid.panes[0].view.bounds, to: grid.view)
+        let h1 = grid.panes[1].view.convert(grid.panes[1].view.bounds, to: grid.view)
+        XCTAssertEqual(h0.height, h1.height, accuracy: 1)
+        XCTAssertTrue(h0.intersection(h1).isEmpty || h0.intersection(h1).width <= 1)
     }
 
     @MainActor

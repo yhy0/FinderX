@@ -497,6 +497,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             switch layout {
             case .one: symbol = "rectangle"
             case .two: symbol = "rectangle.split.2x1"
+            case .twoVertical: symbol = "rectangle.split.1x2"
             case .three: symbol = "rectangle.split.2x2"
             case .four: symbol = "square.grid.2x2"
             }

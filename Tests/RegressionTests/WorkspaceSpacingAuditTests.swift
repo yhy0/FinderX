@@ -68,7 +68,7 @@ final class WorkspaceSpacingAuditTests: XCTestCase {
                         let panes=Array(grid.visiblePanes)
                         let label="\(language.rawValue) \(appearance.rawValue) font=\(fontSize) layout=\(layout.rawValue) width=\(width)"
                         XCTAssertEqual(window.frame.width,width,accuracy:1,label)
-                        XCTAssertEqual(panes.count,layout.rawValue,label)
+                        XCTAssertEqual(panes.count,layout.paneCount,label)
                         XCTAssertGreaterThanOrEqual(sidebar.viewController.view.bounds.width,187,label)
                         let frames=panes.map{$0.view.convert($0.view.bounds,to:grid.view)}
                         var count=0,overflow=0,clipped=0
@@ -102,7 +102,7 @@ final class WorkspaceSpacingAuditTests: XCTestCase {
             }
         }
         }
-        XCTAssertEqual(total,48*sizes.count)
+        XCTAssertEqual(total,12*WorkspaceLayout.allCases.count*sizes.count)
         print("WORKSPACE_SPACING_TOTAL cases=\(total)")
     }
 }
