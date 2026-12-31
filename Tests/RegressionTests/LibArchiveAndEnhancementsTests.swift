@@ -365,4 +365,86 @@ final class LibArchiveAndEnhancementsTests: XCTestCase {
         XCTAssertTrue(SidebarViewController.hiddenLocationKeys(defaults: defaults).isEmpty)
     }
 
+
+    func testFileItemCloudSyncStatusResolution() {
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: false, isExcluded: false, downloadingStatus: .current,
+            isDownloading: false, isUploading: false, isUploaded: true, hasError: false
+        ), .none)
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: true, isExcluded: true, downloadingStatus: .current,
+            isDownloading: false, isUploading: false, isUploaded: true, hasError: false
+        ), .excluded)
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: false, isExcluded: true, downloadingStatus: nil,
+            isDownloading: false, isUploading: false, isUploaded: nil, hasError: false
+        ), .excluded)
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: true, isExcluded: false, downloadingStatus: .current,
+            isDownloading: false, isUploading: false, isUploaded: true, hasError: false,
+            isDirectory: true, isRecursivelyDownloaded: false
+        ), .cloudOnly)
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: true, isExcluded: false, downloadingStatus: .current,
+            isDownloading: false, isUploading: false, isUploaded: true, hasError: false,
+            isDirectory: true, isRecursivelyDownloaded: true
+        ), .synced)
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: true, isExcluded: false, downloadingStatus: .current,
+            isDownloading: false, isUploading: false, isUploaded: true, hasError: false,
+            isDirectory: true, isRecursivelyDownloaded: nil
+        ), .none)
+        XCTAssertNotNil(CloudSyncStatus.excluded.badgeImage(pointSize: 11, isDark: false))
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: true, isExcluded: false, downloadingStatus: .current,
+            isDownloading: false, isUploading: false, isUploaded: true, hasError: false
+        ), .synced)
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: true, isExcluded: false, downloadingStatus: .notDownloaded,
+            isDownloading: false, isUploading: false, isUploaded: true, hasError: false
+        ), .cloudOnly)
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: true, isExcluded: false, downloadingStatus: .current,
+            isDownloading: true, isUploading: false, isUploaded: true, hasError: false
+        ), .syncing)
+        XCTAssertEqual(FileItem.resolveCloudSyncStatus(
+            isUbiquitous: true, isExcluded: false, downloadingStatus: .current,
+            isDownloading: false, isUploading: false, isUploaded: true, hasError: true
+        ), .error)
+        XCTAssertNotNil(CloudSyncStatus.synced.badgeImage(pointSize: 11, isDark: false))
+        XCTAssertNotNil(CloudSyncStatus.cloudOnly.badgeImage(pointSize: 18, isDark: true))
+    }
+
+    @MainActor
+    func testRemoteDetectionAndDirectoryContentsHotCache() throws {
+        XCTAssertFalse(NetworkServerService.isRemoteVolume(URL(fileURLWithPath: "/")))
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        XCTAssertTrue(NetworkServerService.isCloudManagedPath(home.appendingPathComponent("Library/CloudStorage/TestDrive")))
+        XCTAssertTrue(NetworkServerService.isCloudManagedPath(home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")))
+        XCTAssertFalse(NetworkServerService.isCloudManagedPath(home.appendingPathComponent("Downloads")))
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var readCount = 0
+        let store = DirectoryContents(read: { _ in
+            readCount += 1
+            return []
+        }, observeDisk: false)
+
+        let firstExp = expectation(description: "first read")
+        let token1 = store.observe(dir) { snapshot in
+            if case .success = snapshot { firstExp.fulfill() }
+        }
+        wait(for: [firstExp], timeout: 2.0)
+        store.removeObserver(token1, from: dir)
+        XCTAssertEqual(readCount, 1)
+
+        let secondExp = expectation(description: "cached read")
+        let token2 = store.observe(dir) { snapshot in
+            if case .success = snapshot { secondExp.fulfill() }
+        }
+        wait(for: [secondExp], timeout: 0.5)
+        store.removeObserver(token2, from: dir)
+        XCTAssertEqual(readCount, 1)
+    }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 enum FileSortColumn: String, CaseIterable {
     case name
@@ -17,6 +18,138 @@ enum FileSortColumn: String, CaseIterable {
     }
 }
 
+enum CloudSyncStatus: Equatable, Hashable {
+    case none
+    case synced
+    case cloudOnly
+    case syncing
+    case excluded
+    case error
+
+    var tooltipText: String? {
+        switch self {
+        case .none: return nil
+        case .synced: return L("已同步到本地", "Downloaded & Synced")
+        case .cloudOnly: return L("仅云端（未全部下载）", "Cloud Only (Not Fully Downloaded)")
+        case .syncing: return L("正在同步…", "Syncing…")
+        case .excluded: return L("已排除云端同步", "Excluded from Sync")
+        case .error: return L("云端同步异常", "Sync Error")
+        }
+    }
+
+    private static var badgeCache: [String: NSImage] = [:]
+    private static let badgeCacheLock = NSLock()
+
+    func badgeImage(pointSize: CGFloat, isDark: Bool) -> NSImage? {
+        guard self != .none else { return nil }
+        let key = "\(self)-\(Int(pointSize.rounded()))-\(isDark ? "d" : "l")"
+        Self.badgeCacheLock.lock()
+        if let cached = Self.badgeCache[key] {
+            Self.badgeCacheLock.unlock()
+            return cached
+        }
+        Self.badgeCacheLock.unlock()
+
+        let symbolName: String
+        let tint: NSColor
+        switch self {
+        case .none:
+            return nil
+        case .synced:
+            symbolName = "checkmark.circle.fill"
+            tint = .systemGreen
+        case .cloudOnly:
+            symbolName = "icloud.and.arrow.down.fill"
+            tint = .systemBlue
+        case .syncing:
+            symbolName = "arrow.triangle.2.circlepath.circle.fill"
+            tint = .controlAccentColor
+        case .excluded:
+            symbolName = "icloud.slash"
+            tint = .secondaryLabelColor
+        case .error:
+            symbolName = "exclamationmark.circle.fill"
+            tint = .systemOrange
+        }
+
+        let size = NSSize(width: pointSize, height: pointSize)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let backingColor: NSColor = isDark
+                ? NSColor(white: 0.14, alpha: 0.96)
+                : NSColor(white: 1.0, alpha: 0.96)
+            let bgPath = NSBezierPath(ovalIn: rect.insetBy(dx: 0.4, dy: 0.4))
+            backingColor.setFill()
+            bgPath.fill()
+
+            let symSize = max(7, pointSize * 0.88)
+            let cfg = NSImage.SymbolConfiguration(pointSize: symSize, weight: .semibold)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
+            if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: self.tooltipText)?.withSymbolConfiguration(cfg) {
+                let drawRect = NSRect(
+                    x: (rect.width - sym.size.width) * 0.5,
+                    y: (rect.height - sym.size.height) * 0.5,
+                    width: sym.size.width,
+                    height: sym.size.height
+                )
+                sym.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            }
+            return true
+        }
+        image.isTemplate = false
+
+        Self.badgeCacheLock.lock()
+        Self.badgeCache[key] = image
+        Self.badgeCacheLock.unlock()
+        return image
+    }
+}
+
+/// Bounded, thread-safe short-lived cache for cloud sync badges so directory navigation
+/// never blocks on FileProvider RPCs.
+final class CloudSyncStatusCache: @unchecked Sendable {
+    static let shared = CloudSyncStatusCache()
+    private struct Entry {
+        let status: CloudSyncStatus
+        let storedAt: TimeInterval
+    }
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private let ttl: TimeInterval = 15.0
+    private let maxEntries = 2048
+
+    private init() {}
+
+    func cachedStatus(for url: URL) -> CloudSyncStatus? {
+        let key = url.standardizedFileURL.path
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[key] else { return nil }
+        if now - entry.storedAt > ttl {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        return entry.status
+    }
+
+    func store(_ status: CloudSyncStatus, for url: URL) {
+        let key = url.standardizedFileURL.path
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if entries.count >= maxEntries { entries.removeAll(keepingCapacity: true) }
+        entries[key] = Entry(status: status, storedAt: now)
+        lock.unlock()
+    }
+
+    func invalidate(under url: URL) {
+        let prefix = url.standardizedFileURL.path
+        let slashPrefix = prefix.hasSuffix("/") ? prefix : prefix + "/"
+        lock.lock()
+        entries = entries.filter { $0.key != prefix && !$0.key.hasPrefix(slashPrefix) }
+        lock.unlock()
+    }
+}
+
 struct FileItem: Equatable, Hashable {
     let url: URL
     let name: String
@@ -29,6 +162,8 @@ struct FileItem: Equatable, Hashable {
     let fileSize: Int64?
     let kindDescription: String
     let tagNames: [String]
+    let isUbiquitousItem: Bool
+    var cloudSyncStatus: CloudSyncStatus
 
     var isNavigableFolder: Bool {
         isDirectory && !isPackage
@@ -39,17 +174,21 @@ struct FileItem: Equatable, Hashable {
     }
 
     var icon: NSImage {
-        // 应用包（.app）与挂载根目录使用路径专属图标；常规文件与普通文件夹按扩展名共享栅格化 16×16 紧凑图标。
-        // 统一走 FileIconCache 栅格化，彻底消除未缓存 1024×1024 原图及 drawingHandler 闭包强引用泄漏。
+        // 应用包（.app）与挂载根目录使用路径专属图标；常规文件与普通文件夹优先使用纯内存 UTType 共享栅格化 16×16 图标，
+        // 避免主线程对 SMB/云盘调用 NSWorkspace.shared.icon(forFile:) 导致点击卡顿。
         if isPackage || url.path == "/" || url.deletingLastPathComponent().path == "/Volumes" {
             return FileIconCache.shared.icon(forPath: url.path, pointSize: 16)
         }
+        if isDirectory {
+            return FileIconCache.shared.icon(for: .folder, pointSize: 16)
+        }
         let ext = url.pathExtension.lowercased()
-        let cacheKey = isDirectory
-            ? "__folder__"
-            : (ext.isEmpty ? "__file_no_ext__" : "ext:\(ext)")
+        if !ext.isEmpty, let utType = UTType(filenameExtension: ext) {
+            return FileIconCache.shared.icon(for: utType, pointSize: 16)
+        }
+        let cacheKey = ext.isEmpty ? "__file_no_ext__" : "ext:\(ext)"
         return FileIconCache.shared.icon(forKey: cacheKey, pointSize: 16) {
-            NSWorkspace.shared.icon(forFile: url.path)
+            NSWorkspace.shared.icon(for: .data)
         }
     }
 
@@ -64,6 +203,44 @@ struct FileItem: Equatable, Hashable {
         .totalFileSizeKey
     ]
 
+    static let cloudResourceKeys: Set<URLResourceKey> = [
+        .isUbiquitousItemKey,
+        .ubiquitousItemDownloadingStatusKey,
+        .ubiquitousItemIsDownloadingKey,
+        .ubiquitousItemIsUploadingKey,
+        .ubiquitousItemIsUploadedKey,
+        .ubiquitousItemDownloadingErrorKey,
+        .ubiquitousItemUploadingErrorKey,
+        .ubiquitousItemIsExcludedFromSyncKey
+    ]
+
+    static func resolveCloudSyncStatus(
+        isUbiquitous: Bool,
+        isExcluded: Bool,
+        downloadingStatus: URLUbiquitousItemDownloadingStatus?,
+        isDownloading: Bool,
+        isUploading: Bool,
+        isUploaded: Bool?,
+        hasError: Bool,
+        isDirectory: Bool = false,
+        isRecursivelyDownloaded: Bool? = nil
+    ) -> CloudSyncStatus {
+        if isExcluded { return .excluded }
+        guard isUbiquitous else { return .none }
+        if hasError { return .error }
+        if isDownloading || isUploading || downloadingStatus == .downloaded || isUploaded == false {
+            return .syncing
+        }
+        if isDirectory {
+            guard let isRecursivelyDownloaded else { return .none }
+            if !isRecursivelyDownloaded { return .cloudOnly }
+            return (downloadingStatus == .current || downloadingStatus == nil) ? .synced : .cloudOnly
+        }
+        if downloadingStatus == .notDownloaded { return .cloudOnly }
+        if downloadingStatus == .current { return .synced }
+        return .none
+    }
+
     private static var kindCache: [String: String] = [:]
     private static let kindCacheLock = NSLock()
 
@@ -76,7 +253,7 @@ struct FileItem: Equatable, Hashable {
             kindCacheLock.unlock()
             if let hit = hit { return hit }
         }
-        let resolved = (try? url.resourceValues(forKeys: [.localizedTypeDescriptionKey]).localizedTypeDescription)
+        let resolved = (!ext.isEmpty ? UTType(filenameExtension: ext)?.localizedDescription : nil)
             ?? (isDirectory ? L("文件夹", "Folder") : L("文稿", "Document"))
         if !ext.isEmpty {
             kindCacheLock.lock()
@@ -87,6 +264,10 @@ struct FileItem: Equatable, Hashable {
     }
 
     init?(url: URL) {
+        self.init(url: url, skipExtendedAttributes: false, initialCloudStatus: nil)
+    }
+
+    init?(url: URL, skipExtendedAttributes: Bool, initialCloudStatus: CloudSyncStatus?) {
         self.url = url
         self.name = url.lastPathComponent
         let values = try? url.resourceValues(forKeys: Self.resourceKeys)
@@ -103,11 +284,30 @@ struct FileItem: Equatable, Hashable {
             self.fileSize = rawSize.map { Int64($0) }
         }
         self.kindDescription = Self.cachedKindDescription(for: url, isDirectory: self.isDirectory, isPackage: self.isPackage)
-        if getxattr(url.path, "com.apple.metadata:_kMDItemUserTags", nil, 0, 0, 0) > 0 {
+        if !skipExtendedAttributes && getxattr(url.path, "com.apple.metadata:_kMDItemUserTags", nil, 0, 0, 0) > 0 {
             self.tagNames = (try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
         } else {
             self.tagNames = []
         }
+        self.isUbiquitousItem = initialCloudStatus != nil && initialCloudStatus != CloudSyncStatus.none
+        self.cloudSyncStatus = initialCloudStatus ?? .none
+    }
+
+    @inline(never)
+    private static func computeInitialCloudStatus(values: URLResourceValues?, isNavFolder: Bool) -> CloudSyncStatus {
+        guard let values else { return .none }
+        let hasCloudError = (values.ubiquitousItemDownloadingError != nil) || (values.ubiquitousItemUploadingError != nil)
+        return resolveCloudSyncStatus(
+            isUbiquitous: values.isUbiquitousItem ?? false,
+            isExcluded: values.ubiquitousItemIsExcludedFromSync ?? false,
+            downloadingStatus: values.ubiquitousItemDownloadingStatus,
+            isDownloading: values.ubiquitousItemIsDownloading ?? false,
+            isUploading: values.ubiquitousItemIsUploading ?? false,
+            isUploaded: values.ubiquitousItemIsUploaded,
+            hasError: hasCloudError,
+            isDirectory: isNavFolder,
+            isRecursivelyDownloaded: nil
+        )
     }
 
     static func formattedSize(_ bytes: Int64?) -> String {
