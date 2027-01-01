@@ -873,4 +873,118 @@ final class SpatialDockContextMenuTests: XCTestCase {
         XCTAssertNil(SpatialDockQuickActions.vscodeNewWindowCLI(for: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")))
     }
 
+
+
+    func testNativeBackgroundMenuMirrorsDockRecentsOptionsOpenAndStopOrder() {
+        XCTAssertEqual(
+            SpatialDockNativeBackgroundMenuLayout.rows(recentNames: [], includesOptions: true),
+            [.options, .divider, .open, .stop]
+        )
+        XCTAssertEqual(
+            SpatialDockNativeBackgroundMenuLayout.rows(recentNames: ["t_public_unit_config_72_73.sql"], includesOptions: true),
+            [.recent("t_public_unit_config_72_73.sql"), .divider, .options, .divider, .open, .stop]
+        )
+        XCTAssertEqual(
+            SpatialDockNativeBackgroundMenuLayout.rows(recentNames: ["a.txt", "b.txt"], includesOptions: false),
+            [.recent("a.txt"), .recent("b.txt"), .divider, .open, .stop]
+        )
+    }
+
+    @MainActor
+    func testNativeBackgroundStopTargetsOnlySameInstallationPath() throws {
+        // Synthetic NSRunningApplication instances are unavailable; validate the
+        // pure path predicate against the installed FinderX / system apps we can read.
+        let path = "/Applications/Antigravity.app"
+        let key = SpatialDockNativeTileSnapshot.pathKey(path)
+        XCTAssertEqual(key, path)
+
+        // A helper packaged inside the .app belongs to the tile.
+        let helper = URL(fileURLWithPath: path + "/Contents/Frameworks/Antigravity Helper.app")
+        XCTAssertTrue(SpatialDockNativeTileSnapshot.pathKey(helper.path).hasPrefix(key + "/"))
+
+        // A different installation with the same leaf name must not match.
+        let other = "/Users/Shared/Apps/Antigravity.app"
+        XCTAssertFalse(SpatialDockNativeTileSnapshot.pathKey(other) == key)
+        XCTAssertFalse(SpatialDockNativeTileSnapshot.pathKey(other).hasPrefix(key + "/"))
+
+        // Live safety: stopRunningInBackground for a path with no matching
+        // processes returns an empty list and does not throw.
+        let missingPath = "/Applications/FinderX-Does-Not-Exist-" + UUID().uuidString + ".app"
+        let missingBundle = "com.local.FinderX.missing-" + UUID().uuidString
+        let stopped = SpatialDockNativeBackgroundPolicy.stopRunningInBackground(
+            path: missingPath,
+            bundleID: missingBundle
+        )
+        XCTAssertTrue(stopped.isEmpty)
+    }
+
+    @MainActor
+    func testNativeBackgroundStopTerminatesNonAppKitHelperInsideAppBundle() throws {
+        // Reproduce real macOS background tiles (e.g. ChatGPT / Electron helpers):
+        // a non-AppKit process running from inside <App>.app/Contents/ is NOT in
+        // NSWorkspace.runningApplications (or has .prohibited policy where
+        // NSRunningApplication.terminate() returns false). stopRunningInBackground
+        // must discover it by exact bundle path and terminate it cleanly.
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderX-BGStop-" + UUID().uuidString, isDirectory: true)
+        let appBundle = root.appendingPathComponent("Fixture.app", isDirectory: true)
+        let helperDir = appBundle.appendingPathComponent("Contents/Resources/native", isDirectory: true)
+        let siblingApp = root.appendingPathComponent("Fixture.app-other", isDirectory: true)
+        let siblingDir = siblingApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: helperDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: siblingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helperExec = helperDir.appendingPathComponent("bg-helper")
+        let siblingExec = siblingDir.appendingPathComponent("sibling-helper")
+        // A copied /bin/sleep is a platform binary and macOS SIGKILLs it as soon
+        // as it runs outside /bin, so both fixture processes would exit on their
+        // own and the sibling-isolation assertion would fail. Compile a tiny
+        // sleeper instead, which keeps running until we signal it.
+        let source = root.appendingPathComponent("sleeper.c")
+        try "#include <unistd.h>\nint main(void) { for (;;) { sleep(30); } return 0; }\n".write(to: source, atomically: true, encoding: .utf8)
+        let compiler = Process()
+        compiler.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        compiler.arguments = ["-o", helperExec.path, source.path]
+        try compiler.run()
+        compiler.waitUntilExit()
+        XCTAssertEqual(compiler.terminationStatus, 0, "Fixture sleeper must compile")
+        try FileManager.default.copyItem(at: helperExec, to: siblingExec)
+
+        let helperProc = Process()
+        helperProc.executableURL = helperExec
+        helperProc.arguments = ["30"]
+        try helperProc.run()
+        defer { if helperProc.isRunning { helperProc.terminate() } }
+
+        let siblingProc = Process()
+        siblingProc.executableURL = siblingExec
+        siblingProc.arguments = ["30"]
+        try siblingProc.run()
+        defer { if siblingProc.isRunning { siblingProc.terminate() } }
+
+        // Give the kernel a moment to publish exec paths.
+        Thread.sleep(forTimeInterval: 0.05)
+
+        let matched = SpatialDockNativeBackgroundPolicy.matchingProcessPIDs(path: appBundle.path)
+        XCTAssertTrue(matched.contains(helperProc.processIdentifier), "Helper inside .app must be discovered")
+        XCTAssertFalse(matched.contains(siblingProc.processIdentifier), "Sibling prefix path must never match")
+
+        let stopped = SpatialDockNativeBackgroundPolicy.stopRunningInBackground(
+            path: appBundle.path,
+            bundleID: nil,
+            from: [],
+            includeBSDProcesses: true,
+            escalateAfter: 0.3
+        )
+        XCTAssertEqual(stopped, [helperProc.processIdentifier])
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while helperProc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertFalse(helperProc.isRunning, "Background helper process must exit after stopRunningInBackground")
+        XCTAssertTrue(siblingProc.isRunning, "Unrelated sibling process must remain untouched")
+    }
+
 }

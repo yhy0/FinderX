@@ -450,6 +450,91 @@ final class SystemEnhancementsTests: XCTestCase {
         XCTAssertEqual(unplugged.nextChargeInhibit, false)
     }
 
+    func testBatteryGuardSMCRetryPolicyBackoffCircuitBreakerAndLogDedup() {
+        var policy = BatteryGuardSMCRetryPolicy()
+        XCTAssertTrue(policy.canAttempt(target: true, now: 100))
+
+        // Failure 1 -> 60s backoff, logged once
+        let f1 = policy.recordFailure(target: true, now: 100)
+        XCTAssertEqual(f1.consecutiveFailures, 1)
+        XCTAssertEqual(f1.nextRetryDelay, 60)
+        XCTAssertFalse(f1.circuitOpened)
+        XCTAssertTrue(f1.shouldLog)
+        XCTAssertFalse(policy.canAttempt(target: true, now: 115))
+        XCTAssertFalse(policy.canAttempt(target: true, now: 159.9))
+        XCTAssertTrue(policy.canAttempt(target: true, now: 160))
+
+        // Failure 2 -> 300s backoff, log deduplicated
+        let f2 = policy.recordFailure(target: true, now: 160)
+        XCTAssertEqual(f2.consecutiveFailures, 2)
+        XCTAssertEqual(f2.nextRetryDelay, 300)
+        XCTAssertFalse(f2.circuitOpened)
+        XCTAssertFalse(f2.shouldLog)
+        XCTAssertFalse(policy.canAttempt(target: true, now: 459))
+        XCTAssertTrue(policy.canAttempt(target: true, now: 460))
+
+        // Failure 3 -> 900s backoff, log deduplicated
+        let f3 = policy.recordFailure(target: true, now: 460)
+        XCTAssertEqual(f3.consecutiveFailures, 3)
+        XCTAssertEqual(f3.nextRetryDelay, 900)
+        XCTAssertFalse(f3.circuitOpened)
+        XCTAssertFalse(f3.shouldLog)
+
+        // Failure 4 -> circuit breaker opens and logs once
+        let f4 = policy.recordFailure(target: true, now: 1360)
+        XCTAssertEqual(f4.consecutiveFailures, 4)
+        XCTAssertNil(f4.nextRetryDelay)
+        XCTAssertTrue(f4.circuitOpened)
+        XCTAssertTrue(f4.shouldLog)
+        XCTAssertFalse(policy.canAttempt(target: true, now: 999_999))
+
+        // Different target polarity immediately allowed
+        XCTAssertTrue(policy.canAttempt(target: false, now: 1365))
+
+        // Explicit reset (e.g. power change / helper update / settings change) recovers cleanly
+        policy.reset()
+        XCTAssertTrue(policy.canAttempt(target: true, now: 1365))
+        let fAfterReset = policy.recordFailure(target: true, now: 1365)
+        XCTAssertEqual(fAfterReset.consecutiveFailures, 1)
+        XCTAssertTrue(fAfterReset.shouldLog)
+
+        // Success clears all failure state
+        policy.recordSuccess()
+        XCTAssertEqual(policy.consecutiveFailures, 0)
+        XCTAssertFalse(policy.circuitOpen)
+        XCTAssertTrue(policy.canAttempt(target: true, now: 1366))
+    }
+
+    func testSpatialDockParkedNativeFocusFreshInventoryReusePolicy() {
+        XCTAssertTrue(
+            SpatialDockParkedNativeFocusPolicy.canReuseFreshInventory(
+                collectedAt: 10.0, now: 10.05, topologyMatches: true
+            )
+        )
+        XCTAssertFalse(
+            SpatialDockParkedNativeFocusPolicy.canReuseFreshInventory(
+                collectedAt: 10.0, now: 10.13, topologyMatches: true
+            )
+        )
+        XCTAssertFalse(
+            SpatialDockParkedNativeFocusPolicy.canReuseFreshInventory(
+                collectedAt: 10.0, now: 10.05, topologyMatches: false
+            )
+        )
+        XCTAssertFalse(
+            SpatialDockParkedNativeFocusPolicy.canReuseFreshInventory(
+                collectedAt: 10.0, now: 9.99, topologyMatches: true
+            )
+        )
+    }
+
+    func testSpatialDockIconRasterBackgroundImageProduces256pxCGImage() {
+        let img = SpatialDockIconRaster.backgroundImage(forFile: "/System/Applications/Finder.app")
+        XCTAssertNotNil(img)
+        XCTAssertEqual(img?.width, SpatialDockIconRaster.pixelSide)
+        XCTAssertEqual(img?.height, SpatialDockIconRaster.pixelSide)
+    }
+
     func testFileDialogCompanionDetectsXPCAndSelectFolderButtons() {
         XCTAssertTrue(FileDialogCompanionService.isXPCFileDialogOwnerName("OpenAndSavePanelService"))
         XCTAssertTrue(FileDialogCompanionService.isXPCFileDialogOwnerName("com.apple.appkit.xpc.openAndSavePanelService"))

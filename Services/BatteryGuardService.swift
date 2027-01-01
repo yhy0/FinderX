@@ -59,6 +59,79 @@ enum BatteryGuardPolicy {
     }
 }
 
+/// Pure retry/backoff & log-deduplication state machine for SMC charge-inhibit
+/// commands. Prevents unbounded 15-second subprocess + error storms when the
+/// host SMC rejects charge-inhibit writes, while resetting immediately whenever
+/// power state, helper availability, target polarity, or settings change.
+struct BatteryGuardSMCRetryPolicy: Equatable, Sendable {
+    static let backoffSeconds: [TimeInterval] = [60, 300, 900]
+
+    struct FailureOutcome: Equatable, Sendable {
+        let consecutiveFailures: Int
+        let nextRetryDelay: TimeInterval?
+        let circuitOpened: Bool
+        let shouldLog: Bool
+    }
+
+    private(set) var consecutiveFailures = 0
+    private(set) var lastFailedTarget: Bool?
+    private(set) var nextRetryUptime: TimeInterval?
+    private(set) var lastLoggedFailureTarget: Bool?
+    private(set) var circuitOpen = false
+
+    func canAttempt(target: Bool, now: TimeInterval) -> Bool {
+        guard lastFailedTarget == target else { return true }
+        if circuitOpen { return false }
+        if let nextRetryUptime { return now >= nextRetryUptime }
+        return true
+    }
+
+    mutating func recordFailure(target: Bool, now: TimeInterval) -> FailureOutcome {
+        if lastFailedTarget != target {
+            consecutiveFailures = 0
+            circuitOpen = false
+            nextRetryUptime = nil
+            lastLoggedFailureTarget = nil
+        }
+        lastFailedTarget = target
+        consecutiveFailures += 1
+        if consecutiveFailures <= Self.backoffSeconds.count {
+            let delay = Self.backoffSeconds[consecutiveFailures - 1]
+            nextRetryUptime = now + delay
+            let shouldLog = (lastLoggedFailureTarget != target)
+            lastLoggedFailureTarget = target
+            return FailureOutcome(
+                consecutiveFailures: consecutiveFailures,
+                nextRetryDelay: delay,
+                circuitOpened: false,
+                shouldLog: shouldLog
+            )
+        }
+        let newlyOpened = !circuitOpen
+        circuitOpen = true
+        nextRetryUptime = nil
+        lastLoggedFailureTarget = target
+        return FailureOutcome(
+            consecutiveFailures: consecutiveFailures,
+            nextRetryDelay: nil,
+            circuitOpened: newlyOpened,
+            shouldLog: newlyOpened
+        )
+    }
+
+    mutating func recordSuccess() {
+        reset()
+    }
+
+    mutating func reset() {
+        consecutiveFailures = 0
+        lastFailedTarget = nil
+        nextRetryUptime = nil
+        lastLoggedFailureTarget = nil
+        circuitOpen = false
+    }
+}
+
 // MARK: - Live Snapshot & Service
 
 struct BatteryGuardStatus: Equatable, Sendable {
@@ -113,6 +186,7 @@ final class BatteryGuardService {
     private var isSMCChargeInhibited = false
     private var isApplyingSMC = false
     private var reevaluateAfterSMC = false
+    private var smcRetryPolicy = BatteryGuardSMCRetryPolicy()
     private var nativeChargePlistModification: Date?
     private var smcHelperSupportsChargeControl = false
     private var nativeChargeLimitPercent: Int?
@@ -150,6 +224,7 @@ final class BatteryGuardService {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                self?.smcRetryPolicy.reset()
                 self?.syncPolling()
                 self?.evaluateNow(allowNotifications: false)
             }
@@ -161,6 +236,7 @@ final class BatteryGuardService {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                self?.smcRetryPolicy.reset()
                 self?.refreshHelperCapabilityAsync()
             }
         }
@@ -209,6 +285,7 @@ final class BatteryGuardService {
     }
 
     func refreshNow() {
+        smcRetryPolicy.reset()
         readPowerSourceSnapshot()
         refreshNativeChargeLimit()
         refreshHelperCapabilityAsync()
@@ -216,6 +293,7 @@ final class BatteryGuardService {
     }
 
     func handlePowerSourceChanged() {
+        smcRetryPolicy.reset()
         readPowerSourceSnapshot()
         syncPolling()
         refreshNativeChargeLimit()
@@ -385,6 +463,8 @@ final class BatteryGuardService {
 
     private func applyChargeInhibitAsync(_ inhibit: Bool) {
         guard smcHelperSupportsChargeControl else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard smcRetryPolicy.canAttempt(target: inhibit, now: now) else { return }
         if isApplyingSMC { reevaluateAfterSMC = true; return }
         isApplyingSMC = true
         let limitPercent = AppSettings.shared.batteryChargeLimitPercent
@@ -394,10 +474,28 @@ final class BatteryGuardService {
                 guard let self else { return }
                 self.isApplyingSMC = false
                 if ok {
+                    self.smcRetryPolicy.recordSuccess()
                     self.isSMCChargeInhibited = inhibit
                     DebugLog.info("BatteryGuard", "SMC charge inhibit set to \(inhibit) (cap=\(self.capacity)%, limit=\(limitPercent)%)")
                 } else {
-                    DebugLog.error("BatteryGuard", "SMC charge inhibit failed (target=\(inhibit))")
+                    let outcome = self.smcRetryPolicy.recordFailure(
+                        target: inhibit,
+                        now: ProcessInfo.processInfo.systemUptime
+                    )
+                    if outcome.shouldLog {
+                        if outcome.circuitOpened {
+                            DebugLog.warn(
+                                "BatteryGuard",
+                                "SMC charge inhibit failed \(outcome.consecutiveFailures)x (target=\(inhibit)); pausing retries until power/helper/settings change"
+                            )
+                        } else {
+                            let delay = Int(outcome.nextRetryDelay ?? 0)
+                            DebugLog.error(
+                                "BatteryGuard",
+                                "SMC charge inhibit failed (target=\(inhibit)); next retry in \(delay)s"
+                            )
+                        }
+                    }
                 }
                 self.publishStatus(lowProtectionActive: self.wasLowBatteryProtectionActive)
                 if self.reevaluateAfterSMC {

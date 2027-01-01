@@ -5,7 +5,37 @@ import QuartzCore
 enum SpatialDockIconRaster {
     /// Enough for a twofold 48pt icon on a Retina screen; never let AppKit
     /// regenerate 512/1024px NSImage representations while magnifying.
-    static let pixelSide = 256
+    nonisolated static let pixelSide = 256
+    private static var fallbackSymbolCache: [String: CGImage] = [:]
+
+    static func fallbackSymbol(_ name: String) -> CGImage? {
+        if let cached = fallbackSymbolCache[name] { return cached }
+        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil).flatMap(image) else { return nil }
+        fallbackSymbolCache[name] = img
+        return img
+    }
+
+    /// Thread-safe background rasterizer for file/app bundle icons. Uses
+    /// pure CoreGraphics (never touches NSGraphicsContext.current) so
+    /// SpatialDock can resolve icons off the main thread without stalls.
+    nonisolated static func backgroundImage(forFile path: String) -> CGImage? {
+        autoreleasepool {
+            let side = Self.pixelSide
+            let source = NSWorkspace.shared.icon(forFile: path)
+            var proposed = CGRect(x: 0, y: 0, width: side, height: side)
+            guard let rawCG = source.cgImage(forProposedRect: &proposed, context: nil, hints: nil),
+                  let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let cg = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                     bytesPerRow: side * 4, space: space,
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            let rect = CGRect(x: 0, y: 0, width: side, height: side)
+            cg.clear(rect)
+            cg.interpolationQuality = .high
+            cg.draw(rawCG, in: rect)
+            return cg.makeImage()
+        }
+    }
+
     static func image(_ source: NSImage) -> CGImage? {
         autoreleasepool {
             let side = Self.pixelSide
@@ -796,7 +826,7 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
             }
             if tiles[item.id] == nil {
                 let fallback = item.id == .trash ? "trash" : item.pin?.kind == .folder ? "folder.fill" : item.pin?.kind == .file ? "doc" : "app"
-                let artwork = icon(item) ?? NSImage(systemSymbolName:fallback,accessibilityDescription:nil).flatMap(SpatialDockIconRaster.image)
+                let artwork = icon(item) ?? SpatialDockIconRaster.fallbackSymbol(fallback)
                 let tile = SpatialDockTile(image:artwork,title:label)
                 tile.invoked = { [weak self] in self?.invoke(item.id,menu:false) }
                 tiles[item.id] = tile
@@ -844,6 +874,16 @@ final class SpatialDockBarView: NSView, NSDraggingSource {
     /// hit area, hover state, accessibility focus and neighboring glass.
     func updateTrashPicture(_ picture: CGImage?) {
         tiles[.trash]?.updatePicture(picture)
+    }
+
+    /// Artwork-only async icon swap: updates existing tiles in place when
+    /// background icon resolution completes without recalculating rail geometry.
+    func updateTilePictures(_ resolver: (SpatialDockRailItem) -> CGImage?) {
+        for item in shown {
+            if let picture = resolver(item) {
+                tiles[item.id]?.updatePicture(picture)
+            }
+        }
     }
 
     #if DEBUG

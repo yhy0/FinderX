@@ -246,6 +246,7 @@ private final class LinkedWindowDividerBridgeView: NSView {
     var onPointerHover: ((Bool) -> Void)?
 
     private let pointerGlowLayer = CAGradientLayer()
+    private let restingSheenLayer = CALayer()
 
     private let capsuleView = FloatingGlassPillView(cornerRadius: 6, enablesRimGlint: true)
     private let reduceTransparencyLayer = CALayer()
@@ -302,6 +303,11 @@ private final class LinkedWindowDividerBridgeView: NSView {
         pointerGlowLayer.endPoint = CGPoint(x: 1, y: 1)
         pointerGlowLayer.opacity = 0
 
+        restingSheenLayer.cornerCurve = .continuous
+        restingSheenLayer.cornerRadius = 1.5
+        layer?.addSublayer(restingSheenLayer)
+
+        capsuleView.alphaValue = 0
         addSubview(capsuleView)
         capsuleView.wantsLayer = true
 
@@ -383,15 +389,26 @@ private final class LinkedWindowDividerBridgeView: NSView {
         let capsuleRect = currentCapsuleFrame()
         let cornerRadius = min(capsuleRect.width, capsuleRect.height) * 0.5
 
+        let isResting = (state == .resting)
+        let clampedState: Bool
+        if case .dragging(let c) = state { clampedState = c } else { clampedState = false }
+        let targetCapsuleAlpha: CGFloat = isResting ? 0.0 : (clampedState ? 0.62 : 1.0)
+        let sheenRect = currentRestingSheenFrame()
+
         let applyLayout = {
+            self.restingSheenLayer.frame = sheenRect
+            self.restingSheenLayer.cornerRadius = min(sheenRect.width, sheenRect.height) * 0.5
+            self.restingSheenLayer.opacity = isResting ? 1.0 : 0.0
             self.capsuleView.frame = capsuleRect
             self.capsuleView.setCornerRadius(cornerRadius)
+            self.capsuleView.alphaValue = targetCapsuleAlpha
             self.reduceTransparencyLayer.frame = self.capsuleView.contentContainer.bounds
             self.reduceTransparencyLayer.cornerRadius = cornerRadius
             self.reduceTransparencyLayer.cornerCurve = .continuous
             self.contrastBorderLayer.frame = self.capsuleView.bounds
             self.contrastBorderLayer.cornerRadius = cornerRadius
             self.contrastBorderLayer.cornerCurve = .continuous
+            self.gripDotsLayer.opacity = isResting ? 0.0 : 1.0
             self.layoutGripDots(in: capsuleRect)
             self.layoutRatioBadge(capsuleRect: capsuleRect)
         }
@@ -411,16 +428,12 @@ private final class LinkedWindowDividerBridgeView: NSView {
         }
 
         let isDraggingState: Bool
-        let clamped: Bool
-        if case .dragging(let c) = state {
+        if case .dragging = state {
             isDraggingState = true
-            clamped = c
         } else {
             isDraggingState = false
-            clamped = false
         }
         capsuleView.setSoftAccentTint(isDraggingState, color: .controlAccentColor, animated: duration > 0)
-        capsuleView.alphaValue = clamped ? 0.62 : 1.0
         refreshAppearance()
         window?.invalidateCursorRects(for: self)
     }
@@ -486,20 +499,35 @@ private final class LinkedWindowDividerBridgeView: NSView {
 
     // MARK: - Geometry Helpers
 
+    private func currentRestingSheenFrame() -> CGRect {
+        let maxLength = max(28, min(presentation.spanLength - 24, 40))
+        let thickness: CGFloat = 3.0
+        let length: CGFloat = min(36, maxLength)
+        let size = presentation.orientation == .verticalSeam
+            ? CGSize(width: thickness, height: length)
+            : CGSize(width: length, height: thickness)
+        return CGRect(
+            x: (bounds.midX - size.width * 0.5).rounded(),
+            y: (bounds.midY - size.height * 0.5).rounded(),
+            width: size.width,
+            height: size.height
+        )
+    }
+
     private func currentCapsuleFrame() -> CGRect {
-        let maxLength = max(48, min(presentation.spanLength - 16, 120))
+        let maxLength = max(48, min(presentation.spanLength - 16, 108))
         let thickness: CGFloat
         let length: CGFloat
         switch visualState {
         case .resting:
-            thickness = 12
-            length = min(56, maxLength)
+            thickness = 8
+            length = min(42, maxLength)
         case .hover:
-            thickness = 14
-            length = min(112, maxLength)
+            thickness = 12
+            length = min(84, maxLength)
         case .dragging:
-            thickness = 15
-            length = min(116, maxLength)
+            thickness = 13
+            length = min(92, maxLength)
         }
         let size = presentation.orientation == .verticalSeam
             ? CGSize(width: thickness, height: length)
@@ -512,10 +540,22 @@ private final class LinkedWindowDividerBridgeView: NSView {
         )
     }
 
-    /// Hit / hover geometry is exactly the glass capsule (plus the fixed hot-zone
-    /// padding applied by callers). No wing shapes extend beyond the pill.
+    /// Hit / hover geometry keeps a comfortable target even while the resting
+    /// visual is an ultra-light hairline glass sheen.
     private func currentBridgeFrame() -> CGRect {
-        currentCapsuleFrame()
+        let cap = currentCapsuleFrame()
+        if visualState == .resting {
+            let size = presentation.orientation == .verticalSeam
+                ? CGSize(width: 12, height: 56)
+                : CGSize(width: 56, height: 12)
+            return CGRect(
+                x: (bounds.midX - size.width * 0.5).rounded(),
+                y: (bounds.midY - size.height * 0.5).rounded(),
+                width: size.width,
+                height: size.height
+            )
+        }
+        return cap
     }
 
     private func layoutGripDots(in capsuleRect: CGRect) {
@@ -577,7 +617,17 @@ private final class LinkedWindowDividerBridgeView: NSView {
             if case .dragging = visualState { isDrag = true } else { isDrag = false }
             let isHover = visualState == .hover
 
-            let dotAlpha: CGFloat = isDrag ? 0.90 : (isHover ? 0.68 : 0.42)
+            let sheenColor: NSColor
+            if increaseContrast {
+                sheenColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.50 : 0.40)
+            } else {
+                sheenColor = isDark
+                    ? NSColor.white.withAlphaComponent(0.22)
+                    : NSColor.black.withAlphaComponent(0.14)
+            }
+            restingSheenLayer.backgroundColor = sheenColor.cgColor
+
+            let dotAlpha: CGFloat = isDrag ? 0.90 : (isHover ? 0.68 : 0.0)
             let dotColor = isDrag ? NSColor.controlAccentColor : NSColor.labelColor
             gripDotsLayer.fillColor = dotColor.withAlphaComponent(dotAlpha).cgColor
 

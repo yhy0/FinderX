@@ -1030,17 +1030,33 @@ enum SpatialDockSpaceScope {
     /// Explicit-click worker path. Read every known ordinary workspace order
     /// before resolving a source, and stop rather than infer no window from
     /// an incomplete inventory or changing Space topology.
+    private final class OrdinaryMetadataBox: @unchecked Sendable {
+        var value: WindowMetadata?
+    }
+
     static func ordinaryInventory(displays: [SpatialDockDisplay], pid: pid_t) -> SpatialDockOrdinaryInventory? {
         guard pid > 0, let desktops = topology(displays:displays) else { return nil }
         let fullscreen = Set(desktops.flatMap(\.fullscreenIDs))
         let ordinary = Set(desktops.flatMap(\.ordinaryIDs)).subtracting(fullscreen)
         guard !ordinary.isEmpty else { return nil }
+        // Run read-only CGWindowList metadata concurrently with per-Space
+        // workspaceWindowOrder queries, then confirm Space topology stability.
+        let metadataBox = OrdinaryMetadataBox()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            metadataBox.value = windowMetadata(regularPIDs: [pid], collectLayerZeroOwnership: true)
+            group.leave()
+        }
         var orders: [UInt64:[CGWindowID]] = [:]
+        var ordersComplete = true
         for id in ordinary.sorted() {
-            guard let order = workspaceWindowOrder(spaceID:id) else { return nil }
+            guard let order = workspaceWindowOrder(spaceID:id) else { ordersComplete = false; break }
             orders[id] = order
         }
-        guard let metadata = windowMetadata(regularPIDs:[pid],collectLayerZeroOwnership:true),
+        group.wait()
+        guard ordersComplete,
+              let metadata = metadataBox.value,
               topology(displays:displays) == desktops else { return nil }
         // Read the system preference only for this explicit-click inventory;
         // no preference writes, polling or Stage Manager toggling.

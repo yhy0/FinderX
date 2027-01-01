@@ -24,6 +24,11 @@ final class SpatialDockController {
     private var folderBrowserGeneration:UInt64=0
     private var pins: [SpatialDockPin]?
     private var pinIcons: [String: CGImage] = [:]
+    private let iconQueue = DispatchQueue(label: "com.local.FinderX.spatialDock.icons", qos: .userInitiated)
+    private var pendingPinIconPaths: Set<String> = []
+    private var pendingAppIconPIDs: Set<pid_t> = []
+    private var unresolvedPinIconPaths: Set<String> = []
+    private var unresolvedAppIconPIDs: Set<pid_t> = []
     private var lastSnapshot: SpatialDockSnapshot?
     // Separate pixels from authority; even while a provisional picture is
     // visible the old accepted model remains the identity watchdog baseline.
@@ -511,6 +516,7 @@ final class SpatialDockController {
                 pins = SpatialDockPinsStore.replacingNativeFinder(in:imported,with:own)
                 if pins != imported { pinStore.save(pins ?? []) }
             } else { pins = imported }
+            prewarmPinIcons(pins ?? [])
         }
         folderStacks.didChange = { [weak self] in
             guard let self, self.shouldRun, self.spaceTransition == nil, !self.menuOpen,
@@ -711,6 +717,8 @@ final class SpatialDockController {
             panels.removeAll()
             icons.removeAll(); lastDisplayGeometry=[]; appIdentities.removeAll(); applications.removeAll()
             pinIcons.removeAll(); pins=nil; lastSnapshot=nil
+            pendingPinIconPaths.removeAll(); pendingAppIconPIDs.removeAll()
+            unresolvedPinIconPaths.removeAll(); unresolvedAppIconPIDs.removeAll()
         }
     }
 
@@ -1361,7 +1369,7 @@ final class SpatialDockController {
         SpatialNativeDockVisibility.shared.setDesired(false)
     }
 
-    private func probeNativeTiles() {
+    private func probeNativeTiles(force: Bool = false) {
         // 复用现有节拍并在独立 utility 队列执行有界 AX IPC；空闲或面板隐藏时大幅降低唤醒频率。
         let now = ProcessInfo.processInfo.systemUptime
         let burst = isIdentityBurstActive
@@ -1374,8 +1382,8 @@ final class SpatialDockController {
             minInterval = 3.0
         }
         guard refreshTimer != nil, shouldRun, !nativeTileProbeInFlight,
-              hasVisiblePanel || burst,
-              now - nativeTileLastProbe >= minInterval else { return }
+              force || hasVisiblePanel || burst,
+              force || now - nativeTileLastProbe >= minInterval else { return }
         nativeTileProbeInFlight = true
         nativeTileLastProbe = now
         let generation = nativeTileGeneration
@@ -1675,26 +1683,126 @@ final class SpatialDockController {
         return art
     }
 
+    private func cachedIconOnly(for entry: SpatialDockRailItem) -> CGImage? {
+        if let pin = entry.pin {
+            if pin.kind == .folder, pin.folderStyle?.display != .folder,
+               let stack = folderStacks.preview(pin) { return stack }
+            return pinIcons[pin.path]
+        }
+        if entry.id == .trash { return trashArtwork() }
+        if entry.nativeBackgroundRunning, let candidate = entry.pinCandidate {
+            return pinIcons[candidate.path]
+        }
+        guard let pid = entry.group?.pid ?? entry.unifiedPIDs.first ?? entry.attentionOnlyPID else { return nil }
+        return icons[pid]
+    }
+
+    private func prewarmPinIcons(_ pinList: [SpatialDockPin]) {
+        let paths = pinList.compactMap { pin -> String? in
+            if pin.kind == .folder, pin.folderStyle?.display != .folder { return nil }
+            guard pinIcons[pin.path] == nil,
+                  !pendingPinIconPaths.contains(pin.path),
+                  !unresolvedPinIconPaths.contains(pin.path) else { return nil }
+            return pin.path
+        }
+        guard !paths.isEmpty else { return }
+        schedulePinIconBatch(paths)
+    }
+
+    private func schedulePinIconBatch(_ paths: [String]) {
+        let unique = paths.filter { path in
+            pinIcons[path] == nil && !unresolvedPinIconPaths.contains(path) && pendingPinIconPaths.insert(path).inserted
+        }
+        guard !unique.isEmpty else { return }
+        let current = lifecycle
+        iconQueue.async { [weak self] in
+            var loaded: [String: CGImage] = [:]
+            var missing: [String] = []
+            for path in unique {
+                if let img = SpatialDockIconRaster.backgroundImage(forFile: path) {
+                    loaded[path] = img
+                } else {
+                    missing.append(path)
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self, self.lifecycle == current, self.shouldRun else { return }
+                for path in unique { self.pendingPinIconPaths.remove(path) }
+                for (path, img) in loaded { self.pinIcons[path] = img }
+                for path in missing { self.unresolvedPinIconPaths.insert(path) }
+                guard !loaded.isEmpty else { return }
+                for panel in self.panels.values {
+                    panel.bar.updateTilePictures { [weak self] item in self?.cachedIconOnly(for: item) }
+                }
+            }
+        }
+    }
+
+    private func scheduleAppIconLoad(pid: pid_t, bundlePath: String?) {
+        guard icons[pid] == nil,
+              !unresolvedAppIconPIDs.contains(pid),
+              pendingAppIconPIDs.insert(pid).inserted else { return }
+        let current = lifecycle
+        if let bundlePath {
+            iconQueue.async { [weak self] in
+                let img = SpatialDockIconRaster.backgroundImage(forFile: bundlePath)
+                DispatchQueue.main.async {
+                    guard let self, self.lifecycle == current, self.shouldRun else { return }
+                    self.pendingAppIconPIDs.remove(pid)
+                    if let img {
+                        self.icons[pid] = img
+                        if self.pinIcons[bundlePath] == nil { self.pinIcons[bundlePath] = img }
+                        for panel in self.panels.values {
+                            panel.bar.updateTilePictures { [weak self] item in self?.cachedIconOnly(for: item) }
+                        }
+                    } else {
+                        self.unresolvedAppIconPIDs.insert(pid)
+                    }
+                }
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lifecycle == current, self.shouldRun else { return }
+                self.pendingAppIconPIDs.remove(pid)
+                let value: CGImage? = autoreleasepool {
+                    NSRunningApplication(processIdentifier: pid)?.icon.flatMap(SpatialDockIconRaster.image)
+                }
+                if let value {
+                    self.icons[pid] = value
+                    for panel in self.panels.values {
+                        panel.bar.updateTilePictures { [weak self] item in self?.cachedIconOnly(for: item) }
+                    }
+                } else {
+                    self.unresolvedAppIconPIDs.insert(pid)
+                }
+            }
+        }
+    }
+
     private func icon(for entry: SpatialDockRailItem) -> CGImage? {
         if let pin = entry.pin {
             if pin.kind == .folder, pin.folderStyle?.display != .folder,
                let stack = folderStacks.preview(pin) { return stack }
             if let cached = pinIcons[pin.path] { return cached }
-            let value: CGImage? = autoreleasepool { SpatialDockIconRaster.image(NSWorkspace.shared.icon(forFile:pin.path)) }
-            pinIcons[pin.path] = value
-            return value
+            schedulePinIconBatch([pin.path])
+            return nil
         }
         if entry.id == .trash { return trashArtwork() }
-        if entry.nativeBackgroundRunning, let candidate=entry.pinCandidate {
-            if let cached=pinIcons[candidate.path] {return cached}
-            let value = autoreleasepool { SpatialDockIconRaster.image(NSWorkspace.shared.icon(forFile:candidate.path)) }
-            pinIcons[candidate.path]=value
-            return value
+        if entry.nativeBackgroundRunning, let candidate = entry.pinCandidate {
+            if let cached = pinIcons[candidate.path] { return cached }
+            schedulePinIconBatch([candidate.path])
+            return nil
         }
         guard let pid = entry.group?.pid ?? entry.unifiedPIDs.first ?? entry.attentionOnlyPID else { return nil }
         if let cached = icons[pid] { return cached }
-        let value: CGImage? = autoreleasepool { NSRunningApplication(processIdentifier:pid)?.icon.flatMap(SpatialDockIconRaster.image) }
-        icons[pid] = value; return value
+        let bundlePath = applications.first(where: { $0.pid == pid })?.path
+            ?? NSRunningApplication(processIdentifier: pid)?.bundleURL?.path
+        if let bundlePath, let cachedPin = pinIcons[bundlePath] {
+            icons[pid] = cachedPin
+            return cachedPin
+        }
+        scheduleAppIconLoad(pid: pid, bundlePath: bundlePath)
+        return nil
     }
 
     private func pin(_ pin:SpatialDockPin,before:SpatialDockRailID?) {
@@ -2289,6 +2397,12 @@ final class SpatialDockController {
               let app = NSRunningApplication(processIdentifier: pid) else {
             if !rows.isEmpty { rows.append(.divider) }
             rows.append(RailMenuEntry(title:L("打开","Open"),action:open))
+            if item.nativeBackgroundRunning {
+                let path = (item.pin ?? item.pinCandidate)?.path
+                rows.append(RailMenuEntry(title: L("停止在后台运行", "Stop Running in Background")) { [weak self] in
+                    self?.stopNativeBackground(item, path: path)
+                })
+            }
             return rows
         }
 
@@ -2447,6 +2561,112 @@ final class SpatialDockController {
     /// A native-only app is a presentation launcher, not a process/window
     /// identity. Refresh real regular-app inventory at the explicit click;
     /// never send a move/activation request to a guessed background helper.
+    /// Native Dock keeps recent documents, Options, Open, and
+    /// "Stop Running in Background" for LaunchServices background tiles.
+    /// Spatial Dock must mirror that full menu when the native Dock is hidden.
+    private func presentNativeBackgroundMenu(_ entry: SpatialDockRailItem, in panel: SpatialDockPanel, anchor: NSPoint) {
+        guard shouldRun, spaceTransition == nil, panels[panel.displayID] === panel else { return }
+        let current = lifecycle
+        let bundleID = appBundleID(for: entry)
+        let appURL = appBundleURL(for: entry)
+        let path: String? = {
+            if case let .nativeBackground(value) = entry.id { return value }
+            return (entry.pin ?? entry.pinCandidate)?.path
+        }()
+        let panelID = panel.displayID
+        SpatialDockContextMenuService.loadPayload(bundleIdentifier: bundleID, runningPID: nil) { [weak self] payload in
+            guard let self, self.lifecycle == current, self.shouldRun, self.spaceTransition == nil,
+                  let panel = self.panels[panelID], self.panels[panelID] === panel else { return }
+            self.showMenu(entry.title,
+                          entries: self.nativeBackgroundMenuEntries(entry,
+                                                                    in: panel,
+                                                                    recentDocuments: payload.recentDocuments,
+                                                                    appURL: appURL,
+                                                                    path: path),
+                          in: panel, anchor: anchor, anchorID: entry.id)
+        }
+    }
+
+    private func nativeBackgroundMenuEntries(_ entry: SpatialDockRailItem,
+                                             in panel: SpatialDockPanel,
+                                             recentDocuments: [URL],
+                                             appURL: URL?,
+                                             path: String?) -> [RailMenuEntry] {
+        var options = pinMenu(entry)
+        if let pin = entry.pin ?? entry.pinCandidate {
+            options.append(RailMenuEntry(title: L("在访达中显示", "Show in Finder")) {
+                FileActions.revealInFinder([pin.url])
+            })
+            if pin.kind == .application {
+                options.append(RailMenuEntry(title: L("登录项设置…", "Login Items Settings…")) {
+                    LaunchAtLoginManager.openLoginItemsSettings()
+                })
+            }
+        }
+
+        let layout = SpatialDockNativeBackgroundMenuLayout.rows(
+            recentNames: recentDocuments.map(\.lastPathComponent),
+            includesOptions: !options.isEmpty
+        )
+        var rows: [RailMenuEntry] = []
+        var recentIndex = 0
+        for item in layout {
+            switch item {
+            case .recent(_):
+                guard recentIndex < recentDocuments.count else { continue }
+                let url = recentDocuments[recentIndex]
+                recentIndex += 1
+                rows.append(contentsOf: self.recentDocumentEntries(urls: [url], appURL: appURL))
+            case .divider:
+                rows.append(.divider)
+            case .options:
+                rows.append(RailMenuEntry(title: L("选项", "Options"), children: options))
+            case .open:
+                rows.append(RailMenuEntry(title: L("打开", "Open")) { [weak self, weak panel] in
+                    guard let self, let panel else { return }
+                    if case .nativeBackground = entry.id {
+                        self.openNativeBackground(entry, in: panel)
+                    } else {
+                        self.open(entry)
+                    }
+                })
+            case .stop:
+                rows.append(RailMenuEntry(title: L("停止在后台运行", "Stop Running in Background")) { [weak self] in
+                    self?.stopNativeBackground(entry, path: path)
+                })
+            }
+        }
+        return rows
+    }
+
+    private func stopNativeBackground(_ entry: SpatialDockRailItem, path: String?) {
+        guard shouldRun else { return }
+        let resolvedPath = path
+            ?? (entry.pin ?? entry.pinCandidate)?.path
+            ?? {
+                if case let .nativeBackground(value) = entry.id { return value }
+                return nil
+            }()
+        guard let resolvedPath else { return }
+        let bundleID = (entry.pin ?? entry.pinCandidate)?.bundleID ?? appBundleID(for: entry)
+        let stopped = SpatialDockNativeBackgroundPolicy.stopRunningInBackground(
+            path: resolvedPath,
+            bundleID: bundleID,
+            onComplete: { [weak self] in
+                guard let self, self.shouldRun else { return }
+                self.probeNativeTiles(force: true)
+                self.requestRefresh()
+            }
+        )
+        DebugLog.info("SpatialDock", "nativeBackgroundStop path=\(resolvedPath) stopped=\(stopped.count) pids=\(stopped)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.shouldRun else { return }
+            self.probeNativeTiles(force: true)
+            self.requestRefresh()
+        }
+        requestRefresh()
+    }
+
     private func openNativeBackground(_ entry:SpatialDockRailItem,in panel:SpatialDockPanel) {
         guard shouldRun,spaceTransition == nil,panels[panel.displayID] === panel else{return}
         let regular = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.activationPolicy == .regular }.map {
@@ -2492,14 +2712,10 @@ final class SpatialDockController {
         DebugLog.info("SpatialDock","railClickRoute pid=\(entry.appPID ?? 0) menu=\(forceMenu) fullscreen=\(panel.isFullscreenReveal)")
         if case .nativeBackground = entry.id {
             if forceMenu {
-                var rows=[RailMenuEntry(title:L("打开","Open")){[weak self,weak panel] in
-                    guard let self,let panel else{return}
-                    self.openNativeBackground(entry,in:panel)
-                }]
-                let pins=pinMenu(entry)
-                if !pins.isEmpty {rows += [.divider]+pins}
-                showMenu(entry.title,entries:rows,in:panel,anchor:anchor,anchorID:entry.id)
-            } else {openNativeBackground(entry,in:panel)}
+                presentNativeBackgroundMenu(entry, in: panel, anchor: anchor)
+            } else {
+                openNativeBackground(entry, in: panel)
+            }
             return
         }
         if let pid=entry.attentionOnlyPID {
@@ -2558,6 +2774,13 @@ final class SpatialDockController {
                 return
             }
             if entry.pin?.kind == .application || entry.isUnifiedApplication {
+                // A pinned tile can still be LaunchServices-background-only.
+                // Reuse the native background menu (Options / Stop) instead of
+                // the cold-start Open+Options shell that omits Stop.
+                if entry.nativeBackgroundRunning, runningPID(for: entry) == nil {
+                    presentNativeBackgroundMenu(entry, in: panel, anchor: anchor)
+                    return
+                }
                 let token = index.beginInteraction()
                 let current = lifecycle
                 let bundleID = appBundleID(for: entry)

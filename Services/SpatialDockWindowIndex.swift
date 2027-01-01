@@ -125,6 +125,13 @@ enum SpatialDockPinnedMotionPolicy {
 /// Only generic app-tile clicks may open a proven parked singleton through
 /// LaunchServices. A small real window is not a Stage Manager thumbnail.
 enum SpatialDockParkedNativeFocusPolicy {
+    static let freshInventoryReuseWindow: TimeInterval = 0.12
+
+    static func canReuseFreshInventory(collectedAt: TimeInterval, now: TimeInterval,
+                                       maxAge: TimeInterval = freshInventoryReuseWindow,
+                                       topologyMatches: Bool) -> Bool {
+        topologyMatches && now >= collectedAt && (now - collectedAt) < maxAge
+    }
     static func isThumbnail(native: CGRect, ax: CGRect) -> Bool {
         let values = [native.width, native.height, ax.width, ax.height]
         return values.allSatisfy { $0.isFinite && $0 > 0 } &&
@@ -1849,7 +1856,8 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
             guard let inventory = SpatialDockSpaceScope.ordinaryInventory(displays: displays, pid: pid) else {
                 unavailable("inventory"); return
             }
-            DebugLog.info("SpatialDock", "pinnedHereInventoryReady pid=\(pid) ms=\(Int((ProcessInfo.processInfo.systemUptime-inventoryStarted)*1000)) records=\(inventory.records.count)")
+            let inventoryCompletedAt = ProcessInfo.processInfo.systemUptime
+            DebugLog.info("SpatialDock", "pinnedHereInventoryReady pid=\(pid) ms=\(Int((inventoryCompletedAt-inventoryStarted)*1000)) records=\(inventory.records.count)")
             guard isInteractionCurrent(token) else {
                 DebugLog.info("SpatialDock","pinnedContextRejected pid=\(pid) token=\(token) reason=supersededDuringInventory")
                 DispatchQueue.main.async { completion(.contextChanged) }; return
@@ -1964,6 +1972,7 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
                                 // path; any missing evidence retains exact AX.
                                 if allowParkedNativeFocus, moveMode != nil, app.activationPolicy == .regular,
                                    self.tryParkedNativeFocus(target, handle: handle, initial: inventory,
+                                            initialCollectedAt: inventoryCompletedAt,
                                             app: app, display: display, displays: displays, space: space,
                                             expected: expectedIdentity, token: token, completion: completion) {
                                     return
@@ -2283,7 +2292,8 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
     /// compatibility fallback. Fail closed to exact AX before issuing any
     /// command. A native request already issued is terminal for that click.
     private func tryParkedNativeFocus(_ target: SpatialDockWindow, handle: AXUIElement,
-                                      initial: SpatialDockOrdinaryInventory, app: NSRunningApplication,
+                                      initial: SpatialDockOrdinaryInventory, initialCollectedAt: TimeInterval,
+                                      app: NSRunningApplication,
                                       display: CGDirectDisplayID, displays: [SpatialDockDisplay], space: UInt64,
                                       expected: SpatialDockProcessIdentity, token: UInt64,
                                       completion: @escaping @MainActor @Sendable (SpatialDockPinnedHereResult) -> Void) -> Bool {
@@ -2332,8 +2342,19 @@ final class SpatialDockWindowIndex: @unchecked Sendable {
               AXUIElementGetPid(focused,&focusedOwner) == .success,focusedOwner == pid,
               SpatialDockAXWindowID.read(focused) == wid else { return false }
         proofStage = "nativeInventory"
-        guard ProcessInfo.processInfo.systemUptime < deadline, isInteractionCurrent(token),
-              let fresh = SpatialDockSpaceScope.ordinaryInventory(displays:displays,pid:pid) else { return false }
+        let inventoryNow = ProcessInfo.processInfo.systemUptime
+        guard inventoryNow < deadline, isInteractionCurrent(token) else { return false }
+        let fresh: SpatialDockOrdinaryInventory
+        if SpatialDockParkedNativeFocusPolicy.canReuseFreshInventory(
+            collectedAt: initialCollectedAt,
+            now: inventoryNow,
+            topologyMatches: SpatialDockSpaceScope.topology(displays: displays) == initial.desktops
+        ) {
+            fresh = initial
+        } else {
+            guard let reread = SpatialDockSpaceScope.ordinaryInventory(displays: displays, pid: pid) else { return false }
+            fresh = reread
+        }
         proofStage = "singletonMembership"
         guard
               SpatialDockParkedNativeFocusPolicy.singleton(inventory:fresh,pid:pid,id:wid,display:display,space:space,

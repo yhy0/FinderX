@@ -464,4 +464,724 @@ final class LinkedWindowTilingTests: XCTestCase {
         let app = surface(8, owner: "Finder X", bundle: "com.local.FinderX", 144, 68, 1467, 972)
         XCTAssertFalse(LinkedWindowTiling.isExcludedFromDividerDetection(app, stageManagerOverlayFrames: overlays, stageManagerEnabled: true))
     }
+    func testSplitShellGroupsConnectedSeamsIntoOneTray() {
+        let left = CGRect(x: 0, y: 0, width: 500, height: 800)
+        let topRight = CGRect(x: 512, y: 406, width: 500, height: 394)
+        let bottomRight = CGRect(x: 512, y: 0, width: 500, height: 394)
+        let separateA = CGRect(x: 1400, y: 0, width: 300, height: 400)
+        let separateB = CGRect(x: 1712, y: 0, width: 300, height: 400)
+        let groups = LinkedWindowSplitShellGrouping.groups(from: [
+            .init(display: 1, tiles: [1: left, 2: topRight]),
+            .init(display: 1, tiles: [2: topRight, 3: bottomRight]),
+            .init(display: 1, tiles: [8: separateA, 9: separateB])
+        ])
+        XCTAssertEqual(groups.count, 2)
+        let three = groups.first { $0.windowIDs.count == 3 }
+        XCTAssertEqual(three?.windowIDs, [1, 2, 3])
+        XCTAssertEqual(three?.union, left.union(topRight).union(bottomRight))
+        let pair = groups.first { $0.windowIDs.count == 2 }
+        XCTAssertEqual(pair?.windowIDs, [8, 9])
+    }
+
+    func testSplitShellOuterRadiusIsConcentricWithWindowCorner() {
+        XCTAssertEqual(
+            LinkedWindowSplitShellMetrics.outerCornerRadius,
+            LinkedWindowSplitShellMetrics.windowCornerRadius + LinkedWindowSplitShellMetrics.inset
+        )
+        let union = CGRect(x: 100, y: 80, width: 900, height: 600)
+        let panel = LinkedWindowSplitShellMetrics.panelFrame(around: union)
+        let body = LinkedWindowSplitShellMetrics.bodyRect(inPanelSize: panel.size)
+        XCTAssertEqual(body.width, union.width + LinkedWindowSplitShellMetrics.inset * 2, accuracy: 0.01)
+        XCTAssertEqual(body.height, union.height + LinkedWindowSplitShellMetrics.inset * 2, accuracy: 0.01)
+        let path = LinkedWindowSplitShellShape.path(body: body)
+        XCTAssertFalse(path.isEmpty)
+        XCTAssertGreaterThan(path.boundingBox.maxY, body.maxY + 4)
+    }
+
+    func testLiveShellEvaluationTracksAttachedAndDetachesWhenPulledApart() {
+        let left = CGRect(x: 100, y: 100, width: 600, height: 500)
+        let right = CGRect(x: 712, y: 100, width: 600, height: 500)
+        let attached = LinkedWindowSplitShellGrouping.liveEvaluation(frames: [1: left, 2: right])
+        XCTAssertEqual(attached, .attached(union: left.union(right)))
+
+        // Pulling right window far away detaches cleanly so shell does not stretch.
+        let farRight = CGRect(x: 1100, y: 100, width: 600, height: 500)
+        let detached = LinkedWindowSplitShellGrouping.liveEvaluation(frames: [1: left, 2: farRight])
+        XCTAssertEqual(detached, .detached)
+    }
+
+    @MainActor
+    func testTopTabAnchorClampsInsideWorkAreaWhenEdgeFlushed() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let edgeUnion = workArea
+        let contentSize = CGSize(width: 66, height: 18)
+        let anchor = LinkedWindowSplitTabPanel.anchorFrame(for: edgeUnion, workArea: workArea, contentSize: contentSize)
+        // Content top (anchor.maxY - 14 padding) must remain inside visible workArea below menu bar.
+        let contentTop = anchor.maxY - 14
+        XCTAssertLessThanOrEqual(contentTop, workArea.maxY)
+        XCTAssertGreaterThan(contentTop, workArea.maxY - 24)
+        XCTAssertEqual(anchor.midX, workArea.midX, accuracy: 1.0)
+    }
+
+    func testLayoutPresetsComputeNonOverlappingFramesFor2And3And4Windows() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let twoCurrent: [CGWindowID: CGRect] = [
+            1: CGRect(x: 400, y: 550, width: 800, height: 380),
+            2: CGRect(x: 400, y: 158, width: 800, height: 380)
+        ]
+        XCTAssertEqual(LinkedWindowSplitLayoutPreset.inferredPreset(for: twoCurrent), .rows2)
+        let cols2 = LinkedWindowSplitLayoutPreset.columns2.targetFrames(
+            for: [1, 2], currentFrames: twoCurrent, workArea: workArea, gap: 12,
+            minimums: [1: CGSize(width: 600, height: 300), 2: CGSize(width: 600, height: 300)]
+        )
+        XCTAssertEqual(cols2.count, 2)
+        XCTAssertTrue(cols2[1]!.intersection(cols2[2]!).isNull)
+        XCTAssertEqual(cols2[2]!.minX - cols2[1]!.maxX, 12, accuracy: 1)
+
+        let threeCurrent: [CGWindowID: CGRect] = [
+            1: CGRect(x: 0, y: 0, width: 858, height: 1084),
+            2: CGRect(x: 870, y: 548, width: 858, height: 536),
+            3: CGRect(x: 870, y: 0, width: 858, height: 536)
+        ]
+        XCTAssertEqual(LinkedWindowSplitLayoutPreset.inferredPreset(for: threeCurrent), .mainAndStack3)
+        let bento = LinkedWindowSplitLayoutPreset.bento3.targetFrames(
+            for: [1, 2, 3], currentFrames: threeCurrent, workArea: workArea, gap: 12
+        )
+        XCTAssertEqual(bento.count, 3)
+        XCTAssertEqual(LinkedWindowSplitLayoutPreset.inferredPreset(for: bento), .bento3)
+
+        let fourCurrent: [CGWindowID: CGRect] = [
+            1: CGRect(x: 0, y: 548, width: 858, height: 536),
+            2: CGRect(x: 870, y: 548, width: 858, height: 536),
+            3: CGRect(x: 0, y: 0, width: 858, height: 536),
+            4: CGRect(x: 870, y: 0, width: 858, height: 536)
+        ]
+        let cols4 = LinkedWindowSplitLayoutPreset.columns4.targetFrames(
+            for: [1, 2, 3, 4], currentFrames: fourCurrent, workArea: workArea, gap: 12
+        )
+        XCTAssertEqual(cols4.count, 4)
+        XCTAssertEqual(LinkedWindowSplitLayoutPreset.inferredPreset(for: cols4), .columns4)
+    }
+
+    func testUnevenHeightLShapeContourHasNoEmptyVoid() {
+        // Left window tall (y: 120..980), right window shorter (y: 420..980) -> L-shape!
+        let left = CGRect(x: 100, y: 120, width: 720, height: 860)
+        let right = CGRect(x: 832, y: 420, width: 720, height: 560)
+        let contour = LinkedWindowSplitShellShape.contour(windowRects: [left, right])
+
+        // L-shape orthogonal outer boundary has 6 vertices (5 convex + 1 concave inner fillet)
+        XCTAssertEqual(contour.vertexCount, 6)
+        // Point inside left lower leg IS inside the glass contour
+        XCTAssertTrue(contour.path.contains(CGPoint(x: 400, y: 240)))
+        // Point inside right window IS inside the glass contour
+        XCTAssertTrue(contour.path.contains(CGPoint(x: 1100, y: 650)))
+        // Point in the empty void below the shorter right window MUST NOT be inside the glass!
+        XCTAssertFalse(contour.path.contains(CGPoint(x: 1150, y: 240)))
+        // Top tab sits along the shared top edge (maxY + inset)
+        XCTAssertEqual(contour.topTabAnchor.topY, 980 + LinkedWindowSplitShellMetrics.inset, accuracy: 2.5)
+        XCTAssertEqual(contour.topTabAnchor.midX, (100 - 8 + 1552 + 8) * 0.5, accuracy: 3.0)
+    }
+
+    func testStaggeredSplitPlacesTopTabOnTopMostWindowAndHugsBoth() {
+        // Left window higher (y: 300..960), right window lower (y: 120..760)
+        let left = CGRect(x: 100, y: 300, width: 640, height: 660)
+        let right = CGRect(x: 752, y: 120, width: 640, height: 640)
+        let contour = LinkedWindowSplitShellShape.contour(windowRects: [left, right])
+
+        XCTAssertEqual(contour.vertexCount, 8)
+        // Void below left window is excluded
+        XCTAssertFalse(contour.path.contains(CGPoint(x: 350, y: 180)))
+        // Void above right window is excluded
+        XCTAssertFalse(contour.path.contains(CGPoint(x: 1100, y: 880)))
+        // Top tab sits centered on the higher left window's top edge
+        XCTAssertEqual(contour.topTabAnchor.topY, 960 + LinkedWindowSplitShellMetrics.inset, accuracy: 2.5)
+        XCTAssertEqual(contour.topTabAnchor.midX, left.midX, accuracy: 3.0)
+    }
+
+    func testContourComputationIsFastEnoughFor60HzDragTracking() {
+        let left = CGRect(x: 100, y: 120, width: 720, height: 860)
+        let right = CGRect(x: 832, y: 420, width: 720, height: 560)
+        let start = CFAbsoluteTimeGetCurrent()
+        for i in 0..<100 {
+            let shiftedRight = right.offsetBy(dx: 0, dy: CGFloat(i % 10))
+            _ = LinkedWindowSplitShellShape.contour(windowRects: [left, shiftedRight])
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        // 100 contour calculations must take well under 100ms (< 1ms per frame)
+        XCTAssertLessThan(elapsedMs, 100.0, "100 contours took \(elapsedMs)ms")
+    }
+
+    func testHorizontalPresetWidensContainerFromNarrowVerticalStack() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let stacked: [CGWindowID: CGRect] = [
+            1: CGRect(x: 480, y: 514, width: 800, height: 380),
+            2: CGRect(x: 480, y: 122, width: 800, height: 380),
+        ]
+        let cols = LinkedWindowSplitLayoutPreset.columns2.targetFrames(
+            for: [1, 2],
+            currentFrames: stacked,
+            workArea: workArea,
+            gap: 12
+        )
+        let f1 = try! XCTUnwrap(cols[1])
+        let f2 = try! XCTUnwrap(cols[2])
+        XCTAssertGreaterThanOrEqual(f1.width, 790)
+        XCTAssertGreaterThanOrEqual(f2.width, 790)
+        XCTAssertEqual(f2.minX - f1.maxX, 12, accuracy: 2.0)
+        XCTAssertFalse(f1.intersects(f2))
+        XCTAssertGreaterThanOrEqual(f1.minX, workArea.minX)
+        XCTAssertLessThanOrEqual(f2.maxX, workArea.maxX)
+    }
+
+    // MARK: - v4 Tab Alignment, Preset Margins, & Top-Tab Group Drag Tests
+
+    @MainActor
+    func testCollapsedTabPillIsCenteredInsideGlassEarAndRetractsInLockstepNearMenuBar() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+
+        // 1. Comfortable breathing room below menu bar: full ear (12pt) + pill dead-centered in ear.
+        let comfortable = [
+            CGRect(x: 100, y: 120, width: 720, height: 860),
+            CGRect(x: 832, y: 120, width: 720, height: 860),
+        ]
+        let contourNormal = LinkedWindowSplitShellShape.contour(
+            windowRects: comfortable,
+            inOrigin: .zero,
+            maxTopY: workArea.maxY - 1
+        )
+        XCTAssertTrue(contourNormal.topTabAnchor.isVisible)
+        XCTAssertEqual(contourNormal.topTabAnchor.earHeight, LinkedWindowSplitShellMetrics.tabHeight, accuracy: 0.5)
+        let panelFrame = LinkedWindowSplitTabPanel.anchorFrame(
+            for: contourNormal.topTabAnchor,
+            workArea: workArea,
+            contentSize: CGSize(width: 66, height: 14),
+            expanded: false
+        )
+        // Panel midY MUST match earCenterY exactly (zero downward drift into window content).
+        XCTAssertEqual(panelFrame.midY, contourNormal.topTabAnchor.earCenterY, accuracy: 1.0)
+        XCTAssertEqual(panelFrame.midX, contourNormal.topTabAnchor.midX, accuracy: 1.0)
+        XCTAssertLessThanOrEqual(contourNormal.topTabAnchor.earTopY, workArea.maxY)
+
+        // 2. Window pushed flush against menu bar: ear + tab retract together in lockstep.
+        let flushTop = [
+            CGRect(x: 100, y: 120, width: 720, height: 964), // maxY == 1084 == workArea.maxY
+            CGRect(x: 832, y: 120, width: 720, height: 964),
+        ]
+        let contourFlush = LinkedWindowSplitShellShape.contour(
+            windowRects: flushTop,
+            inOrigin: .zero,
+            maxTopY: workArea.maxY - 1
+        )
+        XCTAssertFalse(contourFlush.topTabAnchor.isVisible)
+        XCTAssertEqual(contourFlush.topTabAnchor.earHeight, 0, accuracy: 0.01)
+    }
+
+    func testVerticalAndHorizontalPresetsReserveLiquidGlassOuterRimAndTopEarMargins() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        // Start from full edge-to-edge windows (worst case from user screenshot).
+        let fullScreenPair: [CGWindowID: CGRect] = [
+            1: CGRect(x: 0, y: 0, width: 860, height: 1084),
+            2: CGRect(x: 868, y: 0, width: 860, height: 1084),
+        ]
+
+        // Vertical (上下) preset
+        let rows = LinkedWindowSplitLayoutPreset.rows2.targetFrames(
+            for: [1, 2],
+            currentFrames: fullScreenPair,
+            workArea: workArea,
+            gap: LinkedWindowSplitShellMetrics.defaultPresetGap
+        )
+        let top = try! XCTUnwrap(rows[1])
+        let bot = try! XCTUnwrap(rows[2])
+        XCTAssertGreaterThanOrEqual(top.minX, workArea.minX + LinkedWindowSplitShellMetrics.inset)
+        XCTAssertLessThanOrEqual(top.maxX, workArea.maxX - LinkedWindowSplitShellMetrics.inset)
+        XCTAssertGreaterThanOrEqual(bot.minY, workArea.minY + LinkedWindowSplitShellMetrics.inset)
+        // Top margin leaves full room for outer glass rim + 12pt ear below menu bar.
+        XCTAssertLessThanOrEqual(
+            top.maxY,
+            workArea.maxY - LinkedWindowSplitShellMetrics.inset - LinkedWindowSplitShellMetrics.tabHeight
+        )
+        XCTAssertEqual(top.minY - bot.maxY, 12, accuracy: 1.0)
+        let vertContour = LinkedWindowSplitShellShape.contour(
+            windowRects: [top, bot],
+            inOrigin: .zero,
+            maxTopY: workArea.maxY - 1
+        )
+        XCTAssertTrue(vertContour.topTabAnchor.isVisible)
+        XCTAssertEqual(vertContour.topTabAnchor.earHeight, LinkedWindowSplitShellMetrics.tabHeight, accuracy: 0.5)
+
+        // Horizontal (左右) preset
+        let cols = LinkedWindowSplitLayoutPreset.columns2.targetFrames(
+            for: [1, 2],
+            currentFrames: fullScreenPair,
+            workArea: workArea,
+            gap: LinkedWindowSplitShellMetrics.defaultPresetGap
+        )
+        let left = try! XCTUnwrap(cols[1])
+        let right = try! XCTUnwrap(cols[2])
+        XCTAssertGreaterThanOrEqual(left.minX, workArea.minX + LinkedWindowSplitShellMetrics.inset)
+        XCTAssertLessThanOrEqual(right.maxX, workArea.maxX - LinkedWindowSplitShellMetrics.inset)
+        XCTAssertGreaterThanOrEqual(left.minY, workArea.minY + LinkedWindowSplitShellMetrics.inset)
+        XCTAssertLessThanOrEqual(
+            left.maxY,
+            workArea.maxY - LinkedWindowSplitShellMetrics.inset - LinkedWindowSplitShellMetrics.tabHeight
+        )
+        XCTAssertEqual(right.minX - left.maxX, 12, accuracy: 1.0)
+    }
+
+    func testTopTabClickVsDragThresholdAndClampedGroupTranslation() {
+        let start = CGPoint(x: 500, y: 900)
+        XCTAssertFalse(LinkedWindowSplitTabDragMath.isDrag(start: start, current: CGPoint(x: 502, y: 901)))
+        XCTAssertTrue(LinkedWindowSplitTabDragMath.isDrag(start: start, current: CGPoint(x: 504, y: 900)))
+        XCTAssertTrue(LinkedWindowSplitTabDragMath.isDrag(start: start, current: CGPoint(x: 500, y: 896)))
+
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let group: [CGWindowID: CGRect] = [
+            1: CGRect(x: 200, y: 200, width: 600, height: 700),
+            2: CGRect(x: 812, y: 200, width: 600, height: 700),
+        ]
+        // Dragging way above the menu bar must clamp so the top glass ear stays below workArea.maxY.
+        let clampedUp = LinkedWindowSplitTabDragMath.clampedTranslation(
+            rawDelta: CGPoint(x: 40, y: 500),
+            groupFrames: group,
+            workArea: workArea
+        )
+        let movedUp = LinkedWindowSplitTabDragMath.translatedFrames(group, by: clampedUp)
+        let maxTop = movedUp.values.map(\.maxY).max() ?? 0
+        XCTAssertLessThanOrEqual(
+            maxTop + LinkedWindowSplitShellMetrics.inset + LinkedWindowSplitShellMetrics.tabHeight,
+            workArea.maxY
+        )
+        // Sizes must never change during group translation.
+        XCTAssertEqual(movedUp[1]?.size, group[1]?.size)
+        XCTAssertEqual(movedUp[2]?.size, group[2]?.size)
+        XCTAssertEqual((movedUp[2]!.minX - movedUp[1]!.maxX), 12, accuracy: 0.01)
+    }
+
+    func testGroupDragTranslationSnapsFractionalDeltasToExactIntegers() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let group: [CGWindowID: CGRect] = [
+            1: CGRect(x: 200, y: 200, width: 600, height: 700),
+            2: CGRect(x: 812, y: 200, width: 600, height: 700),
+        ]
+        // Fractional pointer delta must snap to exact integer points so visual shell and AX writes agree 100%.
+        let clamped = LinkedWindowSplitTabDragMath.clampedTranslation(
+            rawDelta: CGPoint(x: 37.6, y: -24.4),
+            groupFrames: group,
+            workArea: workArea
+        )
+        XCTAssertEqual(clamped.x, 38)
+        XCTAssertEqual(clamped.y, -24)
+
+        // Fallback with empty workArea also snaps to exact integers.
+        let fallback = LinkedWindowSplitTabDragMath.clampedTranslation(
+            rawDelta: CGPoint(x: -11.7, y: 8.3),
+            groupFrames: group,
+            workArea: .zero
+        )
+        XCTAssertEqual(fallback.x, -12)
+        XCTAssertEqual(fallback.y, 8)
+
+        // translatedFrames snaps non-integer deltas directly and round-trips with zero drift.
+        let moved = LinkedWindowSplitTabDragMath.translatedFrames(group, by: CGPoint(x: 15.6, y: -9.4))
+        XCTAssertEqual(moved[1]?.origin, CGPoint(x: 216, y: 191))
+        XCTAssertEqual(moved[2]?.origin, CGPoint(x: 828, y: 191))
+        let roundTripped = LinkedWindowSplitTabDragMath.translatedFrames(moved, by: CGPoint(x: -15.6, y: 9.4))
+        XCTAssertEqual(roundTripped[1], group[1])
+        XCTAssertEqual(roundTripped[2], group[2])
+    }
+
+    func testExposedTopRimRectsCoverOnlyExposedGlassRimAndPreserveResizeClearance() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+
+        // 1. Side-by-side split: merges into one continuous top rim strip with 2pt clearance above windows.
+        let sideBySide = [
+            CGRect(x: 200, y: 200, width: 600, height: 700),
+            CGRect(x: 812, y: 200, width: 600, height: 700),
+        ]
+        let sideStrips = LinkedWindowSplitTabDragMath.exposedTopRimRects(for: sideBySide, workArea: workArea)
+        XCTAssertEqual(sideStrips.count, 1)
+        XCTAssertEqual(sideStrips[0].minX, 200, accuracy: 0.5)
+        XCTAssertEqual(sideStrips[0].maxX, 1412, accuracy: 0.5)
+        XCTAssertEqual(sideStrips[0].minY, 902, accuracy: 0.5)
+        XCTAssertEqual(sideStrips[0].maxY, 908, accuracy: 0.5)
+
+        // 2. Top-bottom split: bottom window's top edge is occluded by top window -> only top window gets a rim strip.
+        let topBottom = [
+            CGRect(x: 300, y: 550, width: 900, height: 350),
+            CGRect(x: 300, y: 188, width: 900, height: 350),
+        ]
+        let tbStrips = LinkedWindowSplitTabDragMath.exposedTopRimRects(for: topBottom, workArea: workArea)
+        XCTAssertEqual(tbStrips.count, 1)
+        XCTAssertEqual(tbStrips[0].minY, 902, accuracy: 0.5)
+        XCTAssertEqual(tbStrips[0].maxY, 908, accuracy: 0.5)
+
+        // 3. Uneven L-shaped split: both exposed top rims get separate tight strips.
+        let uneven = [
+            CGRect(x: 200, y: 200, width: 600, height: 700),
+            CGRect(x: 812, y: 200, width: 600, height: 500),
+        ]
+        let unevenStrips = LinkedWindowSplitTabDragMath.exposedTopRimRects(for: uneven, workArea: workArea)
+        XCTAssertEqual(unevenStrips.count, 2)
+        XCTAssertEqual(unevenStrips[0].minY, 902, accuracy: 0.5)
+        XCTAssertEqual(unevenStrips[1].minY, 702, accuracy: 0.5)
+
+        // 4. Window flush against menu bar (< 3pt clearance): returns empty so nothing protrudes into menu bar.
+        let flush = [CGRect(x: 200, y: 100, width: 900, height: 984)]
+        XCTAssertTrue(LinkedWindowSplitTabDragMath.exposedTopRimRects(for: flush, workArea: workArea).isEmpty)
+    }
+
+    @MainActor
+    func testCollapsedTopTabFitsCleanlyInsideGlassEarWithoutOvershoot() {
+        XCTAssertLessThanOrEqual(
+            LinkedWindowSplitTabPanel.collapsedSize.height,
+            LinkedWindowSplitShellMetrics.tabHeight
+        )
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let anchor = LinkedWindowSplitShellShape.TopTabAnchor(midX: 800, topY: 900, earHeight: 12, spanWidth: 1200)
+        let frame = LinkedWindowSplitTabPanel.anchorFrame(
+            for: anchor,
+            workArea: workArea,
+            contentSize: LinkedWindowSplitTabPanel.collapsedSize,
+            expanded: false
+        )
+        let contentMinY = frame.minY + 14
+        let contentMaxY = frame.maxY - 14
+        XCTAssertGreaterThanOrEqual(contentMinY, anchor.topY)
+        XCTAssertLessThanOrEqual(contentMaxY, anchor.earTopY)
+    }
+
+    // MARK: - Magnetic Drag-to-Split & Drop-Into-Group Tests
+
+    func testDragSnapClassificationDistinguishesMoveFromResizeAndClick() {
+        let initial = CGRect(x: 100, y: 200, width: 500, height: 600)
+        // Small click jitter < 4pt -> idle
+        XCTAssertEqual(
+            LinkedWindowDragSnapEngine.classifyDrag(
+                startPointer: CGPoint(x: 200, y: 780),
+                currentPointer: CGPoint(x: 202, y: 781),
+                initialWindowFrame: initial,
+                currentWindowFrame: initial.offsetBy(dx: 2, dy: 1)
+            ),
+            .idle
+        )
+        // Genuine move (origin shifts, size unchanged) -> moving
+        XCTAssertEqual(
+            LinkedWindowDragSnapEngine.classifyDrag(
+                startPointer: CGPoint(x: 200, y: 780),
+                currentPointer: CGPoint(x: 260, y: 780),
+                initialWindowFrame: initial,
+                currentWindowFrame: initial.offsetBy(dx: 60, dy: 0)
+            ),
+            .moving
+        )
+        // Edge resize (width changed by > 2pt) -> resizing (rejected)
+        XCTAssertEqual(
+            LinkedWindowDragSnapEngine.classifyDrag(
+                startPointer: CGPoint(x: 600, y: 500),
+                currentPointer: CGPoint(x: 640, y: 500),
+                initialWindowFrame: initial,
+                currentWindowFrame: CGRect(x: 100, y: 200, width: 540, height: 600)
+            ),
+            .resizing
+        )
+    }
+
+    func testDragSnapProximityEnterExitHysteresisAndFloatingUnionClamping() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let target = LinkedWindowDragSnapEngine.CandidateWindow(
+            id: 10,
+            frame: CGRect(x: 700, y: 220, width: 520, height: 600),
+            zOrder: 1
+        )
+
+        // 1. Enter horizontally (16pt gap, 100% overlap, 0% intersection) -> left of target
+        let nearLeft = CGRect(x: 164, y: 220, width: 520, height: 600)
+        let plan = LinkedWindowDragSnapEngine.evaluateProximity(
+            draggedID: 20,
+            draggedFrame: nearLeft,
+            candidates: [target],
+            workArea: workArea
+        )
+        XCTAssertNotNil(plan)
+        XCTAssertEqual(plan?.zone, .proximity(targetID: 10, direction: .left))
+        XCTAssertEqual(plan?.actionKind, .joinHorizontal)
+        XCTAssertEqual(plan?.resultingPreset, .columns2)
+
+        // Floating union container must stay floating (NOT forcibly stretched to full workArea) with 12pt gap!
+        let fLeft = try! XCTUnwrap(plan?.targetFrames[20])
+        let fRight = try! XCTUnwrap(plan?.targetFrames[10])
+        XCTAssertLessThan(fLeft.minX, fRight.minX)
+        XCTAssertEqual(fRight.minX - fLeft.maxX, 12, accuracy: 1.0)
+        XCTAssertLessThan(fRight.maxX - fLeft.minX, workArea.width - 200, "Must stay floating, not full-screen")
+        let canvas = LinkedWindowSplitShellMetrics.presetCanvas(in: workArea)
+        XCTAssertTrue(canvas.contains(fLeft))
+        XCTAssertTrue(canvas.contains(fRight))
+
+        // 2. Reject when overlap < 50%
+        let lowOverlap = CGRect(x: 164, y: 650, width: 520, height: 600) // overlap = 820 - 650 = 170 (< 300)
+        XCTAssertNil(
+            LinkedWindowDragSnapEngine.evaluateProximity(
+                draggedID: 20,
+                draggedFrame: lowOverlap,
+                candidates: [target],
+                workArea: workArea
+            )
+        )
+
+        // 3. Reject when area intersection >= 15% (dragging straight over the middle of target)
+        let overlappingMiddle = CGRect(x: 560, y: 220, width: 520, height: 600)
+        XCTAssertNil(
+            LinkedWindowDragSnapEngine.evaluateProximity(
+                draggedID: 20,
+                draggedFrame: overlappingMiddle,
+                candidates: [target],
+                workArea: workArea
+            )
+        )
+
+        // 4. Hysteresis exit: at gap = 34pt (> 24pt enter, <= 40pt exit), stays armed if previously armed, but won't enter fresh!
+        let hysteresisFrame = CGRect(x: 146, y: 220, width: 520, height: 600) // gap = 700 - 666 = 34
+        XCTAssertNil(
+            LinkedWindowDragSnapEngine.evaluateProximity(
+                draggedID: 20,
+                draggedFrame: hysteresisFrame,
+                candidates: [target],
+                workArea: workArea,
+                currentlyArmedZone: nil
+            )
+        )
+        let retained = LinkedWindowDragSnapEngine.evaluateProximity(
+            draggedID: 20,
+            draggedFrame: hysteresisFrame,
+            candidates: [target],
+            workArea: workArea,
+            currentlyArmedZone: .proximity(targetID: 10, direction: .left)
+        )
+        XCTAssertEqual(retained?.zone, .proximity(targetID: 10, direction: .left))
+
+        // 5. Beyond 40pt exit gap -> disarms cleanly
+        let farFrame = CGRect(x: 130, y: 220, width: 520, height: 600) // gap = 50
+        XCTAssertNil(
+            LinkedWindowDragSnapEngine.evaluateProximity(
+                draggedID: 20,
+                draggedFrame: farFrame,
+                candidates: [target],
+                workArea: workArea,
+                currentlyArmedZone: .proximity(targetID: 10, direction: .left)
+            )
+        )
+
+        // 6. Top / bottom ordering (AppKit Y increases upward)
+        let aboveTarget = CGRect(x: 700, y: 832, width: 520, height: 220) // gap = 832 - 820 = 12
+        let topPlan = LinkedWindowDragSnapEngine.evaluateProximity(
+            draggedID: 20,
+            draggedFrame: aboveTarget,
+            candidates: [target],
+            workArea: workArea
+        )
+        XCTAssertEqual(topPlan?.zone, .proximity(targetID: 10, direction: .top))
+        XCTAssertEqual(topPlan?.actionKind, .joinVertical)
+        XCTAssertEqual(topPlan?.resultingPreset, .rows2)
+        XCTAssertGreaterThan(topPlan!.targetFrames[20]!.minY, topPlan!.targetFrames[10]!.maxY)
+    }
+
+    func testDragSnapSpeedRejectionAndDwellArming() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let target = LinkedWindowDragSnapEngine.CandidateWindow(
+            id: 10,
+            frame: CGRect(x: 700, y: 220, width: 500, height: 600),
+            zOrder: 1
+        )
+        let initial = CGRect(x: 50, y: 220, width: 500, height: 600)
+        var session = LinkedWindowDragSnapEngine.Session(
+            draggedID: 20,
+            startPointer: CGPoint(x: 150, y: 800),
+            initialWindowFrame: initial,
+            startTimestamp: 10.0
+        )
+
+        // Fast pass-through (> 600pt/s): moves 140pt in 0.05s = 2800pt/s -> must NOT arm or pend!
+        let nearFrame = CGRect(x: 190, y: 220, width: 500, height: 600) // gap = 10pt
+        let fastResult = session.update(
+            pointer: CGPoint(x: 290, y: 800),
+            draggedFrame: nearFrame,
+            timestamp: 10.05,
+            candidates: [target],
+            existingGroups: [],
+            workArea: workArea
+        )
+        XCTAssertEqual(fastResult, .inactive)
+        XCTAssertNil(session.armedPlan)
+
+        // Slow down and dwell for 0.18s -> enters pending, then arms!
+        _ = session.update(
+            pointer: CGPoint(x: 291, y: 800),
+            draggedFrame: nearFrame,
+            timestamp: 10.22,
+            candidates: [target],
+            existingGroups: [],
+            workArea: workArea
+        )
+        XCTAssertNil(session.armedPlan, "Must still dwell before arming")
+
+        let armedResult = session.update(
+            pointer: CGPoint(x: 291, y: 800),
+            draggedFrame: nearFrame,
+            timestamp: 10.42,
+            candidates: [target],
+            existingGroups: [],
+            workArea: workArea
+        )
+        if case let .armed(plan) = armedResult {
+            XCTAssertEqual(plan.zone, .proximity(targetID: 10, direction: .left))
+        } else {
+            XCTFail("Expected .armed after dwell, got \(armedResult)")
+        }
+    }
+
+    func testDragSnapDropIntoExistingGroupThreeLevelPrioritiesAndFullGroupSwap() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let twoColGroup = LinkedWindowDragSnapEngine.ExistingGroup(
+            key: "g2",
+            display: 1,
+            workArea: workArea,
+            windowIDs: [1, 2],
+            frames: [
+                1: CGRect(x: 100, y: 140, width: 700, height: 800),
+                2: CGRect(x: 812, y: 140, width: 700, height: 800),
+            ],
+            pids: [1: 100, 2: 100],
+            gap: 12
+        )
+        let initialDragged = CGRect(x: 20, y: 20, width: 450, height: 500)
+
+        // Priority 1: Outer 24pt edge band (right edge at x = 1512) -> .columns3 with dragged on right
+        let outerRight = LinkedWindowDragSnapEngine.evaluateExistingGroups(
+            draggedID: 3,
+            initialDraggedFrame: initialDragged,
+            pointer: CGPoint(x: 1516, y: 540),
+            existingGroups: [twoColGroup]
+        )
+        XCTAssertEqual(outerRight?.zone, .groupOuterEdge(groupKey: "g2", direction: .right))
+        XCTAssertEqual(outerRight?.resultingPreset, .columns3)
+        XCTAssertEqual(outerRight?.targetFrames.count, 3)
+        XCTAssertGreaterThan(outerRight!.targetFrames[3]!.minX, outerRight!.targetFrames[2]!.maxX)
+
+        // Priority 1: Outer top edge band -> .bento3 with dragged on top
+        let outerTop = LinkedWindowDragSnapEngine.evaluateExistingGroups(
+            draggedID: 3,
+            initialDraggedFrame: initialDragged,
+            pointer: CGPoint(x: 800, y: 942),
+            existingGroups: [twoColGroup]
+        )
+        XCTAssertEqual(outerTop?.zone, .groupOuterEdge(groupKey: "g2", direction: .top))
+        XCTAssertEqual(outerTop?.resultingPreset, .bento3)
+        XCTAssertGreaterThan(outerTop!.targetFrames[3]!.minY, outerTop!.targetFrames[1]!.maxY)
+
+        // Priority 2: 12pt seam insertion band between tile 1 (maxX=800) and tile 2 (minX=812), center x=806
+        let seamInsert = LinkedWindowDragSnapEngine.evaluateExistingGroups(
+            draggedID: 3,
+            initialDraggedFrame: initialDragged,
+            pointer: CGPoint(x: 806, y: 540),
+            existingGroups: [twoColGroup]
+        )
+        XCTAssertEqual(seamInsert?.zone, .groupSeam(groupKey: "g2", axis: .horizontal, beforeID: 1, afterID: 2))
+        XCTAssertEqual(seamInsert?.resultingPreset, .columns3)
+        XCTAssertGreaterThan(seamInsert!.targetFrames[3]!.minX, seamInsert!.targetFrames[1]!.maxX)
+        XCTAssertLessThan(seamInsert!.targetFrames[3]!.maxX, seamInsert!.targetFrames[2]!.minX)
+
+        // Priority 3a: Tile interior center 40% x 40% -> Swap!
+        let centerSwap = LinkedWindowDragSnapEngine.evaluateExistingGroups(
+            draggedID: 3,
+            initialDraggedFrame: initialDragged,
+            pointer: CGPoint(x: 1162, y: 540), // exact center of tile 2
+            existingGroups: [twoColGroup]
+        )
+        XCTAssertEqual(centerSwap?.zone, .groupTileSwap(groupKey: "g2", targetID: 2))
+        XCTAssertEqual(centerSwap?.actionKind, .swapInGroup)
+        XCTAssertEqual(centerSwap?.targetFrames[3], twoColGroup.frames[2])
+
+        // Priority 3b: Tile interior bottom sector -> splits tile 2 vertically into .mainAndStack3 while preserving tile 1
+        let tileSplitBottom = LinkedWindowDragSnapEngine.evaluateExistingGroups(
+            draggedID: 3,
+            initialDraggedFrame: initialDragged,
+            pointer: CGPoint(x: 1162, y: 220), // lower sector of tile 2
+            existingGroups: [twoColGroup]
+        )
+        XCTAssertEqual(tileSplitBottom?.zone, .groupTileSplit(groupKey: "g2", targetID: 2, direction: .bottom))
+        XCTAssertEqual(tileSplitBottom?.targetFrames[1], twoColGroup.frames[1])
+        XCTAssertLessThan(tileSplitBottom!.targetFrames[3]!.maxY, tileSplitBottom!.targetFrames[2]!.minY)
+
+        // Full 4-window group: outer edge & tile-split rejected, but center 40% Swap STILL works!
+        let fullGroup = LinkedWindowDragSnapEngine.ExistingGroup(
+            key: "g4",
+            display: 1,
+            workArea: workArea,
+            windowIDs: [1, 2, 3, 4],
+            frames: [
+                1: CGRect(x: 100, y: 546, width: 700, height: 394),
+                2: CGRect(x: 812, y: 546, width: 700, height: 394),
+                3: CGRect(x: 100, y: 140, width: 700, height: 394),
+                4: CGRect(x: 812, y: 140, width: 700, height: 394),
+            ],
+            pids: [1: 100, 2: 100, 3: 100, 4: 100],
+            gap: 12
+        )
+        // Outer edge rejected on 4-window group
+        XCTAssertNil(
+            LinkedWindowDragSnapEngine.evaluateExistingGroups(
+                draggedID: 5,
+                initialDraggedFrame: initialDragged,
+                pointer: CGPoint(x: 1516, y: 740),
+                existingGroups: [fullGroup]
+            )
+        )
+        // Tile outer sector rejected on 4-window group
+        XCTAssertNil(
+            LinkedWindowDragSnapEngine.evaluateExistingGroups(
+                draggedID: 5,
+                initialDraggedFrame: initialDragged,
+                pointer: CGPoint(x: 1162, y: 570), // bottom edge of tile 2
+                existingGroups: [fullGroup]
+            )
+        )
+        // Center 40% Swap STILL works on 4-window group!
+        let fullSwap = LinkedWindowDragSnapEngine.evaluateExistingGroups(
+            draggedID: 5,
+            initialDraggedFrame: initialDragged,
+            pointer: CGPoint(x: 1162, y: 743), // center of tile 2
+            existingGroups: [fullGroup]
+        )
+        XCTAssertEqual(fullSwap?.zone, .groupTileSwap(groupKey: "g4", targetID: 2))
+        XCTAssertEqual(fullSwap?.actionKind, .swapInGroup)
+        XCTAssertEqual(fullSwap?.targetFrames[5], fullGroup.frames[2])
+    }
+
+    func testDragSnapZoneStickinessPreventsDiagonalJitter() {
+        let workArea = CGRect(x: 0, y: 0, width: 1728, height: 1084)
+        let group = LinkedWindowDragSnapEngine.ExistingGroup(
+            key: "g2",
+            display: 1,
+            workArea: workArea,
+            windowIDs: [1, 2],
+            frames: [
+                1: CGRect(x: 100, y: 140, width: 600, height: 600),
+                2: CGRect(x: 712, y: 140, width: 600, height: 600),
+            ],
+            pids: [1: 100, 2: 100],
+            gap: 12
+        )
+        // Tile 2 center is (1012, 440), half-width=300, half-height=300.
+        // At (1012 + 200, 440 + 202), ny is barely > nx by 2pt (< 4pt margin), so if already armed on .right,
+        // stickiness keeps .right without jittering to .top!
+        let sticky = LinkedWindowDragSnapEngine.evaluateExistingGroups(
+            draggedID: 3,
+            initialDraggedFrame: CGRect(x: 20, y: 20, width: 400, height: 400),
+            pointer: CGPoint(x: 1212, y: 642),
+            existingGroups: [group],
+            currentlyArmedZone: .groupTileSplit(groupKey: "g2", targetID: 2, direction: .right)
+        )
+        XCTAssertEqual(sticky?.zone, .groupTileSplit(groupKey: "g2", targetID: 2, direction: .right))
+    }
 }

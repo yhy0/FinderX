@@ -960,19 +960,88 @@ final class LinkedWindowResizeController {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var notificationObservers: [NSObjectProtocol] = []
 
+    private struct GroupDrag {
+        let groupKey: String
+        let token: UInt64
+        let startPoint: CGPoint
+        let initialFrames: [CGWindowID: CGRect]
+        var currentFrames: [CGWindowID: CGRect]
+        var records: [CGWindowID: LinkedTileRecord]
+        let workArea: CGRect
+        let displays: [SpatialDockDisplay]
+        let primaryTop: CGFloat
+        var latestDelta: CGPoint = .zero
+        var handlesReady = false
+        let initialSeamMidpoints: [String: CGPoint]
+    }
+
     private var drag: Drag?
     private var bridgeDrag: BridgeDrag?
     private var isBridgeDragging = false
+    private var groupDrag: GroupDrag?
+    private var isGroupDragging = false
     private var pending = false, pendingFinal = false, updating = false, scheduled = false
     private var bridgePending = false, bridgePendingFinal = false, bridgeUpdating = false
+    private var groupDragPending = false, groupDragPendingFinal = false, groupDragUpdating = false
+    private var lastGroupDragEndedAt: TimeInterval = 0
+    private var lastGroupDragReconcileKey: String?
     private var lastUpdate: TimeInterval = 0
     private var lastProximityCheck: TimeInterval = 0
+    private let trackingQueue = DispatchQueue(label: "com.finderx.linked-shell-tracking", qos: .userInteractive)
+    private var trackingQueryInFlight = false
+
+    private struct ActiveShellGroup {
+        let key: String
+        let display: CGDirectDisplayID
+        let displayFrame: CGRect
+        let space: UInt64
+        let workArea: CGRect
+        let displays: [SpatialDockDisplay]
+        let primaryTop: CGFloat
+        let windowIDs: [CGWindowID]
+        let pids: [CGWindowID: pid_t]
+        var backmostWindowNumber: Int?
+        var frames: [CGWindowID: CGRect]
+        let gap: CGFloat
+    }
 
     private var activeSeams: [String: DetectedSeamContext] = [:]
     private var dividerPanels: [String: LinkedWindowDividerPanel] = [:]
+    private var shellPanels: [String: LinkedWindowSplitShellPanel] = [:]
+    private var tabPanels: [String: LinkedWindowSplitTabPanel] = [:]
+    private var rimDragPanels: [String: LinkedWindowSplitRimDragPanel] = [:]
+    private var activeShellGroups: [String: ActiveShellGroup] = [:]
+    private var liveTrackingTimer: DispatchSourceTimer?
+    private var liveTrackingSettleWorkItem: DispatchWorkItem?
+    private var liveTrackingActive = false
+    private var tabLocalKeyMonitor: Any?
+    private var tabGlobalKeyMonitor: Any?
+    private var layoutPresetTask: Task<Void, Never>?
     private var draggingSeamKey: String?
     private var detectWorkItem: DispatchWorkItem?
     private var equalizeTask: Task<Void, Never>?
+
+    private struct DragSnapRuntime {
+        let token: UInt64
+        var session: LinkedWindowDragSnapEngine.Session
+        let display: CGDirectDisplayID
+        let displayFrame: CGRect
+        let workArea: CGRect
+        let displays: [SpatialDockDisplay]
+        let primaryTop: CGFloat
+        let space: UInt64
+        let candidates: [LinkedWindowDragSnapEngine.CandidateWindow]
+        let existingGroups: [LinkedWindowDragSnapEngine.ExistingGroup]
+        let pids: [CGWindowID: pid_t]
+        var latestDraggedFrame: CGRect
+    }
+
+    private var dragSnapPreviewPanel: LinkedWindowDragSnapPreviewPanel?
+    private var dragSnapRuntime: DragSnapRuntime?
+    private var dragSnapTimer: DispatchSourceTimer?
+    private var dragSnapQueryInFlight = false
+    private var dragSnapProbeInFlight = false
+    private var dragSnapCommitTask: Task<Void, Never>?
 
     private var activePanel: LinkedWindowDividerPanel? {
         guard let key = draggingSeamKey else { return nil }
@@ -998,11 +1067,13 @@ final class LinkedWindowResizeController {
     }
 
     private func hideAllDividers() {
+        stopDragSnap(fadeOutPreview: false)
         for panel in dividerPanels.values {
             panel.setSiblingFaded(false)
             panel.hideDivider()
         }
         dividerPanels.removeAll()
+        hideAllShells()
         activeSeams.removeAll()
         draggingSeamKey = nil
     }
@@ -1013,6 +1084,860 @@ final class LinkedWindowResizeController {
 
     private func dividerWindowIDs() -> Set<CGWindowID> {
         Set(dividerPanels.values.compactMap { SpatialDockPolicy.windowID(for: $0.windowNumber) })
+    }
+
+    private func shellWindowIDs() -> Set<CGWindowID> {
+        Set(shellPanels.values.compactMap { SpatialDockPolicy.windowID(for: $0.windowNumber) })
+    }
+
+    private func tabWindowIDs() -> Set<CGWindowID> {
+        var ids = Set(tabPanels.values.compactMap { SpatialDockPolicy.windowID(for: $0.windowNumber) })
+        ids.formUnion(rimDragPanels.values.compactMap { SpatialDockPolicy.windowID(for: $0.windowNumber) })
+        return ids
+    }
+
+    private func tabWindowNumbers() -> Set<Int> {
+        var nums = Set(tabPanels.values.map(\.windowNumber).filter { $0 > 0 })
+        nums.formUnion(rimDragPanels.values.map(\.windowNumber).filter { $0 > 0 })
+        return nums
+    }
+
+    private func previewWindowIDs() -> Set<CGWindowID> {
+        guard let panel = dragSnapPreviewPanel,
+              let wid = SpatialDockPolicy.windowID(for: panel.windowNumber) else { return [] }
+        return [wid]
+    }
+
+    private func hideAllShells() {
+        stopLiveShellTracking()
+        removeTabKeyMonitors()
+        for panel in shellPanels.values {
+            panel.hideShell()
+        }
+        shellPanels.removeAll()
+        for tab in tabPanels.values {
+            tab.hideTab()
+        }
+        tabPanels.removeAll()
+        for rim in rimDragPanels.values {
+            rim.hideRim()
+        }
+        rimDragPanels.removeAll()
+        activeShellGroups.removeAll()
+    }
+
+    private func collapseAllExpandedTabs() {
+        for tab in tabPanels.values where tab.isExpanded {
+            tab.setExpanded(false, animated: true)
+        }
+        removeTabKeyMonitors()
+    }
+
+    private func updateTabKeyMonitors() {
+        let anyExpanded = tabPanels.values.contains(where: \.isExpanded)
+        if anyExpanded {
+            installTabKeyMonitorsIfNeeded()
+        } else {
+            removeTabKeyMonitors()
+        }
+    }
+
+    private func installTabKeyMonitorsIfNeeded() {
+        if tabLocalKeyMonitor == nil {
+            tabLocalKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                if event.keyCode == 53 { // Escape
+                    Task { @MainActor [weak self] in self?.collapseAllExpandedTabs() }
+                    return nil
+                }
+                return event
+            }
+        }
+        if tabGlobalKeyMonitor == nil {
+            tabGlobalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                if event.keyCode == 53 { // Escape
+                    Task { @MainActor [weak self] in self?.collapseAllExpandedTabs() }
+                }
+            }
+        }
+    }
+
+    private func removeTabKeyMonitors() {
+        if let m = tabLocalKeyMonitor { NSEvent.removeMonitor(m); tabLocalKeyMonitor = nil }
+        if let m = tabGlobalKeyMonitor { NSEvent.removeMonitor(m); tabGlobalKeyMonitor = nil }
+    }
+
+    /// Places one glass tray behind each connected split group and anchors its interactive top tab.
+    /// Stage Manager thumbnails never reach this list: they are already excluded from seam detection.
+    private func syncSplitShells(from seams: [String: DetectedSeamContext]) {
+        let inputs = seams.values.map { ctx in
+            LinkedWindowSplitShellGrouping.Seam(
+                display: ctx.display,
+                tiles: Dictionary(uniqueKeysWithValues: ctx.candidate.tiles.map { ($0.id, $0.frame) })
+            )
+        }
+        let groups = LinkedWindowSplitShellGrouping.groups(from: inputs)
+        let nextKeys = Set(groups.map(\.key))
+        for key in Set(shellPanels.keys).subtracting(nextKeys) {
+            shellPanels[key]?.hideShell()
+            shellPanels.removeValue(forKey: key)
+        }
+        for key in Set(tabPanels.keys).subtracting(nextKeys) {
+            tabPanels[key]?.hideTab()
+            tabPanels.removeValue(forKey: key)
+        }
+        for key in Set(rimDragPanels.keys).subtracting(nextKeys) {
+            rimDragPanels[key]?.hideRim()
+            rimDragPanels.removeValue(forKey: key)
+        }
+        activeShellGroups = activeShellGroups.filter { nextKeys.contains($0.key) }
+        guard !groups.isEmpty else {
+            stopLiveShellTracking()
+            updateTabKeyMonitors()
+            return
+        }
+
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        for group in groups {
+            let ids = Set(group.windowIDs)
+            var backmost: Int?
+            for row in rows {
+                guard let id = row[kCGWindowNumber as String] as? CGWindowID, ids.contains(id) else { continue }
+                backmost = Int(id)
+            }
+
+            let matchingSeams = seams.values.filter { ctx in
+                ctx.candidate.tiles.contains(where: { ids.contains($0.id) })
+            }
+            guard let ref = matchingSeams.first else { continue }
+            var groupFrames: [CGWindowID: CGRect] = [:]
+            var groupPids: [CGWindowID: pid_t] = [:]
+            for ctx in matchingSeams {
+                for tile in ctx.candidate.tiles where ids.contains(tile.id) {
+                    groupFrames[tile.id] = tile.frame
+                    if let pid = ctx.pids[tile.id] {
+                        groupPids[tile.id] = pid
+                    }
+                }
+            }
+            let preferredGap = max(10, min(14, ref.candidate.gap >= 8 ? ref.candidate.gap : LinkedWindowSplitShellMetrics.defaultPresetGap))
+            let displayFrame = NSScreen.screens.first(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == ref.display
+            })?.frame ?? ref.workArea
+
+            let previousGroupFrames = activeShellGroups[group.key]?.frames
+            activeShellGroups[group.key] = ActiveShellGroup(
+                key: group.key,
+                display: ref.display,
+                displayFrame: displayFrame,
+                space: ref.space,
+                workArea: ref.workArea,
+                displays: ref.displays,
+                primaryTop: ref.primaryTop,
+                windowIDs: group.windowIDs,
+                pids: groupPids,
+                backmostWindowNumber: backmost,
+                frames: groupFrames,
+                gap: preferredGap
+            )
+
+            let orderedFrames = group.windowIDs.compactMap { groupFrames[$0] }
+            let existingPanel = shellPanels[group.key]
+            let isPostGroupDragReconcile: Bool
+            if group.key == lastGroupDragReconcileKey,
+               ProcessInfo.processInfo.systemUptime - lastGroupDragEndedAt < 1.0,
+               let existingPanel, existingPanel.isVisible {
+                lastGroupDragReconcileKey = nil
+                isPostGroupDragReconcile = previousGroupFrames.map { !Self.frameMapsNear($0, groupFrames) } ?? false
+            } else {
+                isPostGroupDragReconcile = false
+            }
+
+            let panel = existingPanel ?? LinkedWindowSplitShellPanel()
+            shellPanels[group.key] = panel
+            let tabAnchor: LinkedWindowSplitShellShape.TopTabAnchor
+            if isPostGroupDragReconcile,
+               let smoothAnchor = panel.updateLive(
+                   frames: orderedFrames,
+                   behindWindowNumber: backmost,
+                   displayFrame: displayFrame,
+                   workArea: ref.workArea,
+                   animated: true
+               ) {
+                tabAnchor = smoothAnchor
+            } else {
+                tabAnchor = panel.show(
+                    group: group,
+                    behindWindowNumber: backmost,
+                    displayFrame: displayFrame,
+                    workArea: ref.workArea
+                )
+            }
+
+            let rim = rimDragPanels[group.key] ?? makeRimDragPanel(for: group.key)
+            rimDragPanels[group.key] = rim
+            rim.update(frames: orderedFrames, workArea: ref.workArea, animated: isPostGroupDragReconcile)
+
+            let tab = tabPanels[group.key] ?? makeTabPanel(for: group.key)
+            tabPanels[group.key] = tab
+            if isPostGroupDragReconcile && tab.isVisible {
+                tab.updateAnchor(tabAnchor: tabAnchor, workArea: ref.workArea, animated: true)
+            } else {
+                tab.show(
+                    tabAnchor: tabAnchor,
+                    workArea: ref.workArea,
+                    windowCount: group.windowIDs.count,
+                    activePreset: LinkedWindowSplitLayoutPreset.inferredPreset(for: orderedFrames)
+                )
+            }
+            // Ensure center tab stays ordered above the rim drag strip so ear clicks always win.
+            if tab.isVisible && rim.isVisible {
+                tab.order(.above, relativeTo: rim.windowNumber)
+            }
+        }
+        updateTabKeyMonitors()
+    }
+
+    private func makeTabPanel(for groupKey: String) -> LinkedWindowSplitTabPanel {
+        let tab = LinkedWindowSplitTabPanel()
+        tab.groupKey = groupKey
+        tab.onExpandedChanged = { [weak self] _ in
+            self?.updateTabKeyMonitors()
+        }
+        tab.onSelectPreset = { [weak self] preset in
+            self?.applyLayoutPreset(preset, forGroupKey: groupKey)
+        }
+        tab.onGroupDragBegan = { [weak self] start in
+            self?.beginGroupDrag(groupKey: groupKey, at: start)
+        }
+        tab.onGroupDragChanged = { [weak self] point in
+            self?.moveGroupDrag(to: point)
+        }
+        tab.onGroupDragEnded = { [weak self] point in
+            self?.endGroupDrag(at: point)
+        }
+        return tab
+    }
+
+    private func makeRimDragPanel(for groupKey: String) -> LinkedWindowSplitRimDragPanel {
+        let rim = LinkedWindowSplitRimDragPanel()
+        rim.groupKey = groupKey
+        rim.onGroupDragBegan = { [weak self] start in
+            self?.beginGroupDrag(groupKey: groupKey, at: start)
+        }
+        rim.onGroupDragChanged = { [weak self] point in
+            self?.moveGroupDrag(to: point)
+        }
+        rim.onGroupDragEnded = { [weak self] point in
+            self?.endGroupDrag(at: point)
+        }
+        return rim
+    }
+
+    // MARK: - 60Hz Live Shell Tracking
+
+    private func startLiveShellTracking() {
+        guard !activeShellGroups.isEmpty else { return }
+        liveTrackingSettleWorkItem?.cancel()
+        liveTrackingSettleWorkItem = nil
+        liveTrackingActive = true
+        for panel in shellPanels.values {
+            panel.setLiveInteracting(true)
+        }
+        guard liveTrackingTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.tickLiveShellTracking()
+            }
+        }
+        liveTrackingTimer = timer
+        timer.resume()
+    }
+
+    private func scheduleStopLiveShellTracking(after delay: TimeInterval = 0.22) {
+        liveTrackingSettleWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.stopLiveShellTracking()
+        }
+        liveTrackingSettleWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func stopLiveShellTracking() {
+        liveTrackingActive = false
+        liveTrackingSettleWorkItem?.cancel()
+        liveTrackingSettleWorkItem = nil
+        liveTrackingTimer?.cancel()
+        liveTrackingTimer = nil
+        for panel in shellPanels.values {
+            panel.setLiveInteracting(false)
+        }
+    }
+
+    private func tickLiveShellTracking() {
+        guard !activeShellGroups.isEmpty else {
+            stopLiveShellTracking()
+            return
+        }
+        guard !isGroupDragging, !isBridgeDragging, !trackingQueryInFlight else { return }
+        let allIDs = Array(Set(activeShellGroups.values.flatMap(\.windowIDs)))
+        guard !allIDs.isEmpty else { return }
+
+        // Run WindowServer CGWindowList IPC off the main thread (at most 1 in-flight query).
+        trackingQueryInFlight = true
+        trackingQueue.async { [weak self] in
+            var rawIDs = allIDs.map { UnsafeRawPointer(bitPattern: UInt($0)) }
+            let array = CFArrayCreate(kCFAllocatorDefault, &rawIDs, rawIDs.count, nil)
+            var quartzByID: [CGWindowID: CGRect] = [:]
+            if let array,
+               let rows = CGWindowListCreateDescriptionFromArray(array) as? [[String: Any]] {
+                for row in rows {
+                    guard let id = row[kCGWindowNumber as String] as? CGWindowID,
+                          let dict = row[kCGWindowBounds as String] as? [String: Any],
+                          let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
+                          (row[kCGWindowAlpha as String] as? Double ?? 1) > 0.01 else { continue }
+                    quartzByID[id] = rect
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.trackingQueryInFlight = false
+                guard self.liveTrackingActive, !self.isGroupDragging, !self.isBridgeDragging else { return }
+                self.applyLiveTrackedQuartzFrames(quartzByID)
+            }
+        }
+    }
+
+    private func applyLiveTrackedQuartzFrames(_ quartzByID: [CGWindowID: CGRect]) {
+        for (key, var group) in activeShellGroups {
+            var liveFrames: [CGWindowID: CGRect] = [:]
+            var allPresent = true
+            for id in group.windowIDs {
+                guard let q = quartzByID[id] else { allPresent = false; break }
+                liveFrames[id] = CGRect(x: q.minX, y: group.primaryTop - q.maxY, width: q.width, height: q.height)
+            }
+            guard allPresent else {
+                shellPanels[key]?.fadeOutAndHide()
+                tabPanels[key]?.hideTab()
+                rimDragPanels[key]?.hideRim()
+                continue
+            }
+            if Self.frameMapsNear(liveFrames, group.frames) {
+                continue
+            }
+            switch LinkedWindowSplitShellGrouping.liveEvaluation(frames: liveFrames) {
+            case .attached:
+                group.frames = liveFrames
+                activeShellGroups[key] = group
+                let orderedFrames = group.windowIDs.compactMap { liveFrames[$0] }
+                if let tabAnchor = shellPanels[key]?.updateLive(
+                    frames: orderedFrames,
+                    behindWindowNumber: group.backmostWindowNumber,
+                    displayFrame: group.displayFrame,
+                    workArea: group.workArea,
+                    animated: false
+                ) {
+                    rimDragPanels[key]?.update(
+                        frames: orderedFrames,
+                        workArea: group.workArea,
+                        animated: false
+                    )
+                    tabPanels[key]?.updateAnchor(
+                        tabAnchor: tabAnchor,
+                        workArea: group.workArea,
+                        animated: false
+                    )
+                }
+            case .detached:
+                shellPanels[key]?.fadeOutAndHide()
+                tabPanels[key]?.hideTab()
+                rimDragPanels[key]?.hideRim()
+            }
+        }
+    }
+
+    private static func frameMapsNear(_ a: [CGWindowID: CGRect], _ b: [CGWindowID: CGRect]) -> Bool {
+        guard a.count == b.count else { return false }
+        for (id, ra) in a {
+            guard let rb = b[id],
+                  abs(ra.minX - rb.minX) < 0.5,
+                  abs(ra.minY - rb.minY) < 0.5,
+                  abs(ra.width - rb.width) < 0.5,
+                  abs(ra.height - rb.height) < 0.5 else { return false }
+        }
+        return true
+    }
+
+    /// Immediately updates any active shell & top tab whose windows appear in `updatedFrames`
+    /// (called during linked seam drags, equalize animations, and preset transitions).
+    private func updateActiveShellsLive(updatedFrames: [CGWindowID: CGRect], animated: Bool = false) {
+        guard !updatedFrames.isEmpty, !activeShellGroups.isEmpty else { return }
+        for (key, var group) in activeShellGroups {
+            var changed = false
+            for (id, frame) in updatedFrames where group.frames[id] != nil {
+                group.frames[id] = frame
+                changed = true
+            }
+            guard changed else { continue }
+            activeShellGroups[key] = group
+            let orderedFrames = group.windowIDs.compactMap { group.frames[$0] }
+            guard !orderedFrames.isEmpty else { continue }
+            if let tabAnchor = shellPanels[key]?.updateLive(
+                frames: orderedFrames,
+                behindWindowNumber: group.backmostWindowNumber,
+                displayFrame: group.displayFrame,
+                workArea: group.workArea,
+                animated: animated
+            ) {
+                rimDragPanels[key]?.update(
+                    frames: orderedFrames,
+                    workArea: group.workArea,
+                    animated: animated
+                )
+                tabPanels[key]?.updateAnchor(
+                    tabAnchor: tabAnchor,
+                    workArea: group.workArea,
+                    animated: animated
+                )
+            }
+        }
+    }
+
+    // MARK: - Interactive Top Tab Layout Switcher
+
+    private func applyLayoutPreset(_ preset: LinkedWindowSplitLayoutPreset, forGroupKey groupKey: String) {
+        guard let group = activeShellGroups[groupKey], !isBridgeDragging else { return }
+        equalizeTask?.cancel()
+        equalizeTask = nil
+        layoutPresetTask?.cancel()
+        collapseAllExpandedTabs()
+        stopLiveShellTracking()
+
+        let token = epoch.advance()
+        isBridgeDragging = true
+        let ownPID = getpid()
+
+        var preResolved: [CGWindowID: LinkedTileRecord] = [:]
+        for id in group.windowIDs {
+            if let existing = records[id], existing.space == group.space, existing.display == group.display {
+                var updated = existing
+                if let f = group.frames[id] { updated.frame = f }
+                preResolved[id] = updated
+            } else if group.pids[id] == ownPID,
+                      let ownWin = NSApp.windows.first(where: { !($0 is NSPanel) && SpatialDockPolicy.windowID(for: $0.windowNumber) == id }),
+                      let rec = LinkedTileRecord.make(
+                          id: id, app: NSRunningApplication.current,
+                          display: group.display, displays: group.displays,
+                          workArea: group.workArea, frame: group.frames[id] ?? ownWin.frame,
+                          minimum: LinkedWindowTiling.nativeMinimumSize(for: ownWin),
+                          handle: nil, nativeIdentity: LinkedNativeTileIdentity(ownWin)
+                      ) {
+                preResolved[id] = rec
+            }
+        }
+
+        layoutPresetTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isBridgeDragging = false
+                self.layoutPresetTask = nil
+                self.scheduleDetection(delay: 0.08)
+            }
+
+            var resolved = preResolved
+            let missing = group.windowIDs.filter { resolved[$0] == nil }
+            if !missing.isEmpty {
+                let extra: [CGWindowID: (AXUIElement, CGSize)] = await withCheckedContinuation { cont in
+                    self.queue.async {
+                        var map: [CGWindowID: (AXUIElement, CGSize)] = [:]
+                        for id in missing {
+                            guard self.epoch.matches(token), let pid = group.pids[id], pid != getpid() else { continue }
+                            if let handle = Self.findAXWindow(id: id, pid: pid) {
+                                map[id] = (handle, Self.axMinimum(handle))
+                            }
+                        }
+                        cont.resume(returning: map)
+                    }
+                }
+                guard self.epoch.matches(token) else { return }
+                for (id, (handle, minSize)) in extra {
+                    guard let pid = group.pids[id],
+                          let app = NSRunningApplication(processIdentifier: pid),
+                          let frame = group.frames[id],
+                          let rec = LinkedTileRecord.make(
+                              id: id, app: app, display: group.display, displays: group.displays,
+                              workArea: group.workArea, frame: frame, minimum: minSize, handle: handle
+                          ) else { continue }
+                    resolved[id] = rec
+                    self.records[id] = rec
+                }
+            }
+
+            let minimums = Dictionary(uniqueKeysWithValues: resolved.map { ($0.key, $0.value.minimum) })
+            let startFrames = group.frames
+            let finalTargets = preset.targetFrames(
+                for: group.windowIDs,
+                currentFrames: startFrames,
+                workArea: group.workArea,
+                gap: group.gap,
+                minimums: minimums
+            )
+            guard !finalTargets.isEmpty else { return }
+
+            // Kick off a silky 200ms GPU CoreAnimation morph on the glass shell & top tab immediately,
+            // while writing every external window's final target frame ONCE concurrently in parallel.
+            self.updateActiveShellsLive(updatedFrames: finalTargets, animated: true)
+
+            var landedFrames = finalTargets
+            let gate = self.epoch
+            let displays = group.displays
+            let primaryTop = group.primaryTop
+            let ownPID = getpid()
+
+            // Native own-process windows animate directly on MainActor.
+            for id in group.windowIDs {
+                guard let rec = resolved[id], let target = finalTargets[id],
+                      rec.handle == nil || rec.pid == ownPID else { continue }
+                if Self.validScope(rec, displays: displays), let window = self.native(rec) {
+                    window.setFrame(target, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                    landedFrames[id] = window.frame
+                }
+            }
+
+            // External windows commit concurrently in parallel (one single AX write per window).
+            let externalPairs: [(CGWindowID, LinkedTileRecord, CGRect)] = group.windowIDs.compactMap { id in
+                guard let rec = resolved[id], let target = finalTargets[id],
+                      rec.handle != nil, rec.pid != ownPID else { return nil }
+                return (id, rec, target)
+            }
+
+            if !externalPairs.isEmpty {
+                let results: [(CGWindowID, CGRect?)] = await withTaskGroup(of: (CGWindowID, CGRect?).self) { taskGroup in
+                    for (id, rec, target) in externalPairs {
+                        taskGroup.addTask {
+                            let actual = await Self.writeExternalLayoutFrameConcurrently(
+                                rec,
+                                target: target,
+                                token: token,
+                                gate: gate,
+                                displays: displays,
+                                primaryTop: primaryTop
+                            )
+                            return (id, actual)
+                        }
+                    }
+                    var collected: [(CGWindowID, CGRect?)] = []
+                    for await pair in taskGroup {
+                        collected.append(pair)
+                    }
+                    return collected
+                }
+                guard self.epoch.matches(token) else { return }
+                for (id, actual) in results {
+                    if let actual {
+                        landedFrames[id] = actual
+                    }
+                }
+            }
+
+            for (id, frame) in landedFrames {
+                self.records[id]?.frame = frame
+            }
+            if !Self.frameMapsNear(landedFrames, finalTargets) {
+                self.updateActiveShellsLive(updatedFrames: landedFrames, animated: true)
+            }
+        }
+    }
+
+    private nonisolated static func writeExternalLayoutFrameConcurrently(
+        _ record: LinkedTileRecord,
+        target: CGRect,
+        token: UInt64,
+        gate: LinkedResizeEpoch,
+        displays: [SpatialDockDisplay],
+        primaryTop: CGFloat
+    ) async -> CGRect? {
+        guard gate.matches(token) else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInteractive).async {
+                guard gate.matches(token), Self.validScope(record, displays: displays),
+                      let handle = record.handle, Self.validAX(handle, record: record) else {
+                    continuation.resume(returning: nil); return
+                }
+                var point = CGPoint(x: round(target.origin.x), y: round(primaryTop - target.maxY))
+                var size = CGSize(width: round(target.width), height: round(target.height))
+                guard let posVal = AXValueCreate(.cgPoint, &point),
+                      let sizeVal = AXValueCreate(.cgSize, &size) else {
+                    continuation.resume(returning: nil); return
+                }
+                AXUIElementSetMessagingTimeout(handle, 0.12)
+                _ = AXUIElementSetAttributeValue(handle, kAXPositionAttribute as CFString, posVal)
+                _ = AXUIElementSetAttributeValue(handle, kAXSizeAttribute as CFString, sizeVal)
+                let after = Self.axFrame(handle, top: primaryTop)
+                // Only send a second position correction if size clamping shifted the origin.
+                if let after, abs(after.minX - target.minX) > 2 || abs(after.maxY - target.maxY) > 2 {
+                    _ = AXUIElementSetAttributeValue(handle, kAXPositionAttribute as CFString, posVal)
+                    continuation.resume(returning: Self.axFrame(handle, top: primaryTop))
+                } else {
+                    continuation.resume(returning: after)
+                }
+            }
+        }
+    }
+
+    // MARK: - Top Tab Group Drag (Move Entire Linked Window Group Together)
+
+    private func beginGroupDrag(groupKey: String, at startPoint: CGPoint) {
+        guard let group = activeShellGroups[groupKey], !isBridgeDragging, !isGroupDragging else { return }
+        stopDragSnap(fadeOutPreview: false)
+        dragSnapCommitTask?.cancel()
+        dragSnapCommitTask = nil
+        lastGroupDragReconcileKey = nil
+        equalizeTask?.cancel()
+        equalizeTask = nil
+        layoutPresetTask?.cancel()
+        layoutPresetTask = nil
+        detectWorkItem?.cancel()
+        detectWorkItem = nil
+        stopLiveShellTracking()
+        collapseAllExpandedTabs()
+
+        let token = epoch.advance()
+        isGroupDragging = true
+        groupDragPending = false
+        groupDragPendingFinal = false
+        groupDragUpdating = false
+
+        let ownPID = getpid()
+        var preResolved: [CGWindowID: LinkedTileRecord] = [:]
+        for id in group.windowIDs {
+            if let existing = records[id], existing.space == group.space, existing.display == group.display {
+                var updated = existing
+                if let f = group.frames[id] { updated.frame = f }
+                preResolved[id] = updated
+            } else if group.pids[id] == ownPID,
+                      let ownWin = NSApp.windows.first(where: { !($0 is NSPanel) && SpatialDockPolicy.windowID(for: $0.windowNumber) == id }),
+                      let rec = LinkedTileRecord.make(
+                          id: id, app: NSRunningApplication.current,
+                          display: group.display, displays: group.displays,
+                          workArea: group.workArea, frame: group.frames[id] ?? ownWin.frame,
+                          minimum: LinkedWindowTiling.nativeMinimumSize(for: ownWin),
+                          handle: nil, nativeIdentity: LinkedNativeTileIdentity(ownWin)
+                      ) {
+                preResolved[id] = rec
+            }
+        }
+
+        let groupIDSet = Set(group.windowIDs)
+        var initialMids: [String: CGPoint] = [:]
+        for (seamKey, ctx) in activeSeams {
+            if ctx.candidate.tiles.contains(where: { groupIDSet.contains($0.id) }) {
+                initialMids[seamKey] = ctx.bridgeMidpoint(at: ctx.candidate.session.seam)
+            }
+        }
+
+        let missing = group.windowIDs.filter { preResolved[$0] == nil }
+        groupDrag = GroupDrag(
+            groupKey: groupKey,
+            token: token,
+            startPoint: startPoint,
+            initialFrames: group.frames,
+            currentFrames: group.frames,
+            records: preResolved,
+            workArea: group.workArea,
+            displays: group.displays,
+            primaryTop: group.primaryTop,
+            latestDelta: .zero,
+            handlesReady: missing.isEmpty,
+            initialSeamMidpoints: initialMids
+        )
+
+        shellPanels[groupKey]?.setLiveInteracting(true)
+
+        if !missing.isEmpty {
+            let pids = group.pids
+            let display = group.display
+            let displays = group.displays
+            let workArea = group.workArea
+            let initialFrames = group.frames
+            let gate = self.epoch
+            queue.async { [weak self] in
+                var resolvedHandles: [CGWindowID: (AXUIElement, CGSize)] = [:]
+                for id in missing {
+                    guard gate.matches(token), let pid = pids[id], pid != getpid() else { continue }
+                    if let handle = Self.findAXWindow(id: id, pid: pid) {
+                        resolvedHandles[id] = (handle, Self.axMinimum(handle))
+                    }
+                }
+                Task { @MainActor [weak self] in
+                    guard let self, var gDrag = self.groupDrag, gDrag.token == token else { return }
+                    for (id, (handle, minSize)) in resolvedHandles {
+                        guard let pid = pids[id],
+                              let app = NSRunningApplication(processIdentifier: pid),
+                              let frame = initialFrames[id],
+                              let rec = LinkedTileRecord.make(
+                                  id: id, app: app, display: display, displays: displays,
+                                  workArea: workArea, frame: frame, minimum: minSize, handle: handle
+                              ) else { continue }
+                        gDrag.records[id] = rec
+                        self.records[id] = rec
+                    }
+                    gDrag.handlesReady = true
+                    self.groupDrag = gDrag
+                    if self.groupDragPending {
+                        self.launchGroupDragWrite()
+                    }
+                }
+            }
+        }
+    }
+
+    private func moveGroupDrag(to point: CGPoint) {
+        guard var gDrag = groupDrag else { return }
+        let rawDelta = CGPoint(x: point.x - gDrag.startPoint.x, y: point.y - gDrag.startPoint.y)
+        let delta = LinkedWindowSplitTabDragMath.clampedTranslation(
+            rawDelta: rawDelta,
+            groupFrames: gDrag.initialFrames,
+            workArea: gDrag.workArea
+        )
+        gDrag.latestDelta = delta
+        let translated = LinkedWindowSplitTabDragMath.translatedFrames(gDrag.initialFrames, by: delta)
+        gDrag.currentFrames = translated
+        groupDrag = gDrag
+
+        // Zero-lag visual update on MainActor: shell, top tab, and all dividers move immediately.
+        updateActiveShellsLive(updatedFrames: translated, animated: false)
+        for (seamKey, initialMid) in gDrag.initialSeamMidpoints {
+            let shiftedMid = CGPoint(x: initialMid.x + delta.x, y: initialMid.y + delta.y)
+            dividerPanels[seamKey]?.updateMidpoint(shiftedMid)
+        }
+
+        requestGroupDragWrite(final: false)
+    }
+
+    private func endGroupDrag(at point: CGPoint) {
+        moveGroupDrag(to: point)
+        requestGroupDragWrite(final: true)
+    }
+
+    private func requestGroupDragWrite(final: Bool) {
+        guard let gDrag = groupDrag else { return }
+        groupDragPending = true
+        groupDragPendingFinal = groupDragPendingFinal || final
+        guard gDrag.handlesReady, !groupDragUpdating else { return }
+        launchGroupDragWrite()
+    }
+
+    private func launchGroupDragWrite() {
+        guard !groupDragUpdating, groupDragPending, groupDrag != nil else { return }
+        let isFinal = groupDragPendingFinal
+        groupDragPending = false
+        groupDragPendingFinal = false
+        groupDragUpdating = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performGroupDragWrite(final: isFinal)
+            self.groupDragUpdating = false
+            if self.groupDragPending {
+                self.launchGroupDragWrite()
+            } else if isFinal {
+                self.finishGroupDrag()
+            }
+        }
+    }
+
+    private func performGroupDragWrite(final: Bool) async {
+        guard let gDrag = groupDrag else { return }
+        let token = gDrag.token
+        let targets = LinkedWindowSplitTabDragMath.translatedFrames(gDrag.initialFrames, by: gDrag.latestDelta)
+        let ownPID = getpid()
+        let gate = self.epoch
+        let primaryTop = gDrag.primaryTop
+
+        // Own-process windows translate natively on MainActor without touching size.
+        for (id, target) in targets {
+            guard let rec = gDrag.records[id], rec.handle == nil || rec.pid == ownPID else { continue }
+            if let window = native(rec) {
+                window.setFrameOrigin(target.origin)
+            }
+        }
+
+        // External windows translate in parallel with kAXPositionAttribute ONLY (never touch kAXSizeAttribute).
+        let externalPairs: [(CGWindowID, LinkedTileRecord, CGRect)] = targets.compactMap { id, target in
+            guard let rec = gDrag.records[id], rec.handle != nil, rec.pid != ownPID else { return nil }
+            return (id, rec, target)
+        }
+        if !externalPairs.isEmpty {
+            await withTaskGroup(of: Void.self) { taskGroup in
+                for (_, rec, target) in externalPairs {
+                    taskGroup.addTask {
+                        await Self.writeExternalPositionOnly(
+                            rec,
+                            target: target,
+                            token: token,
+                            gate: gate,
+                            primaryTop: primaryTop,
+                            final: final
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private nonisolated static func writeExternalPositionOnly(
+        _ record: LinkedTileRecord,
+        target: CGRect,
+        token: UInt64,
+        gate: LinkedResizeEpoch,
+        primaryTop: CGFloat,
+        final: Bool
+    ) async {
+        guard gate.matches(token), record.handle != nil else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInteractive).async {
+                guard gate.matches(token), let handle = record.handle else { continuation.resume(); return }
+                var point = CGPoint(x: round(target.origin.x), y: round(primaryTop - target.maxY))
+                if let posVal = AXValueCreate(.cgPoint, &point) {
+                    AXUIElementSetMessagingTimeout(handle, final ? 0.25 : 0.08)
+                    _ = AXUIElementSetAttributeValue(handle, kAXPositionAttribute as CFString, posVal)
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    private func finishGroupDrag() {
+        stopDragSnap(fadeOutPreview: false)
+        if let gDrag = groupDrag {
+            let finalFrames = LinkedWindowSplitTabDragMath.translatedFrames(gDrag.initialFrames, by: gDrag.latestDelta)
+            for (id, frame) in finalFrames {
+                records[id]?.frame = frame
+            }
+            activeShellGroups[gDrag.groupKey]?.frames = finalFrames
+            shellPanels[gDrag.groupKey]?.setLiveInteracting(false)
+            lastGroupDragEndedAt = ProcessInfo.processInfo.systemUptime
+            lastGroupDragReconcileKey = gDrag.groupKey
+        }
+        groupDrag = nil
+        isGroupDragging = false
+        groupDragPending = false
+        groupDragPendingFinal = false
+        groupDragUpdating = false
+        // Wait briefly for target apps and WindowServer to commit the final AX position before reconciling.
+        scheduleDetection(delay: 0.22)
+    }
+
+    private func cancelGroupDrag() {
+        if let gDrag = groupDrag {
+            shellPanels[gDrag.groupKey]?.setLiveInteracting(false)
+        }
+        groupDrag = nil
+        isGroupDragging = false
+        groupDragPending = false
+        groupDragPendingFinal = false
+        groupDragUpdating = false
     }
 
     private func fadeSiblingBridges(except key: String?) {
@@ -1058,12 +1983,16 @@ final class LinkedWindowResizeController {
         drag = nil
         pending = false
         pendingFinal = false
+        stopDragSnap(fadeOutPreview: false)
         cancelBridgeDrag()
+        cancelGroupDrag()
     }
 
     private func cancelBridgeDrag() {
         equalizeTask?.cancel()
         equalizeTask = nil
+        layoutPresetTask?.cancel()
+        layoutPresetTask = nil
         bridgeDrag = nil
         isBridgeDragging = false
         bridgePending = false
@@ -1184,7 +2113,7 @@ final class LinkedWindowResizeController {
                     if isWorkArea {
                         self.syncRecordsWithWorkArea()
                     }
-                    if !self.isBridgeDragging && self.drag == nil {
+                    if !self.isBridgeDragging && !self.isGroupDragging && self.drag == nil {
                         self.scheduleDetection(delay: 0.15)
                     }
                 }
@@ -1229,7 +2158,7 @@ final class LinkedWindowResizeController {
     private func refreshDetectedSeam() {
         guard AppSettings.shared.windowManagementEnabled,
               AppSettings.shared.linkedWindowDividerEnabled,
-              !isBridgeDragging, drag == nil else { return }
+              !isBridgeDragging, !isGroupDragging, drag == nil else { return }
 
         let screens = NSScreen.screens
         guard let top = screens.first(where: { $0.frame.origin == .zero })?.frame.maxY ?? screens.first?.frame.maxY else {
@@ -1250,6 +2179,9 @@ final class LinkedWindowResizeController {
 
         let ownPID = getpid()
         let dividerWinIDs = dividerWindowIDs()
+        let shellWinIDs = shellWindowIDs()
+        let tabWinIDs = tabWindowIDs()
+        let previewWinIDs = previewWindowIDs()
         var ownWindowsByID: [CGWindowID: NSWindow] = [:]
         for w in NSApp.windows where !(w is NSPanel) && w.isVisible && !w.isMiniaturized && !w.styleMask.contains(.fullScreen) {
             if let wid = SpatialDockPolicy.windowID(for: w.windowNumber) {
@@ -1306,6 +2238,9 @@ final class LinkedWindowResizeController {
                   let id = row[kCGWindowNumber as String] as? CGWindowID,
                   let pid = row[kCGWindowOwnerPID as String] as? pid_t,
                   !dividerWinIDs.contains(id),
+                  !shellWinIDs.contains(id),
+                  !tabWinIDs.contains(id),
+                  !previewWinIDs.contains(id),
                   let dict = row[kCGWindowBounds as String] as? [String: Any],
                   let quartzRect = CGRect(dictionaryRepresentation: dict as CFDictionary),
                   quartzRect.width >= 64, quartzRect.height >= 48 else { continue }
@@ -1380,6 +2315,7 @@ final class LinkedWindowResizeController {
             dividerPanels.removeValue(forKey: key)
         }
         activeSeams = nextSeams
+        syncSplitShells(from: nextSeams)
         for (key, ctx) in nextSeams {
             let panel = panel(for: key)
             panel.setSiblingFaded(false)
@@ -1397,7 +2333,11 @@ final class LinkedWindowResizeController {
 
     private func beginBridgeDrag(key: String, at point: CGPoint) {
         guard let ctx = activeSeams[key] else { return }
+        stopDragSnap(fadeOutPreview: false)
         draggingSeamKey = key
+        for panel in shellPanels.values {
+            panel.setLiveInteracting(true)
+        }
         fadeSiblingBridges(except: key)
         equalizeTask?.cancel()
         equalizeTask = nil
@@ -1490,6 +2430,8 @@ final class LinkedWindowResizeController {
         activePanel?.updateMidpoint(newMid)
         let ratios = bDrag.session.ratios(at: clampedCenter)
         activePanel?.setDragFeedback(lowPercent: ratios.low, highPercent: ratios.high, minSizeClamped: isClamped)
+        let predictedFrames = bDrag.session.frames(at: clampedCenter)
+        updateActiveShellsLive(updatedFrames: predictedFrames, animated: false)
 
         requestBridgeWrite(final: false)
     }
@@ -1531,32 +2473,60 @@ final class LinkedWindowResizeController {
         let center = bDrag.targetCenter
         let targetFrames = bDrag.session.frames(at: center)
         let orderedIDs = bDrag.session.orderedForWrite(targetFrames: targetFrames, currentFrames: bDrag.currentFrames)
-
-        let dummyDrag = Drag(
-            token: token,
-            geometry: bDrag.session,
-            records: bDrag.records,
-            displays: bDrag.displays,
-            primaryTop: bDrag.primaryTop,
-            expected: bDrag.currentFrames,
-            lastDivider: center,
-            startPoint: bDrag.startPoint,
-            latestPoint: bDrag.startPoint
-        )
+        let ownPID = getpid()
+        let gate = self.epoch
+        let primaryTop = bDrag.primaryTop
+        let axis = bDrag.session.axis
 
         var anyClamped = bDrag.isClamped
+
+        // 1. Native own-process windows update immediately on MainActor.
+        var externalJobs: [(CGWindowID, LinkedTileRecord, CGRect, CGRect, Bool)] = []
         for id in orderedIDs {
             guard epoch.matches(token),
                   let rec = bDrag.records[id],
                   let target = targetFrames[id],
                   let cur = bDrag.currentFrames[id] else { continue }
-            if LinkedWindowTiling.near(target, cur, tolerance: 0.7) { continue }
-            if let actual = await write(rec, target: target, expected: cur, state: dummyDrag) {
-                guard epoch.matches(token) else { return }
+            if !final && LinkedWindowTiling.near(target, cur, tolerance: 0.7) { continue }
+            let isShrinking = axis == .horizontal ? (target.width < cur.width - 0.5) : (target.height < cur.height - 0.5)
+            if rec.handle == nil || rec.pid == ownPID {
+                if let window = native(rec) {
+                    window.setFrame(target, display: true, animate: false)
+                    bDrag.currentFrames[id] = window.frame
+                }
+            } else {
+                externalJobs.append((id, rec, target, cur, isShrinking))
+            }
+        }
+
+        // 2. External windows commit in PARALLEL with minimal AX IPC (1-3 calls instead of 8-9 serial calls).
+        if !externalJobs.isEmpty {
+            let results: [(CGWindowID, CGRect, CGRect?)] = await withTaskGroup(of: (CGWindowID, CGRect, CGRect?).self) { taskGroup in
+                for (id, rec, target, cur, isShrinking) in externalJobs {
+                    taskGroup.addTask {
+                        let actual = await Self.writeBridgeWindowFast(
+                            rec,
+                            target: target,
+                            previous: cur,
+                            isShrinking: isShrinking,
+                            final: final,
+                            token: token,
+                            gate: gate,
+                            primaryTop: primaryTop
+                        )
+                        return (id, target, actual)
+                    }
+                }
+                var out: [(CGWindowID, CGRect, CGRect?)] = []
+                for await r in taskGroup { out.append(r) }
+                return out
+            }
+            guard epoch.matches(token) else { return }
+            for (id, target, actual) in results {
+                guard let actual else { continue }
                 bDrag.currentFrames[id] = actual
-                // Dynamic min-size learning if an external app resists shrinking.
-                let shrunkAxisTarget = bDrag.session.axis == .horizontal ? target.width : target.height
-                let shrunkAxisActual = bDrag.session.axis == .horizontal ? actual.width : actual.height
+                let shrunkAxisTarget = axis == .horizontal ? target.width : target.height
+                let shrunkAxisActual = axis == .horizontal ? actual.width : actual.height
                 if shrunkAxisActual > shrunkAxisTarget + 3,
                    let tightened = bDrag.session.clampedSession(blockingTileID: id, actualFrame: actual) {
                     bDrag.session = tightened
@@ -1571,6 +2541,9 @@ final class LinkedWindowResizeController {
             latest.session = bDrag.session
             latest.isClamped = anyClamped
             bridgeDrag = latest
+            if anyClamped || final {
+                updateActiveShellsLive(updatedFrames: bDrag.currentFrames)
+            }
             if anyClamped {
                 let ratios = latest.session.ratios(at: latest.targetCenter)
                 let mid: CGPoint
@@ -1585,11 +2558,87 @@ final class LinkedWindowResizeController {
         }
     }
 
+    /// Minimal-IPC parallel AX writer for live divider drag:
+    /// shrinks size before moving, or moves origin before growing, and avoids redundant
+    /// validAX + before-read + double-position round trips during 60Hz motion.
+    private nonisolated static func writeBridgeWindowFast(
+        _ record: LinkedTileRecord,
+        target: CGRect,
+        previous: CGRect,
+        isShrinking: Bool,
+        final: Bool,
+        token: UInt64,
+        gate: LinkedResizeEpoch,
+        primaryTop: CGFloat
+    ) async -> CGRect? {
+        guard gate.matches(token), record.handle != nil else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInteractive).async {
+                guard gate.matches(token), let handle = record.handle else {
+                    continuation.resume(returning: nil); return
+                }
+                var point = CGPoint(x: round(target.origin.x), y: round(primaryTop - target.maxY))
+                var size = CGSize(width: round(target.width), height: round(target.height))
+                guard let posVal = AXValueCreate(.cgPoint, &point),
+                      let sizeVal = AXValueCreate(.cgSize, &size) else {
+                    continuation.resume(returning: nil); return
+                }
+
+                let prevQX = round(previous.origin.x)
+                let prevQY = round(primaryTop - previous.maxY)
+                let originChanged = final || abs(point.x - prevQX) > 0.5 || abs(point.y - prevQY) > 0.5
+                let sizeChanged = final || abs(size.width - round(previous.width)) > 0.5 || abs(size.height - round(previous.height)) > 0.5
+
+                AXUIElementSetMessagingTimeout(handle, final ? 0.12 : 0.08)
+                if isShrinking {
+                    if sizeChanged {
+                        _ = AXUIElementSetAttributeValue(handle, kAXSizeAttribute as CFString, sizeVal)
+                    }
+                    if originChanged {
+                        _ = AXUIElementSetAttributeValue(handle, kAXPositionAttribute as CFString, posVal)
+                    }
+                } else {
+                    if originChanged {
+                        _ = AXUIElementSetAttributeValue(handle, kAXPositionAttribute as CFString, posVal)
+                    }
+                    if sizeChanged {
+                        _ = AXUIElementSetAttributeValue(handle, kAXSizeAttribute as CFString, sizeVal)
+                    }
+                }
+
+                if final {
+                    // One exact readback on release to reconcile any app-enforced minimum size.
+                    let after = Self.axFrame(handle, top: primaryTop)
+                    if let after, abs(after.minX - target.minX) > 2 || abs(after.maxY - target.maxY) > 2 {
+                        _ = AXUIElementSetAttributeValue(handle, kAXPositionAttribute as CFString, posVal)
+                        continuation.resume(returning: Self.axFrame(handle, top: primaryTop) ?? after)
+                    } else {
+                        continuation.resume(returning: after ?? target)
+                    }
+                } else if isShrinking {
+                    // Only read kAXSizeAttribute (1 IPC call) when shrinking so dynamic min-size clamping stays responsive.
+                    var rawSize: CFTypeRef?
+                    var actualSize = CGSize(width: target.width, height: target.height)
+                    if AXUIElementCopyAttributeValue(handle, kAXSizeAttribute as CFString, &rawSize) == .success,
+                       let val = rawSize, CFGetTypeID(val) == AXValueGetTypeID() {
+                        _ = AXValueGetValue(val as! AXValue, .cgSize, &actualSize)
+                    }
+                    continuation.resume(returning: CGRect(origin: target.origin, size: actualSize))
+                } else {
+                    continuation.resume(returning: target)
+                }
+            }
+        }
+    }
+
     private func finishBridgeDrag() {
         if let bDrag = bridgeDrag {
             for (id, frame) in bDrag.currentFrames {
                 records[id]?.frame = frame
             }
+        }
+        for panel in shellPanels.values {
+            panel.setLiveInteracting(false)
         }
         bridgeDrag = nil
         isBridgeDragging = false
@@ -1698,6 +2747,7 @@ final class LinkedWindowResizeController {
                         currentFrames[id] = actual
                     }
                 }
+                self.updateActiveShellsLive(updatedFrames: currentFrames)
                 if step < steps && stepDurationNs > 0 {
                     try? await Task.sleep(nanoseconds: stepDurationNs)
                 }
@@ -1761,7 +2811,7 @@ final class LinkedWindowResizeController {
 
     private func observe(_ type: NSEvent.EventType, point: CGPoint, eventWindowNumber: Int?) {
         if type == .mouseMoved {
-            guard !dividerPanels.isEmpty, !isBridgeDragging else { return }
+            guard !dividerPanels.isEmpty, !isBridgeDragging, !isGroupDragging else { return }
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastProximityCheck >= 1.0 / 30.0 {
                 lastProximityCheck = now
@@ -1770,30 +2820,68 @@ final class LinkedWindowResizeController {
             return
         }
 
-        // Ignore events originating from any LinkedWindowDividerPanel so bridge & edge handlers never double-fire.
-        if isBridgeDragging { return }
-        if let winNum = eventWindowNumber, dividerWindowNumbers().contains(winNum) { return }
-        if type == .leftMouseDown, dividerPanels.values.contains(where: { panel in
-            guard panel.isVisible, panel.frame.contains(point) else { return false }
-            let local = panel.convertPoint(fromScreen: point)
-            return panel.contentView?.hitTest(local) != nil
-        }) { return }
+        // Ignore events originating from any LinkedWindowDividerPanel or LinkedWindowSplitTabPanel.
+        if isBridgeDragging || isGroupDragging { return }
+        if let winNum = eventWindowNumber,
+           dividerWindowNumbers().contains(winNum) || tabWindowNumbers().contains(winNum) { return }
+        if type == .leftMouseDown {
+            let hitTab = tabPanels.values.contains(where: { $0.containsScreenPoint(point) })
+                || rimDragPanels.values.contains(where: { $0.containsScreenPoint(point) })
+            if hitTab { return }
+            if tabPanels.values.contains(where: \.isExpanded) {
+                collapseAllExpandedTabs()
+            }
+            if dividerPanels.values.contains(where: { panel in
+                guard panel.isVisible, panel.frame.contains(point) else { return false }
+                let local = panel.convertPoint(fromScreen: point)
+                return panel.contentView?.hitTest(local) != nil
+            }) { return }
+        }
 
         switch type {
         case .leftMouseDown:
-            guard records.count >= 2 else { return }
-            beginNativeEdgeDrag(point)
+            stopDragSnap(fadeOutPreview: false)
+            if !activeShellGroups.isEmpty {
+                startLiveShellTracking()
+            }
+            if records.count >= 2 {
+                beginNativeEdgeDrag(point)
+            }
+            if drag == nil,
+               AppSettings.shared.windowManagementEnabled,
+               AppSettings.shared.linkedWindowDividerEnabled {
+                prepareDragSnapProbe(at: point)
+            }
         case .leftMouseDragged:
-            guard var state = drag else { return }
-            state.latestPoint = point
-            state.didDrag = state.didDrag || hypot(point.x - state.startPoint.x, point.y - state.startPoint.y) > 2
-            drag = state
-            if state.didDrag { request(final: false) }
+            if !activeShellGroups.isEmpty && !liveTrackingActive {
+                startLiveShellTracking()
+            }
+            if var state = drag {
+                if dragSnapRuntime != nil { stopDragSnap(fadeOutPreview: false) }
+                state.latestPoint = point
+                state.didDrag = state.didDrag || hypot(point.x - state.startPoint.x, point.y - state.startPoint.y) > 2
+                drag = state
+                if state.didDrag { request(final: false) }
+            } else if dragSnapRuntime != nil {
+                handleDragSnapPointerMove(to: point)
+            }
         case .leftMouseUp:
+            if liveTrackingActive {
+                scheduleStopLiveShellTracking(after: 0.22)
+            }
             if var state = drag, state.didDrag {
+                stopDragSnap(fadeOutPreview: false)
                 state.latestPoint = point
                 drag = state
                 request(final: true)
+            } else if let runtime = dragSnapRuntime {
+                let armed = runtime.session.armedPlan
+                stopDragSnap(fadeOutPreview: true)
+                if let armed {
+                    commitDragSnapPlan(armed, runtime: runtime)
+                } else if AppSettings.shared.linkedWindowDividerEnabled {
+                    scheduleDetection(delay: 0.16)
+                }
             } else {
                 if drag != nil { cancelGesture() }
                 if AppSettings.shared.linkedWindowDividerEnabled {
@@ -1802,6 +2890,456 @@ final class LinkedWindowResizeController {
             }
         default:
             break
+        }
+    }
+
+    // MARK: - Magnetic Drag-to-Split & Drop-Into-Group
+
+    private func prepareDragSnapProbe(at startPoint: CGPoint) {
+        guard !dragSnapProbeInFlight, !isBridgeDragging, !isGroupDragging, drag == nil else { return }
+
+        let screens = NSScreen.screens
+        guard let top = screens.first(where: { $0.frame.origin == .zero })?.frame.maxY ?? screens.first?.frame.maxY else { return }
+        let displays = screens.compactMap { screen in
+            SpatialDockController.displayID(screen).map { SpatialDockDisplay(id: $0, bounds: CGDisplayBounds($0)) }
+        }
+        guard !displays.isEmpty else { return }
+
+        var displayFrames: [CGDirectDisplayID: CGRect] = [:]
+        var workAreas: [CGDirectDisplayID: CGRect] = [:]
+        for screen in screens {
+            if let did = SpatialDockController.displayID(screen) {
+                displayFrames[did] = screen.frame
+                workAreas[did] = SpatialDockWorkArea.shared.visibleFrame(for: screen)
+            }
+        }
+
+        let excludedIDs = dividerWindowIDs()
+            .union(shellWindowIDs())
+            .union(tabWindowIDs())
+            .union(previewWindowIDs())
+        let activeGroupMemberIDs = Set(activeShellGroups.values.flatMap(\.windowIDs))
+        let groupsSnapshot: [LinkedWindowDragSnapEngine.ExistingGroup] = activeShellGroups.values.map { g in
+            LinkedWindowDragSnapEngine.ExistingGroup(
+                key: g.key,
+                display: g.display,
+                workArea: g.workArea,
+                windowIDs: g.windowIDs,
+                frames: g.frames,
+                pids: g.pids,
+                gap: g.gap
+            )
+        }
+
+        let ownPID = getpid()
+        var ownResizableByID: [CGWindowID: (Bool, CGSize)] = [:]
+        for w in NSApp.windows where !(w is NSPanel) && w.isVisible && !w.isMiniaturized && !w.styleMask.contains(.fullScreen) {
+            if let wid = SpatialDockPolicy.windowID(for: w.windowNumber) {
+                ownResizableByID[wid] = (w.styleMask.contains(.resizable), LinkedWindowTiling.nativeMinimumSize(for: w))
+            }
+        }
+        let cachedMinimums = Dictionary(uniqueKeysWithValues: records.map { ($0.key, $0.value.minimum) })
+        let stageManagerEnabled = LinkedWindowTiling.stageManagerEnabled()
+        let startTimestamp = ProcessInfo.processInfo.systemUptime
+        let token = epoch.advance()
+
+        dragSnapProbeInFlight = true
+        trackingQueue.async { [weak self] in
+            guard let topologies = SpatialDockSpaceScope.topology(displays: displays),
+                  let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+                Task { @MainActor [weak self] in self?.dragSnapProbeInFlight = false }
+                return
+            }
+
+            var bundleByPID: [pid_t: String?] = [:]
+            func bundleIdentifier(for pid: pid_t) -> String? {
+                if let cached = bundleByPID[pid] { return cached }
+                let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                bundleByPID[pid] = .some(bundle)
+                return bundle
+            }
+            func descriptor(for row: [String: Any]) -> LinkedWindowTiling.SurfaceDescriptor? {
+                guard let id = row[kCGWindowNumber as String] as? CGWindowID,
+                      let pid = row[kCGWindowOwnerPID as String] as? pid_t,
+                      let dict = row[kCGWindowBounds as String] as? [String: Any],
+                      let frame = CGRect(dictionaryRepresentation: dict as CFDictionary) else { return nil }
+                return LinkedWindowTiling.SurfaceDescriptor(
+                    id: id,
+                    ownerName: row[kCGWindowOwnerName as String] as? String ?? "",
+                    bundleIdentifier: bundleIdentifier(for: pid),
+                    windowName: row[kCGWindowName as String] as? String ?? "",
+                    layer: row[kCGWindowLayer as String] as? Int ?? 0,
+                    quartzFrame: frame,
+                    sharingState: row[kCGWindowSharingState as String] as? Int ?? 1,
+                    isOnscreen: (row[kCGWindowIsOnscreen as String] as? Bool) ?? true
+                )
+            }
+            let stageManagerOverlays = LinkedWindowTiling.stageManagerStripOverlayFrames(
+                surfaces: rows.compactMap(descriptor(for:)),
+                stageManagerEnabled: stageManagerEnabled
+            )
+
+            struct ScannedWindow {
+                let id: CGWindowID
+                let pid: pid_t
+                let display: CGDirectDisplayID
+                let frame: CGRect
+                let minimum: CGSize
+                let zOrder: Int
+                let isResizable: Bool
+            }
+
+            var scanned: [ScannedWindow] = []
+            var pidsByID: [CGWindowID: pid_t] = [:]
+            var zOrder = 0
+
+            for row in rows {
+                if let surface = descriptor(for: row),
+                   LinkedWindowTiling.isExcludedFromDividerDetection(
+                       surface,
+                       stageManagerOverlayFrames: stageManagerOverlays,
+                       stageManagerEnabled: stageManagerEnabled
+                   ) {
+                    continue
+                }
+                guard row[kCGWindowLayer as String] as? Int == 0,
+                      (row[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                      let id = row[kCGWindowNumber as String] as? CGWindowID,
+                      let pid = row[kCGWindowOwnerPID as String] as? pid_t,
+                      !excludedIDs.contains(id),
+                      let dict = row[kCGWindowBounds as String] as? [String: Any],
+                      let quartzRect = CGRect(dictionaryRepresentation: dict as CFDictionary),
+                      quartzRect.width >= 120, quartzRect.height >= 80,
+                      let displayID = SpatialDockPolicy.owner(of: quartzRect, displays: displays) else { continue }
+
+                let cocoaRect = CGRect(x: quartzRect.minX, y: top - quartzRect.maxY, width: quartzRect.width, height: quartzRect.height)
+                let isResizable: Bool
+                let minSize: CGSize
+                if pid == ownPID {
+                    if let info = ownResizableByID[id] {
+                        isResizable = info.0
+                        minSize = info.1
+                    } else {
+                        isResizable = false
+                        minSize = CGSize(width: 220, height: 160)
+                    }
+                } else {
+                    isResizable = true
+                    minSize = cachedMinimums[id] ?? CGSize(width: 220, height: 160)
+                }
+
+                pidsByID[id] = pid
+                scanned.append(ScannedWindow(
+                    id: id, pid: pid, display: displayID, frame: cocoaRect,
+                    minimum: minSize, zOrder: zOrder, isResizable: isResizable
+                ))
+                zOrder += 1
+            }
+
+            // Identify the frontmost resizable floating window under startPoint.
+            guard let hit = scanned.first(where: { $0.frame.contains(startPoint) }),
+                  hit.isResizable,
+                  !activeGroupMemberIDs.contains(hit.id),
+                  let scope = topologies.first(where: { $0.display == hit.display && $0.isOrdinary }),
+                  let spaceOrder = SpatialDockSpaceScope.workspaceWindowOrder(spaceID: scope.currentID),
+                  let displayFrame = displayFrames[hit.display],
+                  let workArea = workAreas[hit.display] else {
+                Task { @MainActor [weak self] in self?.dragSnapProbeInFlight = false }
+                return
+            }
+
+            let spaceSet = Set(spaceOrder)
+            guard spaceSet.contains(hit.id) else {
+                Task { @MainActor [weak self] in self?.dragSnapProbeInFlight = false }
+                return
+            }
+
+            let onSpaceCandidates: [LinkedWindowDragSnapEngine.CandidateWindow] = scanned
+                .filter { $0.display == hit.display && spaceSet.contains($0.id) && $0.isResizable }
+                .map {
+                    LinkedWindowDragSnapEngine.CandidateWindow(
+                        id: $0.id, pid: $0.pid, frame: $0.frame, minimum: $0.minimum, zOrder: $0.zOrder
+                    )
+                }
+            let displayGroups = groupsSnapshot.filter { $0.display == hit.display }
+            guard onSpaceCandidates.count >= 2 || !displayGroups.isEmpty else {
+                Task { @MainActor [weak self] in self?.dragSnapProbeInFlight = false }
+                return
+            }
+
+            let session = LinkedWindowDragSnapEngine.Session(
+                draggedID: hit.id,
+                startPointer: startPoint,
+                initialWindowFrame: hit.frame,
+                draggedMinimum: hit.minimum,
+                startTimestamp: startTimestamp
+            )
+            let runtime = DragSnapRuntime(
+                token: token,
+                session: session,
+                display: hit.display,
+                displayFrame: displayFrame,
+                workArea: workArea,
+                displays: displays,
+                primaryTop: top,
+                space: scope.currentID,
+                candidates: onSpaceCandidates,
+                existingGroups: displayGroups,
+                pids: pidsByID,
+                latestDraggedFrame: hit.frame
+            )
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.dragSnapProbeInFlight = false
+                // Abort if left mouse button was already released, or another gesture took over.
+                guard self.epoch.matches(token),
+                      (NSEvent.pressedMouseButtons & 1) != 0,
+                      !self.isBridgeDragging, !self.isGroupDragging, self.drag == nil else { return }
+                self.dragSnapRuntime = runtime
+                self.startDragSnapTimer()
+            }
+        }
+    }
+
+    private func startDragSnapTimer() {
+        dragSnapTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(33), repeating: .milliseconds(33), leeway: .milliseconds(4))
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.tickDragSnapTracking()
+            }
+        }
+        dragSnapTimer = timer
+        timer.resume()
+    }
+
+    private func tickDragSnapTracking() {
+        guard let runtime = dragSnapRuntime else {
+            stopDragSnap(fadeOutPreview: true)
+            return
+        }
+        // Safety guard: if mouse-up was somehow missed, clean up immediately.
+        if (NSEvent.pressedMouseButtons & 1) == 0 {
+            stopDragSnap(fadeOutPreview: true)
+            return
+        }
+        guard !dragSnapQueryInFlight else { return }
+
+        let draggedID = runtime.session.draggedID
+        let primaryTop = runtime.primaryTop
+        let token = runtime.token
+        dragSnapQueryInFlight = true
+        trackingQueue.async { [weak self] in
+            var rawID = UnsafeRawPointer(bitPattern: UInt(draggedID))
+            let array = CFArrayCreate(kCFAllocatorDefault, &rawID, 1, nil)
+            var cocoaRect: CGRect?
+            if let array,
+               let rows = CGWindowListCreateDescriptionFromArray(array) as? [[String: Any]],
+               let row = rows.first,
+               let dict = row[kCGWindowBounds as String] as? [String: Any],
+               let q = CGRect(dictionaryRepresentation: dict as CFDictionary),
+               (row[kCGWindowAlpha as String] as? Double ?? 1) > 0.01 {
+                cocoaRect = CGRect(x: q.minX, y: primaryTop - q.maxY, width: q.width, height: q.height)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.dragSnapQueryInFlight = false
+                guard var current = self.dragSnapRuntime, current.token == token else { return }
+                if let cocoaRect {
+                    current.latestDraggedFrame = cocoaRect
+                    self.dragSnapRuntime = current
+                }
+                self.evaluateDragSnapTick(pointer: NSEvent.mouseLocation, draggedFrame: current.latestDraggedFrame)
+            }
+        }
+    }
+
+    private func handleDragSnapPointerMove(to point: CGPoint) {
+        guard let runtime = dragSnapRuntime else { return }
+        evaluateDragSnapTick(pointer: point, draggedFrame: runtime.latestDraggedFrame)
+    }
+
+    private func evaluateDragSnapTick(pointer: CGPoint, draggedFrame: CGRect) {
+        guard var runtime = dragSnapRuntime else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let result = runtime.session.update(
+            pointer: pointer,
+            draggedFrame: draggedFrame,
+            timestamp: now,
+            candidates: runtime.candidates,
+            existingGroups: runtime.existingGroups,
+            workArea: runtime.workArea
+        )
+        dragSnapRuntime = runtime
+
+        if runtime.session.isRejectedAsResize {
+            stopDragSnap(fadeOutPreview: true)
+            return
+        }
+
+        switch result {
+        case .armed(let plan):
+            let panel = dragSnapPreviewPanel ?? {
+                let p = LinkedWindowDragSnapPreviewPanel()
+                dragSnapPreviewPanel = p
+                return p
+            }()
+            panel.showPreview(plan: plan, on: runtime.displayFrame)
+        case .pending:
+            break
+        case .inactive:
+            dragSnapPreviewPanel?.fadeOutAndHide()
+        }
+    }
+
+    private func stopDragSnap(fadeOutPreview: Bool) {
+        dragSnapTimer?.cancel()
+        dragSnapTimer = nil
+        dragSnapRuntime = nil
+        dragSnapQueryInFlight = false
+        if fadeOutPreview {
+            dragSnapPreviewPanel?.fadeOutAndHide()
+        } else {
+            dragSnapPreviewPanel?.hideImmediately()
+        }
+    }
+
+    private func commitDragSnapPlan(_ plan: LinkedWindowDragSnapEngine.SnapPlan, runtime: DragSnapRuntime) {
+        dragSnapCommitTask?.cancel()
+        equalizeTask?.cancel()
+        equalizeTask = nil
+        layoutPresetTask?.cancel()
+        layoutPresetTask = nil
+        collapseAllExpandedTabs()
+        stopLiveShellTracking()
+
+        let token = epoch.advance()
+        isBridgeDragging = true
+        let ownPID = getpid()
+        let windowIDs = Array(plan.targetFrames.keys)
+
+        // Merge PIDs from runtime scan and any target group.
+        var pids = runtime.pids
+        if let gKey = plan.groupKey, let group = activeShellGroups[gKey] {
+            for (wid, pid) in group.pids { pids[wid] = pid }
+        }
+
+        var preResolved: [CGWindowID: LinkedTileRecord] = [:]
+        for id in windowIDs {
+            let currentFrame = runtime.candidates.first(where: { $0.id == id })?.frame
+                ?? (plan.groupKey.flatMap { activeShellGroups[$0]?.frames[id] })
+                ?? plan.targetFrames[id]
+                ?? .zero
+            if let existing = records[id], existing.space == runtime.space, existing.display == runtime.display {
+                var updated = existing
+                updated.frame = currentFrame
+                preResolved[id] = updated
+            } else if pids[id] == ownPID,
+                      let ownWin = NSApp.windows.first(where: { !($0 is NSPanel) && SpatialDockPolicy.windowID(for: $0.windowNumber) == id }),
+                      let rec = LinkedTileRecord.make(
+                          id: id, app: NSRunningApplication.current,
+                          display: runtime.display, displays: runtime.displays,
+                          workArea: runtime.workArea, frame: ownWin.frame,
+                          minimum: LinkedWindowTiling.nativeMinimumSize(for: ownWin),
+                          handle: nil, nativeIdentity: LinkedNativeTileIdentity(ownWin)
+                      ) {
+                preResolved[id] = rec
+            }
+        }
+
+        dragSnapCommitTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isBridgeDragging = false
+                self.dragSnapCommitTask = nil
+                self.scheduleDetection(delay: 0.08)
+            }
+
+            var resolved = preResolved
+            let missing = windowIDs.filter { resolved[$0] == nil }
+            if !missing.isEmpty {
+                let extra: [CGWindowID: (AXUIElement, CGSize)] = await withCheckedContinuation { cont in
+                    self.queue.async {
+                        var map: [CGWindowID: (AXUIElement, CGSize)] = [:]
+                        for id in missing {
+                            guard self.epoch.matches(token), let pid = pids[id], pid != ownPID else { continue }
+                            if let handle = Self.findAXWindow(id: id, pid: pid) {
+                                map[id] = (handle, Self.axMinimum(handle))
+                            }
+                        }
+                        cont.resume(returning: map)
+                    }
+                }
+                guard self.epoch.matches(token) else { return }
+                for (id, (handle, minSize)) in extra {
+                    guard let pid = pids[id],
+                          let app = NSRunningApplication(processIdentifier: pid),
+                          let frame = plan.targetFrames[id],
+                          let rec = LinkedTileRecord.make(
+                              id: id, app: app, display: runtime.display, displays: runtime.displays,
+                              workArea: runtime.workArea, frame: frame, minimum: minSize, handle: handle
+                          ) else { continue }
+                    resolved[id] = rec
+                    self.records[id] = rec
+                }
+            }
+
+            var landedFrames = plan.targetFrames
+            let gate = self.epoch
+            let displays = runtime.displays
+            let primaryTop = runtime.primaryTop
+
+            // Own-process windows animate directly on MainActor.
+            for id in windowIDs {
+                guard let rec = resolved[id], let target = plan.targetFrames[id],
+                      rec.handle == nil || rec.pid == ownPID else { continue }
+                if Self.validScope(rec, displays: displays), let window = self.native(rec) {
+                    window.setFrame(target, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+                    landedFrames[id] = window.frame
+                }
+            }
+
+            // External windows commit concurrently in one shot (single AX write per window).
+            let externalPairs: [(CGWindowID, LinkedTileRecord, CGRect)] = windowIDs.compactMap { id in
+                guard let rec = resolved[id], let target = plan.targetFrames[id],
+                      rec.handle != nil, rec.pid != ownPID else { return nil }
+                return (id, rec, target)
+            }
+
+            if !externalPairs.isEmpty {
+                let results: [(CGWindowID, CGRect?)] = await withTaskGroup(of: (CGWindowID, CGRect?).self) { taskGroup in
+                    for (id, rec, target) in externalPairs {
+                        taskGroup.addTask {
+                            let actual = await Self.writeExternalLayoutFrameConcurrently(
+                                rec,
+                                target: target,
+                                token: token,
+                                gate: gate,
+                                displays: displays,
+                                primaryTop: primaryTop
+                            )
+                            return (id, actual)
+                        }
+                    }
+                    var collected: [(CGWindowID, CGRect?)] = []
+                    for await pair in taskGroup {
+                        collected.append(pair)
+                    }
+                    return collected
+                }
+                guard self.epoch.matches(token) else { return }
+                for (id, actual) in results {
+                    if let actual {
+                        landedFrames[id] = actual
+                    }
+                }
+            }
+
+            for (id, frame) in landedFrames {
+                self.records[id]?.frame = frame
+            }
         }
     }
 
@@ -1866,7 +3404,7 @@ final class LinkedWindowResizeController {
         pending = true
         pendingFinal = pendingFinal || final
         guard !updating, !scheduled else { return }
-        let delay = final ? 0 : max(0, 1.0 / 30 - (ProcessInfo.processInfo.systemUptime - lastUpdate))
+        let delay = final ? 0 : max(0, 1.0 / 60 - (ProcessInfo.processInfo.systemUptime - lastUpdate))
         if delay > 0 {
             scheduled = true
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
