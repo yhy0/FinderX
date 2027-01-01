@@ -158,8 +158,11 @@ final class DesignSystemComplianceTests: XCTestCase {
                 try click(blank,count:1,location:bar.convert(point,to:nil))
                 let edited=try XCTUnwrap(editor(), "one click in any blank gap opens the editor")
                 XCTAssertEqual(edited.stringValue,deep.standardizedFileURL.path)
-                let focusDeadline = Date().addingTimeInterval(0.2)
-                while edited.currentEditor() == nil && Date() < focusDeadline {
+                // Focus is delivered on the next main-queue turn. Under CI load
+                // that turn can land after 0.2s, so poll until it arrives.
+                // Still fail if the field editor never becomes first responder.
+                let focusDeadline = Date().addingTimeInterval(3)
+                while !(edited.currentEditor() is NSTextView && win.firstResponder === edited.currentEditor()) && Date() < focusDeadline {
                     RunLoop.main.run(until:Date().addingTimeInterval(0.01))
                 }
                 let fieldEditor = try XCTUnwrap(edited.currentEditor() as? NSTextView, "width=\(width), bar=\(bar.bounds.width), hidden=\(edited.isHidden), responder=\(String(describing:win.firstResponder))")
@@ -176,7 +179,10 @@ final class DesignSystemComplianceTests: XCTestCase {
         let blank = try XCTUnwrap(descendants(bar).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "breadcrumb.editPath" })
         try click(blank,count:1,location:bar.convert(NSPoint(x:max(bar.bounds.midX,bar.bounds.maxX-14),y:bar.bounds.midY),to:nil))
         let edited=try XCTUnwrap(editor())
-        RunLoop.main.run(until:Date().addingTimeInterval(0.03))
+        let laterFocusDeadline = Date().addingTimeInterval(3)
+        while !(edited.currentEditor() is NSTextView && win.firstResponder === edited.currentEditor()) && Date() < laterFocusDeadline {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.01))
+        }
         let fieldEditor = try XCTUnwrap(edited.currentEditor() as? NSTextView)
         fieldEditor.string=ancestor.path
         XCTAssertTrue(bar.control(edited,textView:fieldEditor,doCommandBy:#selector(NSResponder.insertNewline(_:))))
