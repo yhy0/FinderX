@@ -1183,6 +1183,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         let wantOn = (launchAtLoginSwitch.state == .on)
         do {
             try LaunchAtLoginManager.setEnabled(wantOn)
+        } catch let conflict as LaunchAtLoginPathConflict {
+            LaunchAtLoginManager.presentPathConflict(conflict, in: window)
         } catch {
             AlertPresenter.showError(
                 title: L("无法更新开机自启动设置", "Could Not Update Launch at Login"),

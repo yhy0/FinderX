@@ -987,4 +987,110 @@ final class SpatialDockContextMenuTests: XCTestCase {
         XCTAssertTrue(siblingProc.isRunning, "Unrelated sibling process must remain untouched")
     }
 
+    func testAllSystemPIDsEnumeratesFullProcessTableWithoutQuarterTruncation() {
+        // proc_listallpids returns PID count, NOT byte count. Dividing by
+        // MemoryLayout<pid_t>.size truncated the scan to the newest ~25% of
+        // PIDs and silently missed older background helpers (e.g. an app's
+        // language_server) that live toward the tail of the table.
+        let estimated = Int(proc_listallpids(nil, 0))
+        XCTAssertGreaterThan(estimated, 16)
+        let allPIDs = SpatialDockNativeBackgroundPolicy.allSystemPIDs()
+        XCTAssertGreaterThan(allPIDs.count, estimated / 2,
+                             "allSystemPIDs must not truncate proc_listallpids count by sizeof(pid_t)")
+        XCTAssertTrue(allPIDs.contains(getpid()), "Current test process must be present")
+        XCTAssertTrue(allPIDs.contains(1), "PID 1 (launchd) at tail of proc_listallpids must be reached")
+    }
+
+    @MainActor
+    func testNativeBackgroundStopAlsoTerminatesExternalChildSpawnedByAppHelper() throws {
+        // Background helpers inside <App>.app (such as Antigravity's
+        // language_server) often spawn external workers (e.g. node/MCP servers)
+        // outside the .app bundle that keep the app's coalition alive in Dock.
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinderX-BGTree-" + UUID().uuidString, isDirectory: true)
+        let appBundle = root.appendingPathComponent("Fixture.app", isDirectory: true)
+        let helperDir = appBundle.appendingPathComponent("Contents/Resources/bin", isDirectory: true)
+        let externalDir = root.appendingPathComponent("external-worker", isDirectory: true)
+        try FileManager.default.createDirectory(at: helperDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helperExec = helperDir.appendingPathComponent("bg-parent")
+        let childExec = externalDir.appendingPathComponent("worker-child")
+
+        let childSource = root.appendingPathComponent("child.c")
+        try "#include <unistd.h>\nint main(void) { for (;;) { sleep(30); } return 0; }\n"
+            .write(to: childSource, atomically: true, encoding: .utf8)
+        let parentSource = root.appendingPathComponent("parent.c")
+        let parentC = [
+            "#include <stdio.h>",
+            "#include <unistd.h>",
+            "int main(int argc, char **argv) {",
+            "    if (argc < 2) return 2;",
+            "    pid_t pid = fork();",
+            "    if (pid == 0) { execl(argv[1], argv[1], (char *)0); _exit(127); }",
+            "    printf(\"%d\\n\", (int)pid);",
+            "    fflush(stdout);",
+            "    for (;;) { sleep(30); }",
+            "    return 0;",
+            "}",
+        ].joined(separator: "\n")
+        try parentC.write(to: parentSource, atomically: true, encoding: .utf8)
+
+        for (srcFile, outFile) in [(childSource, childExec), (parentSource, helperExec)] {
+            let cc = Process()
+            cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+            cc.arguments = ["-o", outFile.path, srcFile.path]
+            try cc.run()
+            cc.waitUntilExit()
+            XCTAssertEqual(cc.terminationStatus, 0)
+        }
+
+        let pipe = Pipe()
+        let parentProc = Process()
+        parentProc.executableURL = helperExec
+        parentProc.arguments = [childExec.path]
+        parentProc.standardOutput = pipe
+        try parentProc.run()
+        defer { if parentProc.isRunning { parentProc.terminate() } }
+
+        // Read just the first line so we don't block waiting for EOF on an
+        // inherited pipe fd held open by the sleeping parent/child.
+        var lineBytes = Data()
+        while true {
+            let chunk = pipe.fileHandleForReading.readData(ofLength: 1)
+            if chunk.isEmpty { break }
+            if chunk[0] == 0x0A { break }
+            lineBytes.append(chunk)
+        }
+        let childPID = try XCTUnwrap(
+            Int32(String(decoding: lineBytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)),
+            "Parent helper must report spawned child PID"
+        )
+        defer { _ = kill(childPID, SIGKILL) }
+
+        Thread.sleep(forTimeInterval: 0.05)
+
+        let matched = SpatialDockNativeBackgroundPolicy.matchingProcessPIDs(path: appBundle.path)
+        XCTAssertTrue(matched.contains(parentProc.processIdentifier), "In-bundle parent helper must match")
+        XCTAssertTrue(matched.contains(childPID), "External child spawned by in-bundle helper must also match")
+
+        let stopped = SpatialDockNativeBackgroundPolicy.stopRunningInBackground(
+            path: appBundle.path,
+            bundleID: nil,
+            from: [],
+            includeBSDProcesses: true,
+            escalateAfter: 0.3
+        )
+        XCTAssertTrue(stopped.contains(parentProc.processIdentifier))
+        XCTAssertTrue(stopped.contains(childPID))
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while (parentProc.isRunning || kill(childPID, 0) == 0) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertFalse(parentProc.isRunning, "Parent helper must exit")
+        XCTAssertNotEqual(kill(childPID, 0), 0, "External child process must also exit")
+    }
+
 }

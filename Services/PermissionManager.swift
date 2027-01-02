@@ -372,6 +372,18 @@ enum PermissionManager {
     }
 }
 
+struct LaunchAtLoginPathConflict: LocalizedError {
+    static let installedPath = "/Applications/Finder X.app"
+    let runningPath: String
+
+    var errorDescription: String? {
+        L(
+            "系统登录项绑定的是 \(Self.installedPath)，而当前运行的 Finder X 位于另一个路径：\n\(runningPath)\n\nmacOS 因此拒绝了此次更改，现有的系统登录项未被修改。请退出当前副本，改从 \(Self.installedPath) 启动后再更改开机自启动设置，或打开登录项设置进行管理。",
+            "The system login item is bound to \(Self.installedPath), but this copy of Finder X is running from a different path:\n\(runningPath)\n\nmacOS therefore refused this change. The existing system login item was not modified. Quit this copy and open \(Self.installedPath) to change Launch at Login, or open Login Items settings to manage it."
+        )
+    }
+}
+
 /// Finder X 自身开机登录自启管理（基于 macOS 13+ 原生 `SMAppService.mainApp`，零外部 Helper 进程）。
 enum LaunchAtLoginManager {
     static var status: SMAppService.Status {
@@ -387,18 +399,114 @@ enum LaunchAtLoginManager {
     }
 
     static func setEnabled(_ enabled: Bool) throws {
-        if enabled {
-            if SMAppService.mainApp.status != .enabled {
-                try SMAppService.mainApp.register()
-            }
-        } else {
-            if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
+        let before = SMAppService.mainApp.status
+        var loginItemExists = before == .enabled || before == .requiresApproval
+        do {
+            if enabled {
+                if before != .enabled {
+                    try SMAppService.mainApp.register()
+                }
+            } else if loginItemExists {
                 try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            let after = SMAppService.mainApp.status
+            loginItemExists = loginItemExists || after == .enabled || after == .requiresApproval
+            if let conflict = currentPathConflict(error: error, loginItemExists: loginItemExists) {
+                throw conflict
+            }
+            throw error
+        }
+        // A different copy can fail silently. Never present an unapplied change as success.
+        let after = SMAppService.mainApp.status
+        let applied = enabled
+            ? (after == .enabled || after == .requiresApproval)
+            : (after != .enabled && after != .requiresApproval)
+        if !applied {
+            let error = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+            if let conflict = currentPathConflict(error: error, loginItemExists: false) {
+                throw conflict
             }
         }
     }
 
+    private static func currentPathConflict(error: Error, loginItemExists: Bool) -> LaunchAtLoginPathConflict? {
+        let installed = URL(fileURLWithPath: LaunchAtLoginPathConflict.installedPath)
+        let data = try? Data(contentsOf: installed.appendingPathComponent("Contents/Info.plist"))
+        let plist = data.flatMap { try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil) } as? [String: Any]
+        let installedID = plist?["CFBundleIdentifier"] as? String
+        let matchingInstalledApp = installedID != nil && installedID == Bundle.main.bundleIdentifier
+        return pathConflict(error: error, runningPath: Bundle.main.bundleURL.path,
+                            loginItemExists: loginItemExists,
+                            matchingInstalledApp: matchingInstalledApp)
+    }
+
+    static func pathConflict(error: Error, runningPath: String, loginItemExists: Bool,
+                             matchingInstalledApp: Bool) -> LaunchAtLoginPathConflict? {
+        if let conflict = error as? LaunchAtLoginPathConflict { return conflict }
+        func normalized(_ path: String) -> String {
+            URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        }
+        let running = normalized(runningPath)
+        guard running != normalized(LaunchAtLoginPathConflict.installedPath) else { return nil }
+        guard loginItemExists || (matchingInstalledApp && isPermissionDenied(error as NSError)) else { return nil }
+        return LaunchAtLoginPathConflict(runningPath: running)
+    }
+
+    private static func isPermissionDenied(_ error: NSError, depth: Int = 0) -> Bool {
+        if error.domain == NSPOSIXErrorDomain && (error.code == Int(EPERM) || error.code == Int(EACCES)) {
+            return true
+        }
+        if error.domain == NSCocoaErrorDomain &&
+            (error.code == NSFileWriteNoPermissionError || error.code == NSFileReadNoPermissionError) {
+            return true
+        }
+        // The mismatched copy may report no registered login item. Service Management
+        // can reject it with an invalid-parameter, signature, or authorization error.
+        if error.domain == "SMAppServiceErrorDomain" &&
+            [1, kSMErrorInvalidSignature, kSMErrorAuthorizationFailure].contains(error.code) {
+            return true
+        }
+        let texts = [
+            error.localizedDescription,
+            error.localizedFailureReason ?? "",
+            error.userInfo[NSDebugDescriptionErrorKey] as? String ?? ""
+        ].map { $0.lowercased() }
+        if texts.contains(where: {
+            $0.contains("operation not permitted") || $0.contains("permission denied") ||
+            $0.contains("does not match container codesign info")
+        }) {
+            return true
+        }
+        guard depth < 8 else { return false }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError,
+           isPermissionDenied(underlying, depth: depth + 1) {
+            return true
+        }
+        if let multiple = error.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] {
+            return multiple.contains { isPermissionDenied($0, depth: depth + 1) }
+        }
+        return false
+    }
+
     static func openLoginItemsSettings() {
         SMAppService.openSystemSettingsLoginItems()
+    }
+
+    @MainActor
+    static func presentPathConflict(_ conflict: LaunchAtLoginPathConflict, in window: NSWindow?) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("无法更新开机自启动设置", "Could Not Update Launch at Login")
+        alert.informativeText = conflict.errorDescription ?? ""
+        alert.addButton(withTitle: L("打开登录项设置", "Open Login Items Settings"))
+        let cancel = alert.addButton(withTitle: L("取消", "Cancel"))
+        cancel.keyEquivalent = "\u{1b}"
+        NSApp.activate(ignoringOtherApps: true)
+        AlertPresenter.present(alert, in: window) { response in
+            if response == .alertFirstButtonReturn {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        }
     }
 }

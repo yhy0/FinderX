@@ -2357,6 +2357,8 @@ final class SpatialDockController {
             var loginRow = RailMenuEntry(title: L("登录时打开", "Open at Login")) {
                 do {
                     try LaunchAtLoginManager.setEnabled(!LaunchAtLoginManager.isEnabled)
+                } catch let conflict as LaunchAtLoginPathConflict {
+                    LaunchAtLoginManager.presentPathConflict(conflict, in: nil)
                 } catch {
                     LaunchAtLoginManager.openLoginItemsSettings()
                 }

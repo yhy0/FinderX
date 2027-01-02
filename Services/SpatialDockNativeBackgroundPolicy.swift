@@ -19,6 +19,7 @@ enum SpatialDockNativeBackgroundPolicy {
         let pid: pid_t
         let startSec: UInt64
         let startUsec: UInt64
+        let execPath: String
     }
 
     static func candidates(applications: [SpatialDockAppDescriptor],
@@ -128,8 +129,10 @@ enum SpatialDockNativeBackgroundPolicy {
     }
 
     static func processIdentity(for pid: pid_t) -> ProcessIdentity? {
-        guard let info = bsdInfo(for: pid) else { return nil }
-        return ProcessIdentity(pid: pid, startSec: info.pbi_start_tvsec, startUsec: info.pbi_start_tvusec)
+        guard let info = bsdInfo(for: pid),
+              let execPath = executablePath(for: pid) else { return nil }
+        return ProcessIdentity(pid: pid, startSec: info.pbi_start_tvsec, startUsec: info.pbi_start_tvusec,
+                               execPath: execPath)
     }
 
     static func executablePath(for pid: pid_t) -> String? {
@@ -140,31 +143,80 @@ enum SpatialDockNativeBackgroundPolicy {
         return String(cString: buffer)
     }
 
+    /// Enumerates all process IDs currently visible to proc_listallpids.
+    /// Darwin's proc_listallpids returns the number of PIDs (NOT byte count,
+    /// unlike proc_listpids). Retry with a larger buffer if the process table
+    /// grew between the size probe and the fetch so older processes at the tail
+    /// of the table are never truncated.
+    static func allSystemPIDs() -> [pid_t] {
+        let initial = Int(proc_listallpids(nil, 0))
+        guard initial > 0 else { return [] }
+        var capacity = max(initial, 256) + 128
+        for _ in 0..<3 {
+            var pids = [pid_t](repeating: 0, count: capacity)
+            let returned = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+            guard returned > 0 else { return [] }
+            let count = Int(returned)
+            if count < pids.count {
+                return Array(pids.prefix(count))
+            }
+            capacity = max(count + 256, capacity * 2)
+        }
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let returned = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard returned > 0 else { return [] }
+        return Array(pids.prefix(min(Int(returned), pids.count)))
+    }
+
     /// Discovers all current-user BSD processes whose executable lives inside
     /// the exact .app bundle (including non-AppKit helpers, CLI agents, and
     /// crashpad/node/renderer helpers that NSWorkspace.runningApplications
-    /// omits or marks .prohibited).
+    /// omits or marks .prohibited), plus any current-user descendant processes
+    /// spawned by those in-bundle helpers (e.g. MCP/node workers spawned by an
+    /// app's language_server) that would otherwise keep the app's coalition
+    /// alive in macOS Dock's background state.
     static func matchingProcessPIDs(path: String) -> [pid_t] {
         let key = SpatialDockNativeTileSnapshot.pathKey(path)
         guard !key.isEmpty, key != "/",
               key != "/System/Library/CoreServices/Finder.app" else { return [] }
-        let estimated = proc_listallpids(nil, 0)
-        guard estimated > 0 else { return [] }
-        var pids = [pid_t](repeating: 0, count: Int(estimated) + 64)
-        let bytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        guard bytes > 0 else { return [] }
-        let count = Int(bytes) / MemoryLayout<pid_t>.size
+        let allPIDs = allSystemPIDs()
+        guard !allPIDs.isEmpty else { return [] }
         let selfPID = getpid()
         let myUID = getuid()
-        var matched: [pid_t] = []
-        matched.reserveCapacity(8)
-        for i in 0..<count {
-            let pid = pids[i]
+        var directMatches: [pid_t] = []
+        directMatches.reserveCapacity(8)
+        var childrenByPPID: [pid_t: [pid_t]] = [:]
+        var execPaths: [pid_t: String] = [:]
+        for pid in allPIDs {
             guard pid > 0, pid != selfPID else { continue }
             guard let info = bsdInfo(for: pid), info.pbi_uid == myUID else { continue }
-            guard let execPath = executablePath(for: pid),
-                  pathBelongsToApp(execPath, appPath: key) else { continue }
-            matched.append(pid)
+            let ppid = pid_t(info.pbi_ppid)
+            if ppid > 1 {
+                childrenByPPID[ppid, default: []].append(pid)
+            }
+            guard let execPath = executablePath(for: pid) else { continue }
+            execPaths[pid] = execPath
+            if pathBelongsToApp(execPath, appPath: key) {
+                directMatches.append(pid)
+            }
+        }
+        guard !directMatches.isEmpty else { return [] }
+        var matched = directMatches
+        var seen = Set(directMatches)
+        var queue = directMatches
+        var cursor = 0
+        while cursor < queue.count {
+            let parent = queue[cursor]
+            cursor += 1
+            for child in childrenByPPID[parent] ?? [] where !seen.contains(child) {
+                if let childExec = execPaths[child],
+                   pathBelongsToApp(childExec, appPath: "/System/Library/CoreServices/Finder.app") {
+                    continue
+                }
+                seen.insert(child)
+                matched.append(child)
+                queue.append(child)
+            }
         }
         return matched
     }
@@ -240,7 +292,7 @@ enum SpatialDockNativeBackgroundPolicy {
                           info.pbi_start_tvsec == identity.startSec,
                           info.pbi_start_tvusec == identity.startUsec,
                           let execPath = executablePath(for: identity.pid),
-                          pathBelongsToApp(execPath, appPath: key) else { continue }
+                          execPath == identity.execPath else { continue }
                     _ = kill(identity.pid, SIGKILL)
                 }
                 if let onComplete {
