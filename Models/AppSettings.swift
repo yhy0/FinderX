@@ -135,6 +135,9 @@ enum AppSettingsKey: String, CaseIterable {
     case openExternalPathsInSinglePane
     case replacesFinderContextMenu
     case fileDialogCompanionEnabled
+    case fileDialogJumpHotKeyEnabled
+    case fileDialogJumpHotKey
+    case activeFoldersEnabled
     case showMenuBarIcon
     case menuBarExtrasHideOriginalIcons
     case hasCompletedOnboarding
@@ -257,7 +260,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .spaceOldFileDays, .spaceActiveProjectDays, .ignoredOrphanPaths, .ignoredJunkPaths, .customPurgePaths: return .cleanup
         case .inputStatsEnabled: return .inputStats
         case .llmQuotaEnabled, .openRouterAPIKey: return .quota
-        case .fileDialogCompanionEnabled: return .fileDialog
+        case .fileDialogCompanionEnabled, .fileDialogJumpHotKeyEnabled, .fileDialogJumpHotKey, .activeFoldersEnabled: return .fileDialog
         case .debugLoggingEnabled: return .debug
         case .developerIndexGuardEnabled, .developerIndexGuardNotificationsEnabled, .developerIndexGuardReminderHistory, .developerIndexGuardRoots, .developerIndexGuardCustomDirectories: return .indexGuard
         case .spotlightGlobalHotKeyEnabled, .spotlightHotKey, .spotlightGitHubSearchAlias, .spotlightGoogleSearchAlias, .spotlightClipboardSearchAlias, .spotlightCleanSearchAlias, .spotlightRemoveSearchAlias, .windowManagementEnabled, .linkedWindowDividerEnabled, .windowManagementShortcuts: return .spotlight
@@ -380,6 +383,8 @@ final class AppSettings {
             Keys.calculateFolderSizes.storageKey: false,
             Keys.openExternalPathsInSinglePane.storageKey: true,
             Keys.fileDialogCompanionEnabled.storageKey: false,
+            Keys.fileDialogJumpHotKeyEnabled.storageKey: true,
+            Keys.activeFoldersEnabled.storageKey: true,
             Keys.showMenuBarIcon.storageKey: false,
             Keys.menuBarExtrasHideOriginalIcons.storageKey: false,
             Keys.hasCompletedOnboarding.storageKey: false,
@@ -531,6 +536,35 @@ final class AppSettings {
         get { defaults.bool(forKey: Keys.fileDialogCompanionEnabled.storageKey) }
         set {
             setAndNotify(newValue, key: .fileDialogCompanionEnabled)
+        }
+    }
+
+    var fileDialogJumpHotKeyEnabled: Bool {
+        get { defaults.bool(forKey: Keys.fileDialogJumpHotKeyEnabled.storageKey) }
+        set {
+            setAndNotify(newValue, key: .fileDialogJumpHotKeyEnabled)
+        }
+    }
+
+    var fileDialogJumpHotKey: ClipboardShortcut {
+        get {
+            guard let data = defaults.data(forKey: Keys.fileDialogJumpHotKey.storageKey),
+                  let decoded = try? JSONDecoder().decode(ClipboardShortcut.self, from: data) else {
+                return .defaultFileDialogJumpShortcut
+            }
+            return decoded
+        }
+        set {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(newValue) { setAndNotify(data, key: .fileDialogJumpHotKey) }
+        }
+    }
+
+    var activeFoldersEnabled: Bool {
+        get { defaults.bool(forKey: Keys.activeFoldersEnabled.storageKey) }
+        set {
+            setAndNotify(newValue, key: .activeFoldersEnabled)
         }
     }
 

@@ -41,7 +41,8 @@ let package = Package(
                 "Casks",
                 "marketing",
                 "Tests",
-                "Extensions"
+                "Extensions",
+                "scripts"
             ],
             resources: [.copy("Resources/CodeHighlight"), .copy("Resources/Markdown"), .copy("Resources/Support")],
             linkerSettings: [

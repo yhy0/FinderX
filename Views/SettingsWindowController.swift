@@ -74,6 +74,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
     private let fileDialogCompanionSwitch = NSSwitch()
     private let fileDialogCompanionStatus = NSTextField(wrappingLabelWithString: "")
     private let fileDialogCompanionPermission = NSButton()
+    private let fileDialogJumpHotKeySwitch = NSSwitch()
+    private let fileDialogJumpHotKeyRecorder = ClipboardShortcutRecorderButton()
+    private let activeFoldersSwitch = NSSwitch()
+    private let activeFoldersStatus = NSTextField(wrappingLabelWithString: "")
+    private let activeFoldersRevealButton = NSButton()
+    private let activeFoldersDragButton = ActiveFoldersDragButton()
     private let finderSyncStatus = NSTextField(wrappingLabelWithString: "")
     private let finderSyncButton = NSButton()
 
@@ -193,7 +199,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
     private func setupUI() {
         guard let window else { return }
         for label in [defaultViewerStatusLabel, finderRightClickStatus, fileDialogCompanionStatus,
-                      finderSyncStatus, fanHelperDescLabel] {
+                      activeFoldersStatus, finderSyncStatus, fanHelperDescLabel] {
             SettingsUI.configureWrappingLabel(label)
         }
 
@@ -517,12 +523,59 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
             subtitle: L("在其他 App 弹出系统「打开 / 存储」文件选择窗口时，自动贴靠悬浮条，支持直接输入或粘贴路径定位、一键跳转 Finder X 已打开目录、收藏与最近路径。", "Attaches a floating bar to macOS Open/Save panels for typing/pasting paths, jumping to open Finder X folders, favorites, and recent paths."),
             control: fileDialogCompanionSwitch
         )
-        let fileDialogControls = NSStackView(views: [fileDialogRow, fileDialogCompanionStatus, fileDialogCompanionPermission])
+
+        fileDialogJumpHotKeySwitch.target = self
+        fileDialogJumpHotKeySwitch.action = #selector(fileDialogJumpHotKeyEnabledChanged)
+        fileDialogJumpHotKeyRecorder.shortcut = AppSettings.shared.fileDialogJumpHotKey
+        fileDialogJumpHotKeyRecorder.onShortcutRecorded = { [weak self] newShortcut in
+            AppSettings.shared.fileDialogJumpHotKey = newShortcut
+            FileDialogCompanionService.shared.syncRunningState()
+            self?.updateFileDialogCompanionStatus()
+        }
+        let jumpHotKeyControls = NSStackView(views: [fileDialogJumpHotKeyRecorder, fileDialogJumpHotKeySwitch])
+        jumpHotKeyControls.orientation = .horizontal
+        jumpHotKeyControls.alignment = .centerY
+        jumpHotKeyControls.spacing = 10
+        let jumpHotKeyRow = makeRow(
+            title: L("打开/保存面板跳到 Finder X 当前文件夹", "Jump Open/Save Panel to Finder X Current Folder"),
+            subtitle: L("仅在系统打开/保存面板位于前台时生效（默认 ⌥⌘G），无面板时不占用该快捷键。可点击录制自定义组合。", "Works only while a system Open/Save panel is frontmost (default ⌥⌘G). The shortcut is unregistered when no panel is attached."),
+            control: jumpHotKeyControls
+        )
+
+        activeFoldersSwitch.target = self
+        activeFoldersSwitch.action = #selector(activeFoldersEnabledChanged)
+        activeFoldersStatus.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
+        activeFoldersStatus.textColor = .secondaryLabelColor
+        activeFoldersRevealButton.title = L("在访达中显示", "Show in Finder")
+        activeFoldersRevealButton.bezelStyle = .rounded
+        activeFoldersRevealButton.target = self
+        activeFoldersRevealButton.action = #selector(revealActiveFoldersClicked)
+        activeFoldersDragButton.title = L("活动文件夹", "Active Folders")
+        activeFoldersDragButton.toolTip = L("拖到访达侧边栏「个人收藏」", "Drag into Finder sidebar Favorites")
+        activeFoldersDragButton.folderURL = ActiveFoldersService.shared.rootURL
+        let activeFoldersButtons = NSStackView(views: [activeFoldersDragButton, activeFoldersRevealButton, activeFoldersSwitch])
+        activeFoldersButtons.orientation = .horizontal
+        activeFoldersButtons.alignment = .centerY
+        activeFoldersButtons.spacing = 10
+        let activeFoldersRow = makeRow(
+            title: L("活动文件夹（同步到访达侧边栏）", "Active Folders (Finder Sidebar Sync)"),
+            subtitle: L("在 Application Support 下维护可拖入访达收藏的「活动文件夹」，用符号链接实时同步 Finder X 当前打开的标签页/工作区目录，不复制文件内容。", "Maintains a draggable Active Folders directory under Application Support. Symlinks mirror Finder X’s open tabs/workspaces without copying contents."),
+            control: activeFoldersButtons
+        )
+
+        let fileDialogControls = NSStackView(views: [
+            fileDialogRow, fileDialogCompanionStatus, fileDialogCompanionPermission,
+            jumpHotKeyRow,
+            activeFoldersRow, activeFoldersStatus
+        ])
         fileDialogControls.orientation = .vertical
         fileDialogControls.alignment = .leading
         fileDialogControls.spacing = 8
         fileDialogRow.widthAnchor.constraint(equalTo: fileDialogControls.widthAnchor).isActive = true
+        jumpHotKeyRow.widthAnchor.constraint(equalTo: fileDialogControls.widthAnchor).isActive = true
+        activeFoldersRow.widthAnchor.constraint(equalTo: fileDialogControls.widthAnchor).isActive = true
         fileDialogCompanionStatus.widthAnchor.constraint(lessThanOrEqualTo: fileDialogControls.widthAnchor).isActive = true
+        activeFoldersStatus.widthAnchor.constraint(lessThanOrEqualTo: fileDialogControls.widthAnchor).isActive = true
 
         let onboardingButton = NSButton(title: L("打开新手引导…", "Open Setup Guide…"), target: self, action: #selector(openOnboardingAction))
         onboardingButton.bezelStyle = .rounded
@@ -1273,20 +1326,61 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         updateFileDialogCompanionStatus()
     }
 
+    @objc private func fileDialogJumpHotKeyEnabledChanged() {
+        let enabled = fileDialogJumpHotKeySwitch.state == .on
+        AppSettings.shared.fileDialogJumpHotKeyEnabled = enabled
+        if enabled && !PermissionManager.isGranted(.accessibility) {
+            _ = PermissionManager.requestAccessibilityPrompt()
+        }
+        FileDialogCompanionService.shared.syncRunningState()
+        updateFileDialogCompanionStatus()
+    }
+
+    @objc private func activeFoldersEnabledChanged() {
+        AppSettings.shared.activeFoldersEnabled = (activeFoldersSwitch.state == .on)
+        ActiveFoldersService.shared.syncRunningState()
+        updateFileDialogCompanionStatus()
+    }
+
+    @objc private func revealActiveFoldersClicked() {
+        ActiveFoldersService.shared.revealInFinder()
+    }
+
     @objc private func updateFileDialogCompanionStatus() {
-        let enabled = AppSettings.shared.fileDialogCompanionEnabled
-        fileDialogCompanionSwitch.state = enabled ? .on : .off
-        fileDialogCompanionStatus.isHidden = !enabled
+        let companionEnabled = AppSettings.shared.fileDialogCompanionEnabled
+        let jumpEnabled = AppSettings.shared.fileDialogJumpHotKeyEnabled
+        let activeEnabled = AppSettings.shared.activeFoldersEnabled
+
+        fileDialogCompanionSwitch.state = companionEnabled ? .on : .off
+        fileDialogJumpHotKeySwitch.state = jumpEnabled ? .on : .off
+        fileDialogJumpHotKeyRecorder.shortcut = AppSettings.shared.fileDialogJumpHotKey
+        fileDialogJumpHotKeyRecorder.isEnabled = jumpEnabled
+        activeFoldersSwitch.state = activeEnabled ? .on : .off
+        activeFoldersRevealButton.isEnabled = activeEnabled
+        activeFoldersDragButton.isEnabled = activeEnabled
+        activeFoldersDragButton.folderURL = ActiveFoldersService.rootDirectoryURL()
+
         fileDialogCompanionPermission.isHidden = true
-        guard enabled else { return }
-        if !PermissionManager.isGranted(.accessibility) {
-            fileDialogCompanionStatus.stringValue = L("开启文件选择器增强条需要辅助功能权限。", "Accessibility access is required to detect Open/Save dialogs and navigate paths.")
-            fileDialogCompanionPermission.title = L("打开辅助功能设置", "Open Accessibility Settings")
-            fileDialogCompanionPermission.isHidden = false
-        } else if FileDialogCompanionService.shared.isRunning {
-            fileDialogCompanionStatus.stringValue = L("已启用", "Enabled")
-        } else {
-            fileDialogCompanionStatus.stringValue = L("正在监听系统文件选择窗口…", "Listening for system Open/Save dialogs…")
+        let needsAX = companionEnabled || jumpEnabled
+        fileDialogCompanionStatus.isHidden = !needsAX
+        if needsAX {
+            if !PermissionManager.isGranted(.accessibility) {
+                fileDialogCompanionStatus.stringValue = L("打开/保存面板增强需要辅助功能权限。", "Accessibility access is required for Open/Save panel enhancements.")
+                fileDialogCompanionPermission.title = L("打开辅助功能设置", "Open Accessibility Settings")
+                fileDialogCompanionPermission.isHidden = false
+            } else if FileDialogCompanionService.shared.isRunning {
+                fileDialogCompanionStatus.stringValue = L("已启用", "Enabled")
+            } else {
+                fileDialogCompanionStatus.stringValue = L("正在监听系统文件选择窗口…", "Listening for system Open/Save dialogs…")
+            }
+        }
+
+        activeFoldersStatus.isHidden = !activeEnabled
+        if activeEnabled {
+            activeFoldersStatus.stringValue = L(
+                "位置：\(ActiveFoldersService.rootDirectoryURL().path) — 把「活动文件夹」拖进访达侧边栏收藏即可。",
+                "Path: \(ActiveFoldersService.rootDirectoryURL().path) — drag Active Folders into Finder Favorites."
+            )
         }
     }
 
@@ -1484,5 +1578,42 @@ private final class SettingsHostWindow: NSWindow {
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+}
+
+
+// MARK: - Active Folders drag chip
+
+/// Small folder chip users can drag into Finder’s Favorites sidebar.
+final class ActiveFoldersDragButton: NSButton, NSDraggingSource {
+    var folderURL: URL? {
+        didSet { toolTip = folderURL?.path }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        bezelStyle = .rounded
+        image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil)
+        imagePosition = .imageLeading
+        isBordered = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let url = folderURL else {
+            super.mouseDown(with: event)
+            return
+        }
+        // Ensure the folder exists before dragging.
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        item.setDraggingFrame(bounds, contents: self)
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
     }
 }

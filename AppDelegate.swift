@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     static weak var shared: AppDelegate?
     private var mainWindowController: MainWindowController?
     private var singlePaneWindows: [SinglePaneWindowController] = []
+    private weak var lastFocusedBrowserWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private let controlCenter = FinderXControlCenter()
     private var appliedMenuLanguage: AppLanguage = AppSettings.shared.language
@@ -26,6 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.shared = self
+        NotificationCenter.default.addObserver(self, selector: #selector(browserWindowDidBecomeKey(_:)),
+                                               name: NSWindow.didBecomeKeyNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(browserWindowWillClose(_:)),
+                                               name: NSWindow.willCloseNotification, object: nil)
         applyAppearance()
         let appleEventManager = NSAppleEventManager.shared()
         let revealSelector = #selector(handleRevealAppleEvent(_:withReplyEvent:))
@@ -103,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             FinderRightClickMenu.shared.refresh()
             Task { await DefaultFileViewer.shared.startCompatibilityRouting() }
             FileDialogCompanionService.shared.syncRunningState()
+            ActiveFoldersService.shared.syncRunningState()
             DockClickMinimizeService.shared.syncRunningState()
             SpatialNativeDockVisibility.shared.recoverAtStartup()
             SpatialDockController.shared.syncRunningState()
@@ -322,7 +328,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         if note.affectsSettings(.inputStatsEnabled, .showPixelPet) { GlobalInputStatsService.shared.syncRunningState() }
         if note.affectsSettingsDomain(.quota) { LLMQuotaService.shared.syncRunningState() }
-        if note.affectsSettingsDomain(.fileDialog) { FileDialogCompanionService.shared.syncRunningState() }
+        if note.affectsSettingsDomain(.fileDialog) {
+            FileDialogCompanionService.shared.syncRunningState()
+            ActiveFoldersService.shared.syncRunningState()
+        }
         if note.affectsSettingsDomain(.dock) {
             DockClickMinimizeService.shared.syncRunningState()
             SpatialDockController.shared.syncRunningState()
@@ -513,6 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         FinderRightClickMenu.shared.stop()
         DefaultFileViewer.shared.stopCompatibilityRouting()
         FileDialogCompanionService.shared.stop()
+        ActiveFoldersService.shared.stop(cleanupManagedSymlinks: false)
         DockClickMinimizeService.shared.stop()
         SpatialDockController.shared.stop()
         AppInputSourceService.shared.stop()
@@ -564,6 +574,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             append(single.pane.currentDirectory)
         }
         return result
+    }
+
+    private func browserDirectory(for window: NSWindow) -> URL? {
+        if let main = mainWindowController, main.window === window {
+            return main.tabHostVC.activeFilePane.currentDirectory
+        }
+        return singlePaneWindows.first(where: { $0.window === window })?.pane.currentDirectory
+    }
+
+    @objc private func browserWindowDidBecomeKey(_ notification: Notification) {
+        guard var window = notification.object as? NSWindow else { return }
+        while let parent = window.sheetParent {
+            window = parent
+        }
+        if browserDirectory(for: window) != nil {
+            lastFocusedBrowserWindow = window
+        }
+    }
+
+    @objc private func browserWindowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if lastFocusedBrowserWindow === window {
+            lastFocusedBrowserWindow = nil
+        }
+    }
+
+    /// External Open/Save panels take focus away from Finder X, so retain the last focused browser window.
+    func currentFocusedDirectoryURL() -> URL? {
+        if let key = NSApp.keyWindow {
+            var window = key
+            while let parent = window.sheetParent {
+                window = parent
+            }
+            if let directory = browserDirectory(for: window) {
+                return directory.standardizedFileURL
+            }
+        }
+        if let window = lastFocusedBrowserWindow, let directory = browserDirectory(for: window) {
+            return directory.standardizedFileURL
+        }
+        if let tabHost = mainWindowController?.tabHostVC {
+            return tabHost.activeFilePane.currentDirectory.standardizedFileURL
+        }
+        return singlePaneWindows.first?.pane.currentDirectory.standardizedFileURL
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

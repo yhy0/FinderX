@@ -155,6 +155,7 @@ final class FileDialogCompanionService {
     private var lastHostAppPID: pid_t = 0
 
     private var isNavigating = false
+    private var registeredJumpHotKey: ClipboardShortcut?
     private var navigationGeneration: UInt64 = 0
     private var evalCoalescer = EvaluationCoalescer()
     private var targetSwitchHysteresis = TargetSwitchHysteresis()
@@ -170,18 +171,22 @@ final class FileDialogCompanionService {
     private init() {}
 
     func syncRunningState() {
-        guard AppSettings.shared.fileDialogCompanionEnabled else {
+        let needsMonitoring = AppSettings.shared.fileDialogCompanionEnabled
+            || AppSettings.shared.fileDialogJumpHotKeyEnabled
+        guard needsMonitoring else {
             stop()
             return
         }
         guard AXIsProcessTrusted() else {
             stopMonitoringOnly()
+            syncJumpHotKeyRegistration()
             postStatus()
             return
         }
         guard !isRunning else {
             attachObserversForCurrentEnvironment()
             scheduleEvaluate()
+            syncJumpHotKeyRegistration()
             postStatus()
             return
         }
@@ -191,6 +196,7 @@ final class FileDialogCompanionService {
         attachObserversForCurrentEnvironment()
         armDiscoveryBurst()
         scheduleEvaluate()
+        syncJumpHotKeyRegistration()
         postStatus()
         DebugLog.info("FileDialog", "FileDialogCompanionService started")
     }
@@ -260,10 +266,54 @@ final class FileDialogCompanionService {
         targetHostPID = 0
         targetIsXPC = false
         panel?.orderOut(nil)
+        syncJumpHotKeyRegistration()
     }
 
     private func postStatus() {
         NotificationCenter.default.post(name: Self.statusDidChange, object: nil)
+    }
+
+    // MARK: - Panel Jump Hotkey
+
+    var hasActiveFileDialogTarget: Bool {
+        targetWindow != nil || targetInProcessPanel != nil
+    }
+
+    nonisolated static func shouldHandlePanelJumpHotKey(jumpEnabled: Bool, hasActiveTarget: Bool) -> Bool {
+        jumpEnabled && hasActiveTarget
+    }
+
+    /// Jump the attached Open/Save panel to the folder Finder X is currently browsing.
+    /// No-op when no panel is attached (hotkey is also unregistered in that state).
+    func jumpToCurrentFinderXFolderIfPossible() {
+        guard Self.shouldHandlePanelJumpHotKey(
+            jumpEnabled: AppSettings.shared.fileDialogJumpHotKeyEnabled,
+            hasActiveTarget: hasActiveFileDialogTarget
+        ) else { return }
+        guard let url = AppDelegate.shared?.currentFocusedDirectoryURL() else {
+            DebugLog.warn("FileDialog", "Panel jump aborted: no focused Finder X directory")
+            return
+        }
+        navigateTargetDialog(to: url.path)
+    }
+
+    private func syncJumpHotKeyRegistration() {
+        let shouldRegister = AppSettings.shared.fileDialogJumpHotKeyEnabled
+            && hasActiveFileDialogTarget
+            && AXIsProcessTrusted()
+        if shouldRegister {
+            let desired = AppSettings.shared.fileDialogJumpHotKey
+            if registeredJumpHotKey != desired {
+                if GlobalHotKeyService.shared.register(key: "file_dialog_panel_jump", shortcut: desired, handler: { [weak self] in
+                    self?.jumpToCurrentFinderXFolderIfPossible()
+                }) {
+                    registeredJumpHotKey = desired
+                }
+            }
+        } else if registeredJumpHotKey != nil {
+            GlobalHotKeyService.shared.unregister(key: "file_dialog_panel_jump")
+            registeredJumpHotKey = nil
+        }
     }
 
     // MARK: - Path & AX Classification Helpers (Testable)
@@ -1373,12 +1423,19 @@ final class FileDialogCompanionService {
             DebugLog.info("FileDialog", "Attached to in-process panel frame=\(Int(f.width))x\(Int(f.height))")
         }
 
-        let companion = ensureCompanionPanel()
         let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
-        companion.update(cocoaDialogFrame: localPanel.frame, openDirectories: openDirs)
+        if AppSettings.shared.fileDialogCompanionEnabled {
+            let companion = ensureCompanionPanel()
+            companion.update(cocoaDialogFrame: localPanel.frame, openDirectories: openDirs)
+        } else {
+            panel?.orderOut(nil)
+        }
+        // Keep tracking even when the companion bar is hidden so the jump shortcut
+        // is released as soon as the Open/Save panel closes.
+        startTrackingTimerIfNeeded()
 
         syncDiscoveryTimerCadence()
-        startTrackingTimerIfNeeded()
+        syncJumpHotKeyRegistration()
     }
 
     private func showCompanion(for window: AXUIElement, pid: pid_t, hostPID: pid_t, isXPC: Bool, frame: CGRect) {
@@ -1395,13 +1452,20 @@ final class FileDialogCompanionService {
             DebugLog.info("FileDialog", "Attached to dialog pid=\(pid) host=\(hostName)(\(hostPID)) xpc=\(isXPC) frame=\(Int(frame.width))x\(Int(frame.height))")
         }
 
-        let companion = ensureCompanionPanel()
         let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
-        companion.update(axDialogFrame: frame, openDirectories: openDirs)
-
-        // 附着活跃文件对话框期间暂停发现兜底定时器，交由 trackingTimer 独立维护几何同步。
-        syncDiscoveryTimerCadence()
+        if AppSettings.shared.fileDialogCompanionEnabled {
+            let companion = ensureCompanionPanel()
+            companion.update(axDialogFrame: frame, openDirectories: openDirs)
+            // 附着活跃文件对话框期间暂停发现兜底定时器，交由 trackingTimer 独立维护几何同步。
+        } else {
+            panel?.orderOut(nil)
+        }
+        // Keep tracking even when the companion bar is hidden so the jump shortcut
+        // is released as soon as the Open/Save panel closes.
         startTrackingTimerIfNeeded()
+
+        syncDiscoveryTimerCadence()
+        syncJumpHotKeyRegistration()
     }
 
     private func syncTrackedDialogGeometry() {
@@ -1415,8 +1479,12 @@ final class FileDialogCompanionService {
         if let localPanel = targetInProcessPanel {
             let appStillActive = (NSApp?.isActive ?? false) || isInteractingWithPanel
             if localPanel.isVisible && !localPanel.isMiniaturized && appStillActive {
-                let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
-                panel?.update(cocoaDialogFrame: localPanel.frame, openDirectories: openDirs)
+                if AppSettings.shared.fileDialogCompanionEnabled {
+                    let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
+                    panel?.update(cocoaDialogFrame: localPanel.frame, openDirectories: openDirs)
+                } else {
+                    if panel?.isVisible == true { panel?.orderOut(nil) }
+                }
             } else {
                 targetInProcessPanel = nil
                 evaluateActiveDialog()
@@ -1485,8 +1553,12 @@ final class FileDialogCompanionService {
                         return
                     }
                 }
-                let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
-                self.panel?.update(axDialogFrame: frame, openDirectories: openDirs)
+                if AppSettings.shared.fileDialogCompanionEnabled {
+                    let openDirs = AppDelegate.shared?.openWorkspaceDirectoryURLs() ?? []
+                    self.panel?.update(axDialogFrame: frame, openDirectories: openDirs)
+                } else {
+                        if self.panel?.isVisible == true { self.panel?.orderOut(nil) }
+                }
             }
         }
     }
@@ -1502,6 +1574,7 @@ final class FileDialogCompanionService {
         targetHostPID = 0
         targetIsXPC = false
         panel?.orderOut(nil)
+        syncJumpHotKeyRegistration()
         if wasAttached && isRunning && !isDisplayOrSessionPaused {
             // 对话框关闭后立即回到低频静默兜底态，不再维持高频轮询。
             syncDiscoveryTimerCadence()

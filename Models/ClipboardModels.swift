@@ -371,6 +371,13 @@ struct ClipboardShortcut: Codable, Equatable, Hashable {
         displayKey: "Space"
     )
 
+    /// Open/Save panel jump to the folder Finder X is currently browsing. Default ⌥⌘G.
+    static let defaultFileDialogJumpShortcut = ClipboardShortcut(
+        modifiersRawValue: NSEvent.ModifierFlags([.option, .command]).rawValue,
+        keyCode: UInt16(kVK_ANSI_G),
+        displayKey: "G"
+    )
+
     var modifiers: NSEvent.ModifierFlags {
         NSEvent.ModifierFlags(rawValue: modifiersRawValue).intersection([.command, .option, .control, .shift])
     }
