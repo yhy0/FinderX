@@ -915,6 +915,7 @@ final class MenuBarExtrasPanelController: NSObject, NSWindowDelegate {
     private func handleClick(_ event: NSEvent) {
         guard let panel, panel.isVisible else { return }
         if GlassMorphMenu.isActive { return }
+        if MenuBarExtrasModalGuard.isPresenting { return }
         let point = event.window.map { window in
             window.convertToScreen(NSRect(origin: event.locationInWindow, size: .zero)).origin
         } ?? NSEvent.mouseLocation

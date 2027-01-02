@@ -12,6 +12,11 @@ enum ControlCenterHoverPolicy {
     static func keepsOpen(pinned: Bool, card: CGRect, notch: CGRect?, point: CGPoint) -> Bool {
         pinned || card.insetBy(dx:-2,dy:-3).contains(point) || notch?.contains(point) == true
     }
+    /// Outside clicks and hover-leave must not dismiss Control Center while the
+    /// menu-bar hide confirmation or its folder-access panel is on screen.
+    static func suppressesDismissal(presentingMenuBarExtrasModal: Bool) -> Bool {
+        presentingMenuBarExtrasModal
+    }
 }
 
 enum ControlCenterPlacement {
@@ -1153,7 +1158,8 @@ final class FinderXControlCenter: NSObject {
         }) { eventMonitors.append(monitor) }
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: mask.union(.keyDown), handler: { [weak self] e in
             guard let self else { return e }
-            if e.type == .keyDown, e.keyCode == 53, self.panel?.isKeyWindow == true, !GlassMorphMenu.isActive { self.close(); return nil }
+            if e.type == .keyDown, e.keyCode == 53, self.panel?.isKeyWindow == true, !GlassMorphMenu.isActive,
+               !ControlCenterHoverPolicy.suppressesDismissal(presentingMenuBarExtrasModal: MenuBarExtrasModalGuard.isPresenting) { self.close(); return nil }
             self.event(e); return e
         }) { eventMonitors.append(monitor) }
     }
@@ -1173,6 +1179,10 @@ final class FinderXControlCenter: NSObject {
             if hasPeek { DynamicIslandHUD.shared.updateNotchPeekPointer(point) }
             if let panel {
                 guard !pinned else { return }
+                if GlassMorphMenu.isActive || ControlCenterHoverPolicy.suppressesDismissal(presentingMenuBarExtrasModal: MenuBarExtrasModalGuard.isPresenting) {
+                    closeWork?.cancel(); closeWork = nil
+                    return
+                }
                 if GlassMorphMenu.isActive {
                     closeWork?.cancel(); closeWork = nil
                     return
@@ -1207,6 +1217,7 @@ final class FinderXControlCenter: NSObject {
             }
             openWork?.cancel(); openWork = nil
             if GlassMorphMenu.isActive { return }
+            if ControlCenterHoverPolicy.suppressesDismissal(presentingMenuBarExtrasModal: MenuBarExtrasModalGuard.isPresenting) { return }
             if let panel, !panel.frame.contains(point), event.window !== statusButton?.window, !(statusRect()?.contains(point) ?? false) { close() }
             return
         }
@@ -3156,18 +3167,14 @@ final class FinderXControlCenter: NSObject {
             return
         }
 
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = L("开启「收起原菜单栏图标」？", "Enable “Hide Original Menu Bar Icons”?")
-        alert.informativeText = L(
-            "高级选项：使用未公开的 macOS「允许出现在菜单栏」开关收起第三方图标。系统更新后可能失效；不会隐藏 Wi‑Fi / 电池 / 时钟等系统图标，也不会关闭辅助功能提示。关闭开关或退出 Finder X 时会按账本自动恢复。",
-            "Advanced: uses the undocumented macOS “Allow in the Menu Bar” switch to hide third-party icons. A system update may break hiding. Never hides Wi‑Fi / Battery / Clock, and never suppresses Accessibility alerts. Turning this off or quitting Finder X restores them automatically."
-        )
-        alert.addButton(withTitle: L("开启收起", "Enable Hiding"))
-        alert.addButton(withTitle: L("取消", "Cancel"))
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        // Non-modal confirmation. alert.runModal() is app-modal and freezes Spatial Dock.
+        MenuBarExtrasHideConfirmation.confirmEnable(host: panel) { [weak self] accepted in
+            guard accepted else { return }
+            self?.enableMenuBarExtrasHidingAfterConfirmation()
+        }
+    }
 
+    private func enableMenuBarExtrasHidingAfterConfirmation() {
         let turnOn: @MainActor () -> Void = { [weak self] in
             let ids = self?.menuBarExtrasItems.map(\.bundleID) ?? []
             let ok = MenuBarExtrasHideController.shared.enableHiding(bundleIDs: ids)

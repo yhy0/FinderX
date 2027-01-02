@@ -2478,10 +2478,18 @@ final class DynamicIslandHUD {
 
     /// The expanded control center owns the AppKit top surface. Keep the
     /// live transfer snapshot but retire expired transient content.
+    /// Compact music / media that Control Center temporarily hid, restored when it closes.
+    private var controlCenterSuspendedMusic: (screen: NSScreen?, track: SpatialMediaTrack)?
+
     func setControlCenterPresented(_ presented: Bool, restore: Bool = true) {
         guard controlCenterPresented != presented else { return }
         controlCenterPresented = presented
         if presented {
+            if let track = peekTrack ?? activeMediaTrack {
+                controlCenterSuspendedMusic = (peekScreen ?? panel?.screen ?? presentationScreen, track)
+            } else {
+                controlCenterSuspendedMusic = nil
+            }
             releasePeek()
             releaseInteractiveOverlayResources()
             attachedMediaContent?.releaseMedia();attachedMediaContent?.isHidden=true
@@ -2500,9 +2508,67 @@ final class DynamicIslandHUD {
         } else {
             isShowingTransient = false
             if restore, AppSettings.shared.dynamicIslandHUDEnabled, !dockTransferVisible, let state = persistentProgress {
+                controlCenterSuspendedMusic = nil
                 present(mode: .progress(state, expanded: false), duration: nil)
-            } else if restore { notifyIdle() }
+            } else if restore, AppSettings.shared.dynamicIslandHUDEnabled, restoreCompactMusicAfterControlCenter() {
+                // Compact music / media is visible again.
+            } else if restore {
+                controlCenterSuspendedMusic = nil
+                notifyIdle()
+            } else {
+                controlCenterSuspendedMusic = nil
+            }
         }
+    }
+
+    /// Restores the compact music shoulder (or the media capsule when no notch
+    /// peek is available) after Control Center gives the top surface back.
+    @discardableResult
+    private func restoreCompactMusicAfterControlCenter() -> Bool {
+        let remembered = controlCenterSuspendedMusic
+        controlCenterSuspendedMusic = nil
+        guard !dockMusicVisible else { return false }
+        let live = SpatialDockMediaService.shared.currentTrack(keepsPaused: true)
+        guard let track = live ?? remembered?.track else { return false }
+        let screen = remembered?.screen
+            ?? NSScreen.screens.first(where: { notchGeometry(for: $0) != nil })
+            ?? panel?.screen
+            ?? NSScreen.main
+        guard let screen else { return false }
+        if peekIsEnabled(), notchGeometry(for: screen) != nil,
+           !IslandPresentationPolicy.supportsNativeIsland(model: IslandPresentationPolicy.hardwareModel) {
+            let id = UUID()
+            peekID = id
+            peekScreen = screen
+            peekTrack = track
+            peekMeeting = nil
+            peekLockedBodyWidth = nil
+            peekOpenControls = nil
+            peekExpanded = false
+            peekPointerInside = false
+            isShowingTransient = false
+            presentPeek()
+            // subscribe() publishes immediately. When the shared cache has not
+            // observed playback yet, that first nil must not erase the track
+            // Control Center hid. Later nil updates still clear a stopped song.
+            let ignoreInitialNil = live == nil
+            var awaitingSeed = true
+            peekMediaToken = SpatialDockMediaService.shared.subscribe(keepsPaused: true) { [weak self] track, _ in
+                guard let self, self.peekID == id else { return }
+                if awaitingSeed {
+                    awaitingSeed = false
+                    if track == nil && ignoreInitialNil { return }
+                }
+                self.updatePeekTrack(track)
+            }
+            return isVisible && currentModeKind == "peek"
+        }
+        guard AppSettings.shared.systemMediaVolumeHUDEnabled,
+              !SpatialDockController.shared.isShowingActivity(.music) else { return false }
+        activeMediaTrack = track
+        isShowingTransient = true
+        present(mode: .media(track: track, expanded: false), duration: 3.6)
+        return isVisible && currentModeKind == "media"
     }
 
     /// 输入法自动切换瞬态提示：融入灵动岛瞬态层，避免与独立输入法小窗双窗重叠。

@@ -13,6 +13,7 @@ final class SystemEnhancementsSettingsView: NSObject {
     // MARK: - Dynamic Island & System HUD Controls
     private let dynamicIslandHUDSwitch = NSSwitch()
     private let notchControlCenterHoverSwitch = NSSwitch()
+    private let menuBarExtrasHideSwitch = NSSwitch()
     private let notchDropZoneSwitch = NSSwitch()
     private let islandInputSourceHUDSwitch = NSSwitch()
     private let islandScreenshotPreviewSwitch = NSSwitch()
@@ -45,6 +46,11 @@ final class SystemEnhancementsSettingsView: NSObject {
     private let dockBehaviorPopup = NSPopUpButton()
     private let dockFallbackSwitch = NSSwitch()
     private let dockExcludedStack = NSStackView()
+    private var dockExcludedAppPanel: NSOpenPanel?
+    private var dockExcludedAppPanelCloseObserver: NSObjectProtocol?
+    #if DEBUG
+    var dockExcludedAppPanelPresenter: ((NSOpenPanel, NSWindow?, @escaping @MainActor (NSApplication.ModalResponse, URL?) -> Void) -> Void)?
+    #endif
 
     override convenience init() {
         self.init(activityStore: SpatialDockActivityStore())
@@ -74,6 +80,9 @@ final class SystemEnhancementsSettingsView: NSObject {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        if let observer = dockExcludedAppPanelCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     private func setupUI() {
@@ -105,6 +114,9 @@ final class SystemEnhancementsSettingsView: NSObject {
 
         notchControlCenterHoverSwitch.target = self
         notchControlCenterHoverSwitch.action = #selector(notchControlCenterHoverChanged)
+        menuBarExtrasHideSwitch.target = self
+        menuBarExtrasHideSwitch.action = #selector(menuBarExtrasHideChanged)
+        menuBarExtrasHideSwitch.identifier = NSUserInterfaceItemIdentifier("settings.menuBarExtrasHideOriginalIcons")
         notchDropZoneSwitch.target = self
         notchDropZoneSwitch.action = #selector(notchDropZoneChanged)
         islandInputSourceHUDSwitch.target = self
@@ -126,6 +138,11 @@ final class SystemEnhancementsSettingsView: NSObject {
                 title: L("悬停刘海打开控制中心", "Hover Notch to Open Control Center"),
                 subtitle: L("仅在具备实体刘海且不由系统灵动岛接管的内屏启用。菜单栏图标始终可手动打开控制中心。", "Only on a physical built-in notch not owned by the system Dynamic Island. The menu bar icon can still open Control Center."),
                 control: notchControlCenterHoverSwitch
+            ),
+            SettingsUI.makeRow(
+                title: L("收起原菜单栏图标（高级）", "Hide Original Menu Bar Icons (Advanced)"),
+                subtitle: L("使用未公开的 macOS「允许出现在菜单栏」开关，把第三方菜单栏图标收进控制中心。系统更新后可能失效；不会隐藏 Wi‑Fi、电池、时钟等系统图标。关闭此开关或退出 Finder X 时会自动恢复。", "Uses the undocumented macOS “Allow in the Menu Bar” switch to gather third-party menu bar icons into Control Center. A system update may break hiding. Never hides Wi‑Fi, Battery, Clock, or other system icons. Turning this off or quitting Finder X restores them automatically."),
+                control: menuBarExtrasHideSwitch
             ),
             SettingsUI.makeRow(
                 title: L("文件拖向顶部灵动岛三区展开", "Drag Files to Top Island Three-Zone Drop"),
@@ -378,6 +395,7 @@ final class SystemEnhancementsSettingsView: NSObject {
 
         dynamicIslandHUDSwitch.state = s.dynamicIslandHUDEnabled ? .on : .off
         notchControlCenterHoverSwitch.state = s.notchControlCenterHoverEnabled ? .on : .off
+        menuBarExtrasHideSwitch.state = s.menuBarExtrasHideOriginalIcons ? .on : .off
         notchControlCenterHoverSwitch.isEnabled = s.dynamicIslandHUDEnabled
         notchDropZoneSwitch.state = s.notchDropZoneEnabled ? .on : .off
         notchDropZoneSwitch.isEnabled = s.dynamicIslandHUDEnabled
@@ -527,6 +545,55 @@ final class SystemEnhancementsSettingsView: NSObject {
         islandScreenshotPreviewSwitch.isEnabled = on
         islandScrollVolumeSwitch.isEnabled = on
         systemMediaVolumeHUDSwitch.isEnabled = on
+    }
+
+    @objc private func menuBarExtrasHideChanged() {
+        let wantsOn = menuBarExtrasHideSwitch.state == .on
+        if !wantsOn {
+            _ = MenuBarExtrasHideController.shared.restoreAll()
+            AppSettings.shared.menuBarExtrasHideOriginalIcons = false
+            menuBarExtrasHideSwitch.state = .off
+            return
+        }
+        // Keep the switch visually off until the user confirms and access succeeds.
+        menuBarExtrasHideSwitch.state = .off
+        MenuBarExtrasHideConfirmation.confirmEnable(host: menuBarExtrasHideSwitch.window) { [weak self] accepted in
+            guard let self else { return }
+            guard accepted else {
+                self.menuBarExtrasHideSwitch.state = .off
+                AppSettings.shared.menuBarExtrasHideOriginalIcons = false
+                return
+            }
+            let turnOn: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                MenuBarExtrasDiscovery.scan { [weak self] found in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        let ok = MenuBarExtrasHideController.shared.enableHiding(bundleIDs: found.map(\.bundleID))
+                        if ok {
+                            AppSettings.shared.menuBarExtrasHideOriginalIcons = true
+                            self.menuBarExtrasHideSwitch.state = .on
+                        } else {
+                            AppSettings.shared.menuBarExtrasHideOriginalIcons = false
+                            self.menuBarExtrasHideSwitch.state = .off
+                        }
+                    }
+                }
+            }
+            if MenuBarExtrasHideController.shared.hasFolderAccess {
+                turnOn()
+            } else {
+                MenuBarExtrasHideController.shared.requestFolderAccess { [weak self] allowed in
+                    guard let self else { return }
+                    if allowed {
+                        turnOn()
+                    } else {
+                        AppSettings.shared.menuBarExtrasHideOriginalIcons = false
+                        self.menuBarExtrasHideSwitch.state = .off
+                    }
+                }
+            }
+        }
     }
 
     @objc private func notchControlCenterHoverChanged() {
@@ -695,13 +762,15 @@ final class SystemEnhancementsSettingsView: NSObject {
     }
 
     @objc private func addDockExcludedAppClicked() {
-        guard let picked = pickAppViaPanel(title: L("选择要排除的应用", "Choose Application to Exclude")) else { return }
-        let entry = DockClickExcludedApp(name: picked.name, bundleIdentifier: picked.bundleID, path: picked.path)
-        var current = AppSettings.shared.dockClickExcludedApps
-        if !current.contains(where: { $0.id == entry.id }) {
-            current.append(entry)
-            AppSettings.shared.dockClickExcludedApps = current
-            rebuildDockExcludedList()
+        pickAppViaPanel(title: L("选择要排除的应用", "Choose Application to Exclude")) { [weak self] picked in
+            guard let self, let picked else { return }
+            let entry = DockClickExcludedApp(name: picked.name, bundleIdentifier: picked.bundleID, path: picked.path)
+            var current = AppSettings.shared.dockClickExcludedApps
+            if !current.contains(where: { $0.id == entry.id }) {
+                current.append(entry)
+                AppSettings.shared.dockClickExcludedApps = current
+                self.rebuildDockExcludedList()
+            }
         }
     }
 
@@ -713,7 +782,10 @@ final class SystemEnhancementsSettingsView: NSObject {
         rebuildDockExcludedList()
     }
 
-    private func pickAppViaPanel(title: String) -> (name: String, bundleID: String?, path: String)? {
+    private typealias PickedApp = (name: String, bundleID: String?, path: String)
+
+    private func pickAppViaPanel(title: String, completion: @escaping @MainActor (PickedApp?) -> Void) {
+        guard dockExcludedAppPanel == nil else { return }
         let panel = NSOpenPanel()
         panel.title = title
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
@@ -721,13 +793,50 @@ final class SystemEnhancementsSettingsView: NSObject {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        dockExcludedAppPanel = panel
 
-        let bundle = Bundle(url: url)
-        let bid = bundle?.bundleIdentifier
-        let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
-            ?? url.deletingPathExtension().lastPathComponent
-        return (name, bid, url.path)
+        let host = dock.window ?? dockExcludedStack.window
+        if let host {
+            dockExcludedAppPanelCloseObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: host, queue: .main
+            ) { [weak panel] _ in
+                MainActor.assumeIsolated { panel?.cancel(nil) }
+            }
+        }
+
+        let finish: @MainActor (NSApplication.ModalResponse, URL?) -> Void = { [weak self, weak panel] response, url in
+            guard let self, let panel, self.dockExcludedAppPanel === panel else { return }
+            self.dockExcludedAppPanel = nil
+            if let observer = self.dockExcludedAppPanelCloseObserver {
+                NotificationCenter.default.removeObserver(observer)
+                self.dockExcludedAppPanelCloseObserver = nil
+            }
+            guard response == .OK, let url else {
+                completion(nil)
+                return
+            }
+            let bundle = Bundle(url: url)
+            let bid = bundle?.bundleIdentifier
+            let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? url.deletingPathExtension().lastPathComponent
+            completion((name, bid, url.path))
+        }
+
+        #if DEBUG
+        if let presenter = dockExcludedAppPanelPresenter {
+            presenter(panel, host, finish)
+            return
+        }
+        #endif
+
+        let handler: (NSApplication.ModalResponse) -> Void = { [weak panel] response in
+            MainActor.assumeIsolated { finish(response, panel?.url) }
+        }
+        if let host {
+            panel.beginSheetModal(for: host, completionHandler: handler)
+        } else {
+            panel.begin(completionHandler: handler)
+        }
     }
 }

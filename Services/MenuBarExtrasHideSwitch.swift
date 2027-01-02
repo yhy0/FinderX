@@ -258,6 +258,8 @@ final class MenuBarExtrasHideController {
     }
 
     func requestFolderAccess(completion: @escaping (Bool) -> Void) {
+        // The open panel is modeless, but clicks inside it are outside Control Center.
+        MenuBarExtrasModalGuard.begin()
         let panel = NSOpenPanel()
         panel.directoryURL = Self.preferencesFolder
         panel.canChooseDirectories = true
@@ -271,6 +273,7 @@ final class MenuBarExtrasHideController {
         NSApp.activate(ignoringOtherApps: true)
         panel.begin { [weak self] reply in
             MainActor.assumeIsolated {
+                MenuBarExtrasModalGuard.end()
                 guard let self else { return completion(false) }
                 guard reply == .OK,
                       let url = panel.url,
