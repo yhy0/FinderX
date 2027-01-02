@@ -1603,7 +1603,7 @@ private final class DockHoverPanel: NSPanel {
         }
         if metrics.footer {
             let footer = NSTextField(labelWithString: L("仅显示部分窗口", "More windows not shown"))
-            footer.font = .systemFont(ofSize: 10); footer.textColor = .tertiaryLabelColor
+            footer.font = .systemFont(ofSize: 10); footer.textColor = LiquidGlassTokens.readableSecondaryText
             footer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             footer.lineBreakMode = .byTruncatingTail
             stack.addArrangedSubview(footer)

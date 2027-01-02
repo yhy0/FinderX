@@ -2403,7 +2403,7 @@ final class FileShelfController: NSObject, NSWindowDelegate, NSTableViewDataSour
 
         emptySubtitle.stringValue = L("拖住文件轻晃或转圈，或拖到屏幕边缘即可呼出", "Shake or circle while dragging a file, or drag to a screen edge")
         emptySubtitle.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-        emptySubtitle.textColor = .tertiaryLabelColor
+        emptySubtitle.textColor = LiquidGlassTokens.readableSecondaryText
         emptySubtitle.alignment = .center
         emptySubtitle.preferredMaxLayoutWidth = 236
 

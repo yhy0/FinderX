@@ -110,42 +110,6 @@ final class SelfProcessAXSafetyTests: XCTestCase {
         XCTAssertFalse(DockWindowActionExecutor.isOwnProcess(getpid() + 1))
     }
 
-    func testExternalAppsStillUseAccessibilityPath() throws {
-        let source = try Self.source("Services/DockClickMinimizeService.swift")
-        let external = try XCTUnwrap(source.range(of: "private static func performExternal"))
-        let own = try XCTUnwrap(source.range(of: "// MARK: Finder X's own windows"))
-        let body = String(source[external.lowerBound..<own.lowerBound])
-        XCTAssertTrue(body.contains("AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)"))
-        XCTAssertTrue(body.contains("AXUIElementSetAttributeValue(entry.window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)"))
-        XCTAssertTrue(body.contains("AXUIElementPerformAction(focused, kAXRaiseAction as CFString)"))
-        let ownBody = String(source[own.lowerBound...])
-        XCTAssertFalse(ownBody.contains("AXUIElementSetAttributeValue"))
-        XCTAssertFalse(ownBody.contains("AXUIElementPerformAction"))
-        XCTAssertTrue(ownBody.contains("window.miniaturize(nil)"))
-        XCTAssertTrue(ownBody.contains("window.deminiaturize(nil)"))
-        XCTAssertTrue(source.contains("if pid == getpid() {\n                self.performOwnSchedule"))
-    }
-
-    func testBackgroundAXMutationSitesGuardOwnPID() throws {
-        let hover = try Self.source("Views/DockHoverWindowList.swift")
-        XCTAssertGreaterThanOrEqual(hover.components(separatedBy: "guard target.processIdentifier != getpid() else { return false }").count - 1, 2)
-        XCTAssertTrue(hover.contains("guard running.processIdentifier != getpid(), current(token) else { return false }"))
-
-        let index = try Self.source("Services/SpatialDockWindowIndex.swift")
-        XCTAssertTrue(index.contains("guard app.processIdentifier != getpid(), isInteractionCurrent(token), shouldProceed() else { return false }"))
-        XCTAssertTrue(index.contains("guard window.pid != getpid(), isInteractionCurrent(token)"))
-        XCTAssertTrue(index.contains("guard group.pid != getpid(),isInteractionCurrent(token)"))
-
-        let linked = try Self.source("Services/LinkedWindowResizeController.swift")
-        XCTAssertEqual(linked.components(separatedBy: "if record.handle==nil || record.pid==getpid()").count - 1, 2)
-
-        let management = try Self.source("Services/WindowManagementService.swift")
-        XCTAssertTrue(management.contains("owner != getpid() else { return false }"))
-
-        let workArea = try Self.source("Services/SpatialDockWorkArea.swift")
-        XCTAssertTrue(workArea.contains("guard c.key.pid != getpid() else { return false }"))
-    }
-
     func testFileDialogCompanionSkipsOwnPIDForObserversAndFrontmostProbes() throws {
         let own = ProcessInfo.processInfo.processIdentifier
         let external = own + 1

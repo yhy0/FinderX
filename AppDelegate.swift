@@ -131,6 +131,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         // 第 3 档（~1.0s 错峰）：拉起低优先级后台常驻监控与更新服务，平滑分散冷启动 CPU 峰值。
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            MenuBarExtrasHideController.shared.startRemovalWatcher()
+            if AppSettings.shared.menuBarExtrasHideOriginalIcons {
+                MenuBarExtrasDiscovery.scan { descriptors in
+                    DispatchQueue.main.async {
+                        guard AppSettings.shared.menuBarExtrasHideOriginalIcons else { return }
+                        _ = MenuBarExtrasHideController.shared.syncHidden(bundleIDs: descriptors.map(\.bundleID))
+                    }
+                }
+            } else {
+                _ = MenuBarExtrasHideController.shared.recoverLedgerOnLaunchIfNeeded(hideSwitchEnabled: false)
+            }
             DeveloperIndexGuardService.shared.syncRunningState()
             GlobalInputStatsService.shared.syncRunningState()
             LLMQuotaService.shared.syncRunningState()
@@ -480,6 +491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        _ = MenuBarExtrasHideController.shared.restoreAll()
         DebugLog.info("Lifecycle", "Finder X terminating")
         DirectoryUsageStore.shared.flush()
         DebugLog.stopRuntimeMonitoring()
@@ -644,6 +656,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         diffMenuItem.target = self
         menu.addItem(diffMenuItem)
 
+        let extrasItem = NSMenuItem(title: L("菜单栏应用…", "Menu Bar Apps…"), action: #selector(menuOpenMenuBarExtras), keyEquivalent: "")
+        extrasItem.target = self
+        menu.addItem(extrasItem)
+
         let pauseTitle = ClipboardMonitorService.shared.isPaused
             ? L("恢复剪贴板监听", "Resume Clipboard Monitoring")
             : L("暂停剪贴板监听", "Pause Clipboard Monitoring")
@@ -685,6 +701,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func menuManageArchivePasswordBook() {
         ArchivePasswordBookWindowController.shared.showWindow(tab: .decryption)
+    }
+
+    @objc private func menuOpenMenuBarExtras() {
+        controlCenter.toggleFromStatus()
     }
 
     @objc private func menuToggleDesktopWidgets() {

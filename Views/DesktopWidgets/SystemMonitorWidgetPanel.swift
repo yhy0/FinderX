@@ -357,7 +357,7 @@ final class SystemMonitorWidgetPanel: DesktopWidgetBasePanel {
         for idx in 0..<Self.topProcessCount {
             let rank = NSTextField(labelWithString: "\(idx + 1).")
             rank.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-            rank.textColor = .tertiaryLabelColor
+            rank.textColor = LiquidGlassTokens.readableSecondaryText
             rank.setContentHuggingPriority(.required, for: .horizontal)
             rank.widthAnchor.constraint(equalToConstant: 14).isActive = true
 

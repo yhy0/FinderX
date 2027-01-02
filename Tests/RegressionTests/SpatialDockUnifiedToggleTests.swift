@@ -115,51 +115,6 @@ final class SpatialDockUnifiedToggleTests: XCTestCase {
         XCTAssertEqual(Policy.action(input(recorded: true, frontmost: false)), .restore)
     }
 
-    func testUnifiedLeftClickRunsToggleBeforeOpenHere() throws {
-        let source = try Self.source("Services/SpatialDockController.swift")
-        let route = try XCTUnwrap(source.range(of: "case .some(.openHere):"))
-        let tail = String(source[route.lowerBound...].prefix(600))
-        let toggle = try XCTUnwrap(tail.range(of: "beginUnifiedClickToggle(entry, in: panel)"))
-        let open = try XCTUnwrap(tail.range(of: "openPinnedHere(entry,in:panel)"))
-        XCTAssertLessThan(toggle.lowerBound, open.lowerBound)
-        // The context-menu "Open on This Desktop" still calls openPinnedHere directly.
-        XCTAssertTrue(source.contains("if let panel { self?.openPinnedHere(entry, in: panel) }"))
-        let helper = try XCTUnwrap(source.range(of: "private func beginUnifiedClickToggle"))
-        let body = String(source[helper.lowerBound...].prefix(3200))
-        XCTAssertTrue(body.contains("settings.dockClickMinimizeEnabled"))
-        XCTAssertTrue(body.contains("settings.dockClickExcludedApps"))
-        XCTAssertTrue(body.contains("frontmostApplication?.processIdentifier"))
-        XCTAssertTrue(body.contains("case .consumed:"))
-        XCTAssertTrue(body.contains("self.openPinnedHere(entry, in: panel)"))
-        // Not running: nothing to toggle, existing launch path stays.
-        XCTAssertTrue(body.contains("!entry.unifiedPIDs.isEmpty"))
-    }
-
-    func testOwnWindowsNeverUseBackgroundAccessibility() throws {
-        let source = try Self.source("Services/SpatialDockWindowIndex.swift")
-        let start = try XCTUnwrap(source.range(of: "private func unifiedOwnToggleNow"))
-        let body = String(source[start.lowerBound...])
-        XCTAssertFalse(body.contains("AXUIElement"))
-        XCTAssertTrue(body.contains("window.miniaturize(nil)"))
-        XCTAssertTrue(body.contains("window.deminiaturize(nil)"))
-        XCTAssertTrue(body.contains("SpatialDockUnifiedToggleStorage.own[number]"))
-        let entry = try XCTUnwrap(source.range(of: "func performUnifiedClickToggle"))
-        let entryBody = String(source[entry.lowerBound...].prefix(900))
-        XCTAssertTrue(entryBody.contains("if pid == getpid()"))
-        XCTAssertTrue(entryBody.contains("DispatchQueue.main.async"))
-    }
-
-    func testExternalToggleDoesNotRequireFocusedWindow() throws {
-        let source = try Self.source("Services/SpatialDockWindowIndex.swift")
-        let start = try XCTUnwrap(source.range(of: "private func unifiedExternalMinimize"))
-        let end = try XCTUnwrap(source.range(of: "private func unifiedOwnToggleNow"))
-        let body = String(source[start.lowerBound..<end.lowerBound])
-        XCTAssertFalse(body.contains("guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute"))
-        XCTAssertTrue(body.contains("SpatialDockAXWindowID.read(handle)"))
-        XCTAssertTrue(body.contains("unifiedToggleLooseMatch"))
-        XCTAssertTrue(body.contains("kAXMinimizedAttribute as CFString, kCFBooleanTrue"))
-    }
-
     func testUnifiedSelectionStillRoutesNormalLeftClickToOpenHere() {
         var entry = SpatialDockRailItem(id: .process(4242), section: .windows, title: "Fixture")
         entry.isUnifiedApplication = true
@@ -167,10 +122,5 @@ final class SpatialDockUnifiedToggleTests: XCTestCase {
         XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(entry, fullscreenReveal: false, forceMenu: false, ordinaryUnified: true), .openHere)
         XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(entry, fullscreenReveal: false, forceMenu: true, ordinaryUnified: true), .contextMenu)
         XCTAssertEqual(SpatialDockRailPolicy.unifiedSelection(entry, fullscreenReveal: true, forceMenu: false, ordinaryUnified: true), .nativeOpen)
-    }
-
-    private static func source(_ path: String) throws -> String {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        return try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
     }
 }

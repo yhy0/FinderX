@@ -235,9 +235,9 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
         permissionBanner.addArrangedSubview(permissionBtn)
         permissionBanner.isHidden = true
 
-        let keysTile = makeMetricTile(title: L("今日按键", "Keys Today"), valueLabel: keyCountValue, tint: .controlAccentColor)
-        let clicksTile = makeMetricTile(title: L("鼠标点击", "Clicks"), valueLabel: clickCountValue, tint: .systemTeal)
-        let distTile = makeMetricTile(title: L("移动距离", "Travel"), valueLabel: distanceValue, tint: .systemIndigo)
+        let keysTile = makeMetricTile(title: L("今日按键", "Keys Today"), valueLabel: keyCountValue, tint: .labelColor)
+        let clicksTile = makeMetricTile(title: L("鼠标点击", "Clicks"), valueLabel: clickCountValue, tint: .labelColor)
+        let distTile = makeMetricTile(title: L("移动距离", "Travel"), valueLabel: distanceValue, tint: .labelColor)
 
         let metricsRow = NSStackView(views: [keysTile, clicksTile, distTile])
         metricsRow.orientation = .horizontal
@@ -396,7 +396,7 @@ final class ProductivityWidgetPanel: DesktopWidgetBasePanel {
             kpmBadgeLabel.textColor = snap.keysPerMinute >= 180 ? .systemOrange : .systemGreen
         } else {
             kpmBadgeLabel.stringValue = L("空闲", "Idle")
-            kpmBadgeLabel.textColor = .tertiaryLabelColor
+            kpmBadgeLabel.textColor = LiquidGlassTokens.readableSecondaryText
         }
 
         hourlyChart.values = snap.today.hourlyKeystrokes

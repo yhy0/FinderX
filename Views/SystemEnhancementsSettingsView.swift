@@ -455,7 +455,7 @@ final class SystemEnhancementsSettingsView: NSObject {
         if apps.isEmpty {
             let empty = NSTextField(labelWithString: L("暂无排除应用", "No excluded apps"))
             empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-            empty.textColor = .tertiaryLabelColor
+            empty.textColor = LiquidGlassTokens.readableSecondaryText
             dockExcludedStack.addArrangedSubview(empty)
             return
         }

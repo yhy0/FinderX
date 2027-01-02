@@ -29,7 +29,7 @@ enum PermissionKind: String, CaseIterable {
     var featureSummary: String {
         switch self {
         case .fullDiskAccess: return L("空间清理深度扫描与缓存分析", "Deep space cleanup & cache scanning")
-        case .accessibility: return L("剪贴板直接粘贴、自定义访达右键菜单、文件选择器增强条与 Dock 再次点击收起", "Clipboard direct paste, Finder context menu, file dialog bar & Dock click minimize")
+        case .accessibility: return L("剪贴板直接粘贴、自定义访达右键菜单、文件选择器增强条、Dock 再次点击收起与菜单栏应用收束", "Clipboard direct paste, Finder context menu, file dialog bar, Dock click minimize & menu bar apps")
         case .inputMonitoring: return L("全局键鼠次数统计与像素桌宠联动", "Global input stats & pixel pet reactions")
         case .automation: return L("访达简介、废纸篓与当前路径识别", "Finder Get Info, Trash & active folder detection")
         case .bluetooth: return L("设备临场感知（离开自动锁屏与可选靠近唤醒）", "Device Presence (auto-lock on away & optional wake on approach)")
@@ -98,7 +98,8 @@ enum PermissionManager {
                 PermissionFeatureUsage(name: L("文件选择器增强条", "File Dialog Companion Bar"), isEnabled: s.fileDialogCompanionEnabled),
                 PermissionFeatureUsage(name: L("Dock 再次点击收起", "Dock Click to Minimize"), isEnabled: s.dockClickMinimizeEnabled),
                 PermissionFeatureUsage(name: L("空间感知 Dock", "Spatial Dock"), isEnabled: s.spatialDockEnabled),
-                PermissionFeatureUsage(name: L("剪贴板直接粘贴", "Clipboard Direct Paste"), isEnabled: s.clipboardEnabled && s.clipboardDirectPaste)
+                PermissionFeatureUsage(name: L("剪贴板直接粘贴", "Clipboard Direct Paste"), isEnabled: s.clipboardEnabled && s.clipboardDirectPaste),
+                PermissionFeatureUsage(name: L("菜单栏应用收束", "Menu Bar Apps Panel"), isEnabled: true, isCore: true)
             ]
         case .inputMonitoring:
             return [

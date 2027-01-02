@@ -2891,7 +2891,7 @@ private final class BatteryGuardPopoverController: NSViewController {
 
         let helperHint = NSTextField(labelWithString: L("复用风扇特权助手，不修改 sudoers", "Reuses Fan Helper (no sudoers edits)"))
         helperHint.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-        helperHint.textColor = .tertiaryLabelColor
+        helperHint.textColor = LiquidGlassTokens.readableSecondaryText
 
         helperActionRow.orientation = .horizontal
         helperActionRow.alignment = .centerY

@@ -158,7 +158,7 @@ final class InputSourceSettingsView: NSView {
         if rules.isEmpty {
             let empty = NSTextField(labelWithString: L("暂无规则 — 例如为终端 / VS Code 指定 ABC，为微信指定中文输入法", "No rules yet — e.g. assign ABC for Terminal/VS Code, Chinese for WeChat"))
             empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-            empty.textColor = .tertiaryLabelColor
+            empty.textColor = LiquidGlassTokens.readableSecondaryText
             inputRulesStack.addArrangedSubview(empty)
             return
         }

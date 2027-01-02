@@ -85,28 +85,6 @@ final class HoverStatusPeekTests: XCTestCase {
         XCTAssertEqual(content?.trailing, L("进行中", "Now"))
     }
 
-    func testAudioShowsOutputDeviceVolumeAndMuteHint() {
-        let content = HoverStatusPeekFormatter.audio(deviceName: "AirPods Pro", symbol: "airpodspro", volume: 0.42,
-                                                     isMuted: false, supportsVolumeControl: true)
-        XCTAssertEqual(content?.kind, .audio)
-        XCTAssertTrue(content?.primary.contains("AirPods Pro") == true)
-        XCTAssertTrue(content?.trailing?.contains("42%") == true, content?.trailing ?? "nil")
-
-        let muted = HoverStatusPeekFormatter.audio(deviceName: "MacBook Pro Speakers", symbol: "speaker.wave.2.fill",
-                                                   volume: 0.5, isMuted: true, supportsVolumeControl: true)
-        XCTAssertTrue(muted?.trailing?.contains(L("已静音", "Muted")) == true, muted?.trailing ?? "nil")
-    }
-
-    func testAudioWithoutVolumeControlStillNamesDeviceAndEmptyDeviceIsHidden() {
-        let fixed = HoverStatusPeekFormatter.audio(deviceName: "HDMI", symbol: "", volume: nil,
-                                                   isMuted: false, supportsVolumeControl: false)
-        XCTAssertTrue(fixed?.primary.contains("HDMI") == true)
-        XCTAssertFalse(fixed?.trailing?.contains("%") == true)
-        XCTAssertEqual(fixed?.symbol, "speaker.wave.2.fill")
-        XCTAssertNil(HoverStatusPeekFormatter.audio(deviceName: "  ", symbol: "speaker", volume: 0.3,
-                                                    isMuted: false, supportsVolumeControl: true))
-    }
-
     func testStripStaysSingleLineAndUnclippedInBothAppearances() throws {
         let samples: [HoverStatusPeekContent] = [
             HoverStatusPeekFormatter.battery(battery(minutes: 192), topApp: .init(name: "Google Chrome Helper", cpuPercent: 38)),
@@ -114,9 +92,7 @@ final class HoverStatusPeekTests: XCTestCase {
             try XCTUnwrap(HoverStatusPeekFormatter.calendar(
                 authorized: true,
                 meeting: .init(key: "k", title: "很长的会议标题用于检查单行截断是否越界并且不遮挡倒计时", start: Date().addingTimeInterval(900), meetingURL: nil),
-                now: Date())),
-            try XCTUnwrap(HoverStatusPeekFormatter.audio(deviceName: "AirPods Max", symbol: "airpodsmax", volume: 0.7,
-                                                         isMuted: false, supportsVolumeControl: true))
+                now: Date()))
         ]
         // 控制中心内容宽度：364pt 面板减去两侧 14pt 内边距。
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {

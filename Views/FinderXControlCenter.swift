@@ -916,13 +916,26 @@ final class FinderXControlCenter: NSObject {
     private var removableVolumes: [ControlCenterRemovableVolume] = []
     private var volumeRowButtons: [ObjectIdentifier: ControlCenterRemovableVolume] = [:]
 
+    // 顶部内嵌第三方菜单栏图标托盘（借鉴 Cloche 顶部直出图标栏，零二次点击）
+    private var menuBarExtrasCard: BentoGlassCardView?
+    private var menuBarExtrasTitleLabel: NSTextField?
+    private var menuBarExtrasHideBadge: NSTextField?
+    private var menuBarExtrasRefreshButton: GlassIconCircleButton?
+    private var menuBarExtrasOptionsButton: GlassIconCircleButton?
+    private var menuBarExtrasStatusLabel: NSTextField?
+    private var menuBarExtrasGrantButton: NSButton?
+    private var menuBarExtrasGridStack: NSStackView?
+    private var menuBarExtrasItems: [MenuBarExtraDescriptor] = []
+    private var menuBarExtrasIconCache: [String: NSImage] = [:]
+    private var menuBarExtrasScanGeneration: UInt64 = 0
+    private var menuBarExtrasLending = false
+
     // 分区四：底部 4 枚等宽圆角玻璃微磁贴
     private var presenceLockTile: BentoQuickActionTile?
 
-    // 悬停一行状态提示：电源卡 / 时钟 / 声音卡，隐藏时零占高。
+    // 悬停一行状态提示：电源卡 / 时钟，隐藏时零占高。
     private var batteryPeekStrip: HoverStatusPeekStripView?
     private var calendarPeekStrip: HoverStatusPeekStripView?
-    private var audioPeekStrip: HoverStatusPeekStripView?
     private var clockLabel: NSTextField?
     private var clockTimer: Timer?
     private var peekTopAppsToken: UUID?
@@ -1140,7 +1153,7 @@ final class FinderXControlCenter: NSObject {
         }) { eventMonitors.append(monitor) }
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: mask.union(.keyDown), handler: { [weak self] e in
             guard let self else { return e }
-            if e.type == .keyDown, e.keyCode == 53, self.panel?.isKeyWindow == true { self.close(); return nil }
+            if e.type == .keyDown, e.keyCode == 53, self.panel?.isKeyWindow == true, !GlassMorphMenu.isActive { self.close(); return nil }
             self.event(e); return e
         }) { eventMonitors.append(monitor) }
     }
@@ -1160,6 +1173,10 @@ final class FinderXControlCenter: NSObject {
             if hasPeek { DynamicIslandHUD.shared.updateNotchPeekPointer(point) }
             if let panel {
                 guard !pinned else { return }
+                if GlassMorphMenu.isActive {
+                    closeWork?.cancel(); closeWork = nil
+                    return
+                }
                 let connected = presentationNotch.flatMap { n in presentationScreen.map { ControlCenterPlacement.notchRect(screen:$0.frame,notch:n) } }
                 let inside = ControlCenterHoverPolicy.keepsOpen(pinned:pinned,card:panel.frame,notch:connected,point:point)
                 if inside { closeWork?.cancel(); closeWork = nil }
@@ -1189,6 +1206,7 @@ final class FinderXControlCenter: NSObject {
                 DynamicIslandHUD.shared.updateNotchPeekPointer(point, clicked: true)
             }
             openWork?.cancel(); openWork = nil
+            if GlassMorphMenu.isActive { return }
             if let panel, !panel.frame.contains(point), event.window !== statusButton?.window, !(statusRect()?.contains(point) ?? false) { close() }
             return
         }
@@ -1310,8 +1328,10 @@ final class FinderXControlCenter: NSObject {
             MainActor.assumeIsolated {
                 self?.updateBattery()
                 self?.updatePresenceLockButton()
+                self?.updateMenuBarExtrasHideBadge()
             }
         }
+        refreshMenuBarExtrasInline()
         SystemHUDMonitorService.shared.beginControlCenterAudioObservation()
         observingControlCenterAudio = true
         audioStateToken = NotificationCenter.default.addObserver(forName: SystemHUDMonitorService.audioOutputStateDidChange, object: nil, queue: .main) { [weak self] _ in
@@ -1426,6 +1446,7 @@ final class FinderXControlCenter: NSObject {
             calendarPeekStrip = strip
             line(stack, strip, height: HoverStatusPeekStripView.height)
             strip.isHidden = true
+            buildMenuBarExtrasInlineTray(in: stack)
         }
 
         // 分区一：系统与电源 Bento 双卡（左右并排 2 张等高圆角玻璃卡）
@@ -1736,11 +1757,6 @@ final class FinderXControlCenter: NSObject {
             line(soundHost, sPicker)
             sPicker.isHidden = true
             line(stack, soundCard)
-            installPeekSensor(on: soundCard) { [weak self] inside in self?.hoverPeek(.audio, inside) }
-            let strip = makePeekStrip()
-            audioPeekStrip = strip
-            line(stack, strip, height: HoverStatusPeekStripView.height)
-            strip.isHidden = true
         }
 
         // 分区三：动态场景槽（仅在有媒体播放 / 30 分钟内会议 / 活跃传输 / 外置挂载卷时出现，无事件零占位）
@@ -1803,7 +1819,7 @@ final class FinderXControlCenter: NSObject {
         transfer.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: L("传输", "Transfers"))?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
         transfer.imagePosition = .imageLeading
-        transfer.contentTintColor = .controlAccentColor
+        transfer.contentTintColor = .labelColor
         transfer.translatesAutoresizingMaskIntoConstraints = false
         tCard.addSubview(transfer)
         NSLayoutConstraint.activate([
@@ -1895,13 +1911,6 @@ final class FinderXControlCenter: NSObject {
             } else {
                 setPeek(calendarPeekStrip, visible: false)
             }
-        case .audio:
-            if inside, !isShowingAudioPicker {
-                refreshAudioPeek()
-                setPeek(audioPeekStrip, visible: audioPeekStrip?.content != nil)
-            } else {
-                setPeek(audioPeekStrip, visible: false)
-            }
         }
     }
 
@@ -1942,17 +1951,6 @@ final class FinderXControlCenter: NSObject {
         if let token = peekTopAppsToken { SystemMonitorService.shared.unsubscribe(token) }
         peekTopAppsToken = nil
         peekTopApp = nil
-    }
-
-    private func refreshAudioPeek() {
-        guard let state = currentAudioState,
-              let content = HoverStatusPeekFormatter.audio(deviceName: state.deviceName, symbol: state.symbol,
-                                                           volume: state.volume, isMuted: state.isMuted,
-                                                           supportsVolumeControl: state.supportsVolumeControl) else {
-            setPeek(audioPeekStrip, visible: false)
-            return
-        }
-        audioPeekStrip?.apply(content)
     }
 
     /// 复用控制中心既有的按需会议查询：仅在已授权时读取，绝不弹权限框；结果缓存 60 秒。
@@ -1997,7 +1995,7 @@ final class FinderXControlCenter: NSObject {
     private func stopHoverPeeks() {
         clockTimer?.invalidate(); clockTimer = nil
         endPeekTopAppSampling()
-        batteryPeekStrip = nil; calendarPeekStrip = nil; audioPeekStrip = nil
+        batteryPeekStrip = nil; calendarPeekStrip = nil
         clockLabel = nil
         peekMeeting = nil; peekMeetingQueriedAt = nil; peekMeetingQueryInFlight = false
     }
@@ -2155,7 +2153,6 @@ final class FinderXControlCenter: NSObject {
             )
             devBtn.toolTip = state.deviceName + "\n" + L("点击原地切换默认音频输出设备", "Click to switch default audio output device")
         }
-        if audioPeekStrip?.isHidden == false { refreshAudioPeek() }
     }
 
     @objc private func toggleVolumeMute() {
@@ -2211,7 +2208,6 @@ final class FinderXControlCenter: NSObject {
     @objc private func openAudioOutputPicker() {
         guard live, !isShowingAudioPicker, let normal = soundNormalStack, let picker = soundPickerStack else { return }
         isShowingAudioPicker = true
-        setPeek(audioPeekStrip, visible: false)
         normal.isHidden = true
         picker.isHidden = false
         populateAudioPicker(devices: nil)
@@ -2902,6 +2898,11 @@ final class FinderXControlCenter: NSObject {
         volumeSlider = nil; volumePercentLabel = nil; audioDeviceButton = nil; currentAudioState = nil
         mediaRow = nil; meetingRow = nil; meetingTitleLabel = nil; meetingTimeLabel = nil; meetingJoinButton = nil; activeMeeting = nil
         transferCard = nil; transferButton = nil; volumesStack = nil; removableVolumes.removeAll(); volumeRowButtons.removeAll()
+        GlassMorphMenu.dismissActive()
+        menuBarExtrasScanGeneration &+= 1
+        menuBarExtrasCard = nil; menuBarExtrasTitleLabel = nil; menuBarExtrasHideBadge = nil
+        menuBarExtrasRefreshButton = nil; menuBarExtrasOptionsButton = nil
+        menuBarExtrasStatusLabel = nil; menuBarExtrasGrantButton = nil; menuBarExtrasGridStack = nil
         presenceLockTile = nil; track = nil; adjustments.removeAll()
         brightnessFixtureIO = nil
         stopHoverPeeks()
@@ -2997,6 +2998,382 @@ final class FinderXControlCenter: NSObject {
     }
 
     @objc private func openSettings() { close(); actions?.settings() }
+    // MARK: - 顶部内嵌第三方菜单栏图标托盘（Cloche 风格直出图标栏，零二次点击）
+
+    private static let inlineMenuBarColumns = 7
+    private static let inlineMenuBarTileSize: CGFloat = 34
+    private static let inlineMenuBarIconSize: CGFloat = 26
+
+    private func buildMenuBarExtrasInlineTray(in stack: NSStackView) {
+        let card = BentoGlassCardView(cornerRadius: Self.panelGeometry.innerRadius)
+        let inner = NSStackView()
+        inner.orientation = .vertical
+        inner.alignment = .leading
+        inner.spacing = 8
+        inner.detachesHiddenViews = true
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 9),
+            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12)
+        ])
+
+        let title = NSTextField(labelWithString: L("菜单栏应用", "Menu Bar Apps"))
+        title.font = .systemFont(ofSize: 11, weight: .semibold)
+        title.textColor = LiquidGlassTokens.readableSecondaryText
+        title.lineBreakMode = .byTruncatingTail
+        title.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        menuBarExtrasTitleLabel = title
+
+        let badge = NSTextField(labelWithString: L("已收起原图标", "Hiding originals"))
+        badge.font = .systemFont(ofSize: 10, weight: .medium)
+        badge.textColor = LiquidGlassTokens.readableSecondaryText
+        badge.isHidden = !AppSettings.shared.menuBarExtrasHideOriginalIcons
+        badge.setContentHuggingPriority(.required, for: .horizontal)
+        menuBarExtrasHideBadge = badge
+
+        let refreshBtn = GlassIconCircleButton(
+            symbol: "arrow.clockwise",
+            pointSize: 10.5,
+            weight: .medium,
+            target: self,
+            action: #selector(refreshMenuBarExtrasClicked)
+        )
+        refreshBtn.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        refreshBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        refreshBtn.toolTip = L("刷新菜单栏应用", "Refresh menu bar apps")
+        refreshBtn.setAccessibilityTitle(L("刷新菜单栏应用", "Refresh Menu Bar Apps"))
+        menuBarExtrasRefreshButton = refreshBtn
+
+        let optionsBtn = GlassIconCircleButton(
+            symbol: "slider.horizontal.3",
+            pointSize: 10.5,
+            weight: .medium,
+            target: self,
+            action: #selector(showMenuBarExtrasOptions(_:))
+        )
+        optionsBtn.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        optionsBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        optionsBtn.toolTip = L("菜单栏应用选项（含可选收起原图标）", "Menu Bar Apps options")
+        optionsBtn.setAccessibilityTitle(L("菜单栏应用选项", "Menu Bar Apps Options"))
+        menuBarExtrasOptionsButton = optionsBtn
+
+        let header = row([title, badge, spacer(), refreshBtn, optionsBtn], spacing: 6)
+        line(inner, header, height: 20)
+
+        let status = NSTextField(wrappingLabelWithString: "")
+        status.font = .systemFont(ofSize: 10.5, weight: .regular)
+        status.textColor = LiquidGlassTokens.readableSecondaryText
+        status.isHidden = true
+        menuBarExtrasStatusLabel = status
+        line(inner, status)
+
+        let grant = NSButton(
+            title: L("打开辅助功能设置", "Open Accessibility Settings"),
+            target: self,
+            action: #selector(openMenuBarExtrasAccessibilitySettings)
+        )
+        grant.bezelStyle = .rounded
+        grant.controlSize = .small
+        grant.isHidden = true
+        menuBarExtrasGrantButton = grant
+        inner.addArrangedSubview(grant)
+
+        let grid = NSStackView()
+        grid.orientation = .vertical
+        grid.alignment = .leading
+        grid.spacing = 6
+        grid.detachesHiddenViews = true
+        grid.isHidden = true
+        menuBarExtrasGridStack = grid
+        line(inner, grid)
+
+        menuBarExtrasCard = card
+        line(stack, card)
+
+        // 先展示上次缓存的图标，再在后台无阻塞刷新，避免打开控制中心时闪动。
+        if MenuBarExtrasDiscovery.isAccessibilityTrusted(), !menuBarExtrasItems.isEmpty {
+            rebuildInlineMenuBarGrid(items: menuBarExtrasItems)
+        }
+    }
+
+    private func updateMenuBarExtrasHideBadge() {
+        menuBarExtrasHideBadge?.isHidden = !AppSettings.shared.menuBarExtrasHideOriginalIcons
+    }
+
+    private func setMenuBarExtrasHoverTitle(_ descriptor: MenuBarExtraDescriptor?) {
+        guard let title = menuBarExtrasTitleLabel else { return }
+        if let descriptor {
+            title.stringValue = descriptor.appName
+            title.textColor = .labelColor
+        } else {
+            title.stringValue = L("菜单栏应用", "Menu Bar Apps")
+            title.textColor = LiquidGlassTokens.readableSecondaryText
+        }
+    }
+
+    @objc private func refreshMenuBarExtrasClicked() {
+        refreshMenuBarExtrasInline()
+    }
+
+    @objc private func openMenuBarExtrasAccessibilitySettings() {
+        _ = PermissionManager.requestAccessibilityPrompt()
+        PermissionManager.openSettings(for: .accessibility)
+    }
+
+    @objc private func showMenuBarExtrasOptions(_ sender: NSButton) {
+        let menu = NSMenu()
+        let hideItem = NSMenuItem(
+            title: L("收起原菜单栏图标（高级）", "Hide Original Menu Bar Icons (Advanced)"),
+            action: #selector(toggleMenuBarExtrasHideSwitch),
+            keyEquivalent: ""
+        )
+        hideItem.target = self
+        hideItem.state = AppSettings.shared.menuBarExtrasHideOriginalIcons ? .on : .off
+        menu.addItem(hideItem)
+
+        let refreshItem = NSMenuItem(
+            title: L("刷新菜单栏应用", "Refresh Menu Bar Apps"),
+            action: #selector(refreshMenuBarExtrasClicked),
+            keyEquivalent: ""
+        )
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        let point = NSPoint(x: 0, y: sender.bounds.height + 4)
+        menu.popUp(positioning: nil, at: point, in: sender)
+    }
+
+    @objc private func toggleMenuBarExtrasHideSwitch() {
+        if AppSettings.shared.menuBarExtrasHideOriginalIcons {
+            _ = MenuBarExtrasHideController.shared.restoreAll()
+            AppSettings.shared.menuBarExtrasHideOriginalIcons = false
+            updateMenuBarExtrasHideBadge()
+            showMenuBarExtrasFeedback(L("已恢复原菜单栏图标。", "Original menu bar icons restored."))
+            return
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = L("开启「收起原菜单栏图标」？", "Enable “Hide Original Menu Bar Icons”?")
+        alert.informativeText = L(
+            "高级选项：使用未公开的 macOS「允许出现在菜单栏」开关收起第三方图标。系统更新后可能失效；不会隐藏 Wi‑Fi / 电池 / 时钟等系统图标，也不会关闭辅助功能提示。关闭开关或退出 Finder X 时会按账本自动恢复。",
+            "Advanced: uses the undocumented macOS “Allow in the Menu Bar” switch to hide third-party icons. A system update may break hiding. Never hides Wi‑Fi / Battery / Clock, and never suppresses Accessibility alerts. Turning this off or quitting Finder X restores them automatically."
+        )
+        alert.addButton(withTitle: L("开启收起", "Enable Hiding"))
+        alert.addButton(withTitle: L("取消", "Cancel"))
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let turnOn: @MainActor () -> Void = { [weak self] in
+            let ids = self?.menuBarExtrasItems.map(\.bundleID) ?? []
+            let ok = MenuBarExtrasHideController.shared.enableHiding(bundleIDs: ids)
+            if ok {
+                AppSettings.shared.menuBarExtrasHideOriginalIcons = true
+                self?.updateMenuBarExtrasHideBadge()
+                self?.showMenuBarExtrasFeedback(L("已收起可写入的第三方菜单栏图标。", "Hid third-party menu bar icons that macOS allowed."))
+            } else {
+                AppSettings.shared.menuBarExtrasHideOriginalIcons = false
+                self?.updateMenuBarExtrasHideBadge()
+                self?.showMenuBarExtrasFeedback(
+                    MenuBarExtrasHideController.shared.lastErrorMessage
+                        ?? L("未能开启收起，已保持关闭。", "Couldn’t enable hiding. Switch left off.")
+                )
+            }
+        }
+
+        if MenuBarExtrasHideController.shared.hasFolderAccess {
+            turnOn()
+        } else {
+            MenuBarExtrasHideController.shared.requestFolderAccess { [weak self] allowed in
+                if allowed {
+                    turnOn()
+                } else {
+                    AppSettings.shared.menuBarExtrasHideOriginalIcons = false
+                    self?.updateMenuBarExtrasHideBadge()
+                    self?.showMenuBarExtrasFeedback(
+                        MenuBarExtrasHideController.shared.lastErrorMessage
+                            ?? L("未获得文件夹权限，已保持开关关闭。", "Folder access denied. Switch left off.")
+                    )
+                }
+            }
+        }
+    }
+
+    private func showMenuBarExtrasFeedback(_ message: String) {
+        guard let status = menuBarExtrasStatusLabel else { return }
+        status.stringValue = message
+        status.isHidden = message.isEmpty
+        resize(animated: true)
+    }
+
+    private func refreshMenuBarExtrasInline() {
+        guard live, menuBarExtrasCard != nil else { return }
+        menuBarExtrasScanGeneration &+= 1
+        let gen = menuBarExtrasScanGeneration
+        let trusted = MenuBarExtrasDiscovery.isAccessibilityTrusted()
+        menuBarExtrasGrantButton?.isHidden = trusted
+        if !trusted {
+            menuBarExtrasStatusLabel?.stringValue = L(
+                "需要辅助功能权限才能读取其他应用的菜单栏图标。",
+                "Accessibility permission is required to read other apps’ menu bar icons."
+            )
+            menuBarExtrasStatusLabel?.isHidden = false
+            rebuildInlineMenuBarGrid(items: [])
+            resize(animated: true)
+            return
+        }
+
+        if menuBarExtrasItems.isEmpty {
+            menuBarExtrasStatusLabel?.stringValue = L("正在扫描…", "Scanning…")
+            menuBarExtrasStatusLabel?.isHidden = false
+        }
+        menuBarExtrasRefreshButton?.isEnabled = false
+        MenuBarExtrasDiscovery.scan { [weak self] found in
+            DispatchQueue.main.async {
+                guard let self, self.menuBarExtrasScanGeneration == gen, self.panel != nil else { return }
+                self.menuBarExtrasRefreshButton?.isEnabled = true
+                let doc = MenuBarExtrasHideController.shared.readDocument()
+                let filtered = found.filter { !MenuBarExtrasHideController.shared.isUserHidden($0.bundleID, in: doc) }
+                self.menuBarExtrasItems = filtered
+                if AppSettings.shared.menuBarExtrasHideOriginalIcons {
+                    _ = MenuBarExtrasHideController.shared.syncHidden(bundleIDs: filtered.map(\.bundleID))
+                }
+                self.rebuildInlineMenuBarGrid(items: filtered)
+                if filtered.isEmpty {
+                    self.menuBarExtrasStatusLabel?.stringValue = L("当前没有发现第三方菜单栏图标。", "No third-party menu bar icons found.")
+                    self.menuBarExtrasStatusLabel?.isHidden = false
+                } else {
+                    self.menuBarExtrasStatusLabel?.stringValue = ""
+                    self.menuBarExtrasStatusLabel?.isHidden = true
+                }
+                self.resize(animated: true)
+            }
+        }
+    }
+
+    private func rebuildInlineMenuBarGrid(items: [MenuBarExtraDescriptor]) {
+        guard let grid = menuBarExtrasGridStack else { return }
+        grid.arrangedSubviews.forEach {
+            grid.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+        grid.isHidden = items.isEmpty
+        guard !items.isEmpty else { return }
+
+        var currentRow: NSStackView?
+        for (index, item) in items.enumerated() {
+            if index % Self.inlineMenuBarColumns == 0 {
+                let rowStack = NSStackView()
+                rowStack.orientation = .horizontal
+                rowStack.alignment = .centerY
+                rowStack.spacing = 8
+                rowStack.translatesAutoresizingMaskIntoConstraints = false
+                grid.addArrangedSubview(rowStack)
+                currentRow = rowStack
+            }
+            let button = InlineMenuBarExtraButton(
+                descriptor: item,
+                icon: menuBarExtraIcon(for: item),
+                tileSize: Self.inlineMenuBarTileSize,
+                iconSize: Self.inlineMenuBarIconSize,
+                target: self,
+                action: #selector(inlineMenuBarExtraClicked(_:)),
+                onHoverChanged: { [weak self] hovered in
+                    self?.setMenuBarExtrasHoverTitle(hovered)
+                }
+            )
+            currentRow?.addArrangedSubview(button)
+        }
+    }
+
+    private func menuBarExtraIcon(for item: MenuBarExtraDescriptor) -> NSImage {
+        if let cached = menuBarExtrasIconCache[item.bundleID] { return cached }
+        let app = NSRunningApplication(processIdentifier: item.pid)
+        let image = app?.icon ?? NSWorkspace.shared.icon(forFile: app?.bundleURL?.path ?? "")
+        image.size = NSSize(width: Self.inlineMenuBarIconSize, height: Self.inlineMenuBarIconSize)
+        menuBarExtrasIconCache[item.bundleID] = image
+        return image
+    }
+
+    @objc private func inlineMenuBarExtraClicked(_ sender: InlineMenuBarExtraButton) {
+        let descriptor = sender.descriptor
+        MenuBarExtrasDiscovery.loadMenu(for: descriptor) { [weak self, weak sender] lines in
+            DispatchQueue.main.async {
+                guard let self, let sender, self.panel != nil else { return }
+                let kind = MenuBarExtrasActivationPolicy.decide(menuLines: lines ?? [])
+                switch kind {
+                case .presentMenu:
+                    guard let lines, !lines.isEmpty else {
+                        self.performInlineMenuBarPress(descriptor)
+                        return
+                    }
+                    let menuItems = MenuBarExtrasPanelController.glassMenuItems(
+                        from: lines,
+                        descriptor: descriptor,
+                        onSuccess: { [weak self] in
+                            self?.close()
+                        },
+                        onFailure: { [weak self] in
+                            self?.showMenuBarExtrasFeedback(L(
+                                "未能执行该菜单项，可直接点击菜单栏原图标。",
+                                "Couldn’t perform that item. Use the original menu bar icon."
+                            ))
+                        }
+                    )
+                    GlassMorphMenu.present(items: menuItems, from: sender)
+                case .pressIcon:
+                    self.performInlineMenuBarPress(descriptor)
+                }
+            }
+        }
+    }
+
+    private func performInlineMenuBarPress(_ descriptor: MenuBarExtraDescriptor) {
+        let hide = MenuBarExtrasHideController.shared
+        let owner = hide.readDocument()?.owner(of: descriptor.bundleID) ?? descriptor.bundleID
+        let needsLend = hide.isEnabled && hide.ledger.contains(owner)
+        if needsLend {
+            guard !menuBarExtrasLending else { return }
+            menuBarExtrasLending = true
+            _ = hide.lend(descriptor.bundleID, visible: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                MenuBarExtrasDiscovery.pressIcon(for: descriptor) { ok in
+                    DispatchQueue.main.async {
+                        _ = hide.lend(descriptor.bundleID, visible: false)
+                        guard let self else { return }
+                        self.menuBarExtrasLending = false
+                        if ok {
+                            self.close()
+                        } else {
+                            self.showMenuBarExtrasFeedback(L(
+                                "未能打开该图标，可稍后重试。",
+                                "Couldn’t open that icon. Try again shortly."
+                            ))
+                        }
+                    }
+                }
+            }
+            return
+        }
+        MenuBarExtrasDiscovery.pressIcon(for: descriptor) { [weak self] ok in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok {
+                    self.close()
+                } else {
+                    self.showMenuBarExtrasFeedback(L(
+                        "未能打开该图标，可直接点击菜单栏原图标。",
+                        "Couldn’t open that icon. Use the original menu bar icon."
+                    ))
+                }
+            }
+        }
+    }
+
     @objc private func openFiles() { close(); actions?.main() }
     @objc private func openSearch() { close(); actions?.search() }
     @objc private func openTransfers() { let p = provider; close(); p?.open(.transfer) }
@@ -3005,6 +3382,112 @@ final class FinderXControlCenter: NSObject {
         let location = window.convertToScreen(sender.convert(sender.bounds,to:nil)).origin
         close()
         menu.popUp(positioning:nil,at:location,in:nil)
+    }
+}
+
+@MainActor
+private final class InlineMenuBarExtraButton: NSButton {
+    let descriptor: MenuBarExtraDescriptor
+    private let iconView = NSImageView()
+    private let onHoverChanged: (MenuBarExtraDescriptor?) -> Void
+    private var trackingAreaRef: NSTrackingArea?
+    private var hovered = false
+
+    init(
+        descriptor: MenuBarExtraDescriptor,
+        icon: NSImage,
+        tileSize: CGFloat,
+        iconSize: CGFloat,
+        target: AnyObject?,
+        action: Selector,
+        onHoverChanged: @escaping (MenuBarExtraDescriptor?) -> Void
+    ) {
+        self.descriptor = descriptor
+        self.onHoverChanged = onHoverChanged
+        super.init(frame: .zero)
+        title = ""
+        isBordered = false
+        bezelStyle = .inline
+        focusRingType = .none
+        wantsLayer = true
+        layer?.cornerRadius = 9
+        layer?.masksToBounds = true
+        self.target = target
+        self.action = action
+        toolTip = [descriptor.appName, descriptor.displaySubtitle].compactMap { $0 }.joined(separator: " · ")
+        setAccessibilityTitle(descriptor.appName)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: tileSize).isActive = true
+        heightAnchor.constraint(equalToConstant: tileSize).isActive = true
+
+        iconView.image = icon
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+        NSLayoutConstraint.activate([
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: iconSize),
+            iconView.heightAnchor.constraint(equalToConstant: iconSize)
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        onHoverChanged(descriptor)
+        updateVisualState()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        onHoverChanged(nil)
+        updateVisualState()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateVisualState()
+    }
+
+    private func updateVisualState() {
+        let bgColor: CGColor = hovered
+            ? NSColor.labelColor.withAlphaComponent(0.11).cgColor
+            : NSColor.clear.cgColor
+        if FinderMotion.shouldReduceMotion {
+            layer?.backgroundColor = bgColor
+            iconView.layer?.transform = CATransform3DIdentity
+            return
+        }
+        iconView.wantsLayer = true
+        let targetScale: CGFloat = hovered ? 1.07 : 1.0
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = hovered ? 0.12 : 0.16
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            self.layer?.backgroundColor = bgColor
+            if let iconLayer = self.iconView.layer {
+                let b = iconLayer.bounds
+                var t = CATransform3DMakeTranslation(b.midX, b.midY, 0)
+                t = CATransform3DScale(t, targetScale, targetScale, 1)
+                t = CATransform3DTranslate(t, -b.midX, -b.midY, 0)
+                iconLayer.transform = t
+            }
+        }
     }
 }
 

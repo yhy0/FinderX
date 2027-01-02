@@ -446,7 +446,7 @@ final class ClipboardSettingsView: NSView {
         if apps.isEmpty {
             let empty = NSTextField(labelWithString: L("暂无忽略应用", "No ignored apps"))
             empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-            empty.textColor = .tertiaryLabelColor
+            empty.textColor = LiquidGlassTokens.readableSecondaryText
             ignoredAppsStack.addArrangedSubview(empty)
             return
         }

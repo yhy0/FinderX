@@ -136,6 +136,7 @@ enum AppSettingsKey: String, CaseIterable {
     case replacesFinderContextMenu
     case fileDialogCompanionEnabled
     case showMenuBarIcon
+    case menuBarExtrasHideOriginalIcons
     case hasCompletedOnboarding
     case showHiddenFilesGlobal
     case fontFamilyName
@@ -268,7 +269,7 @@ enum AppSettingsKey: String, CaseIterable {
         case .batteryKeepAwakeEnabled, .batteryLowProtectionEnabled, .batteryLowProtectionThreshold, .batteryPowerAlertsEnabled, .batteryChargeLimitEnabled, .batteryChargeLimitPercent: return .battery
         case .fileShelfTTLSeconds, .fileShelfAutoCaptureScreenshots, .fileShelfAutoCaptureCopiedFiles, .fileShelfRemoveAfterDragOut: return .shelf
         case .presenceEnabled, .presenceTrustedDevices, .presenceLockOnAwayEnabled, .presenceWakeOnApproachEnabled, .presencePauseMediaOnAway, .presenceManualLockGuardEnabled, .presenceMatchMode, .presenceDepartureProtectionSeconds: return .presence
-        case .showMenuBarIcon, .hasCompletedOnboarding: return .general
+        case .showMenuBarIcon, .menuBarExtrasHideOriginalIcons, .hasCompletedOnboarding: return .general
         }
     }
 }
@@ -380,6 +381,7 @@ final class AppSettings {
             Keys.openExternalPathsInSinglePane.storageKey: true,
             Keys.fileDialogCompanionEnabled.storageKey: false,
             Keys.showMenuBarIcon.storageKey: false,
+            Keys.menuBarExtrasHideOriginalIcons.storageKey: false,
             Keys.hasCompletedOnboarding.storageKey: false,
             Keys.showHiddenFilesGlobal.storageKey: true,
             Keys.fontFamilyName.storageKey: "",
@@ -537,6 +539,11 @@ final class AppSettings {
         set {
             setAndNotify(newValue, key: .showMenuBarIcon)
         }
+    }
+
+    var menuBarExtrasHideOriginalIcons: Bool {
+        get { defaults.bool(forKey: Keys.menuBarExtrasHideOriginalIcons.storageKey) }
+        set { setAndNotify(newValue, key: .menuBarExtrasHideOriginalIcons) }
     }
 
     var hasCompletedOnboarding: Bool {

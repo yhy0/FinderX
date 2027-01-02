@@ -415,7 +415,7 @@ final class GlassMorphMenu: NSObject, NSWindowDelegate {
                 wrapper.translatesAutoresizingMaskIntoConstraints = false
                 let lbl = NSTextField(labelWithString: text)
                 lbl.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-                lbl.textColor = .tertiaryLabelColor
+                lbl.textColor = LiquidGlassTokens.readableSecondaryText
                 lbl.translatesAutoresizingMaskIntoConstraints = false
                 wrapper.addSubview(lbl)
                 NSLayoutConstraint.activate([

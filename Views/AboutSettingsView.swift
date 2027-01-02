@@ -358,7 +358,7 @@ final class AboutSettingsView: NSStackView {
         // Quiet domestic QR section
         let domesticHint = NSTextField(labelWithString: L("或使用微信 / 支付宝扫码赞赏", "Or scan with WeChat / Alipay"))
         domesticHint.font = .systemFont(ofSize: 11, weight: .medium)
-        domesticHint.textColor = .tertiaryLabelColor
+        domesticHint.textColor = LiquidGlassTokens.readableSecondaryText
         domesticHint.alignment = .center
 
         let wechatTile = SupportSponsorResources.makeQRTile(
@@ -389,7 +389,7 @@ final class AboutSettingsView: NSStackView {
 
         let footerNote = NSTextField(labelWithString: "Independent software, supported by people like you.")
         footerNote.font = .systemFont(ofSize: 11.5, weight: .regular)
-        footerNote.textColor = .tertiaryLabelColor
+        footerNote.textColor = LiquidGlassTokens.readableSecondaryText
         footerNote.alignment = .center
 
         let cardStack = NSStackView(views: [

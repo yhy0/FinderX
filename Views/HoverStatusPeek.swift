@@ -9,7 +9,7 @@ import EventKit
 // 没有真实数据时宁可省略该片段，绝不展示占位或伪造数据。
 
 struct HoverStatusPeekContent: Equatable {
-    enum Kind: Equatable { case battery, calendar, audio }
+    enum Kind: Equatable { case battery, calendar }
     let kind: Kind
     let symbol: String
     /// 主体文字，空间不足时允许尾部截断。
@@ -94,24 +94,6 @@ enum HoverStatusPeekFormatter {
                      primary: L("下一场 \(start) \(name)", "Next \(start) \(name)"),
                      trailing: countdown)
     }
-
-    /// 声音：当前输出设备 + 音量 / 静音状态与快捷操作提示。
-    static func audio(deviceName: String, symbol: String, volume: Float?, isMuted: Bool,
-                      supportsVolumeControl: Bool) -> HoverStatusPeekContent? {
-        let name = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return nil }
-        let trailing: String
-        if !supportsVolumeControl || volume == nil {
-            trailing = L("点设备名切换输出", "Click device to switch")
-        } else if isMuted {
-            trailing = L("已静音 · 点喇叭取消", "Muted · click speaker to unmute")
-        } else {
-            let pct = Int((min(1, max(0, volume ?? 0)) * 100).rounded())
-            trailing = L("音量 \(pct)% · 点喇叭静音", "Volume \(pct)% · click speaker to mute")
-        }
-        return .init(kind: .audio, symbol: symbol.isEmpty ? "speaker.wave.2.fill" : symbol,
-                     primary: L("输出 \(name)", "Output \(name)"), trailing: trailing)
-    }
 }
 
 enum HoverStatusPeekCalendarAccess {
@@ -193,7 +175,6 @@ final class HoverStatusPeekStripView: NSView {
             switch content?.kind {
             case .battery: icon.contentTintColor = .systemGreen
             case .calendar: icon.contentTintColor = .systemOrange
-            case .audio: icon.contentTintColor = .controlAccentColor
             case nil: icon.contentTintColor = .secondaryLabelColor
             }
         }

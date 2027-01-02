@@ -166,7 +166,7 @@ private final class JunkCleanupTrendChartView: NSView {
             let placeholder = L("完成首次清理后，将在这里自动绘制每次处理量的趋势折线图", "Your cleanup trend chart will appear here after your first cleanup")
             let phAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular),
-                .foregroundColor: NSColor.tertiaryLabelColor
+                .foregroundColor: LiquidGlassTokens.readableSecondaryText
             ]
             let sz = (placeholder as NSString).size(withAttributes: phAttrs)
             let pt = NSPoint(x: bounds.midX - sz.width / 2, y: bounds.midY - sz.height / 2)
@@ -1830,7 +1830,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         dockPrefixLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         summaryLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
-        summaryLabel.textColor = .tertiaryLabelColor
+        summaryLabel.textColor = LiquidGlassTokens.readableSecondaryText
         summaryLabel.lineBreakMode = .byTruncatingTail
         summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -2142,7 +2142,7 @@ final class JunkCleanupView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         cleaningStatsLabel.alignment = .center
 
         cleaningCurrentLabel.font = .monospacedSystemFont(ofSize: LiquidGlassTokens.FontSize.secondary, weight: .regular)
-        cleaningCurrentLabel.textColor = .tertiaryLabelColor
+        cleaningCurrentLabel.textColor = LiquidGlassTokens.readableSecondaryText
         cleaningCurrentLabel.alignment = .center
         cleaningCurrentLabel.lineBreakMode = .byTruncatingMiddle
         cleaningCurrentLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

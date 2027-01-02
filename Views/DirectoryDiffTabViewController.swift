@@ -373,7 +373,7 @@ final class DirectoryDiffTabViewController: NSViewController, NSTableViewDataSou
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
         emptyStateLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.body, weight: .medium)
-        emptyStateLabel.textColor = .tertiaryLabelColor
+        emptyStateLabel.textColor = LiquidGlassTokens.readableSecondaryText
         emptyStateLabel.alignment = .center
         emptyStateLabel.isHidden = true
         emptyStateLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1347,7 +1347,7 @@ private final class DiffSplitSideCellView: NSTableCellView {
         addSubview(contentStack)
 
         missingLabel.font = .systemFont(ofSize: 12, weight: .regular)
-        missingLabel.textColor = .tertiaryLabelColor
+        missingLabel.textColor = LiquidGlassTokens.readableSecondaryText
         missingLabel.alignment = .center
         missingLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(missingLabel)

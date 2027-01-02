@@ -205,7 +205,7 @@ final class FileDialogCompanionPanel: NSPanel, NSTextFieldDelegate {
 
         emptyDirsLabel.stringValue = L("当前无已打开的 Finder X 目录（可使用收藏或输入路径）", "No open Finder X directories (use Favorites or type a path)")
         emptyDirsLabel.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-        emptyDirsLabel.textColor = .tertiaryLabelColor
+        emptyDirsLabel.textColor = LiquidGlassTokens.readableSecondaryText
         emptyDirsLabel.isHidden = true
 
         overflowDirsButton.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: L("更多目录", "More Folders"))

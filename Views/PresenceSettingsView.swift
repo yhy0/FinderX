@@ -485,7 +485,7 @@ final class PresenceSettingsView: NSView {
             if trustedEmpty == nil {
                 let empty = NSTextField(labelWithString: "")
                 empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-                empty.textColor = .tertiaryLabelColor
+                empty.textColor = LiquidGlassTokens.readableSecondaryText
                 trustedStack.addArrangedSubview(empty)
                 trustedEmpty = empty
             }
@@ -544,7 +544,7 @@ final class PresenceSettingsView: NSView {
             if discoveredEmpty == nil {
                 let empty = NSTextField(labelWithString: "")
                 empty.font = .systemFont(ofSize: LiquidGlassTokens.FontSize.secondary)
-                empty.textColor = .tertiaryLabelColor
+                empty.textColor = LiquidGlassTokens.readableSecondaryText
                 discoveredStack.addArrangedSubview(empty)
                 discoveredEmpty = empty
             }
